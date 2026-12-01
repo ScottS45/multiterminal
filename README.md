@@ -4,6 +4,8 @@ A Windows desktop workspace for running Codex conversations, coordinating helper
 
 **Release status.** This README documents the maintained Codex Edition and its integration of selected changes through upstream [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1) (November 27, 2026, commit `70549b8`). The Codex Edition application source and installer have yet to be published on this fork. The existing public checkout contains the earlier upstream application.
 
+For individual changes by subsystem, see the [detailed Codex Edition changelog](CODEX-CHANGELOG.md).
+
 ## What changed in this edition
 
 ### Codex workspace
