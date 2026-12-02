@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -85,24 +85,6 @@
             height: 140px;
             background: var(--bg-card);
             border-bottom: 1px solid var(--border-color);
-            transition: background 0.3s ease, box-shadow 0.3s ease;
-        }
-
-        /* Attention tint (task 51a8a17b): the pane's agent needs the Owner. Same hues as the
-           Attention panel's cards (--yourturn, --peach, --mauve), so a pane and its card match.
-           A block is a strong tint; "your turn" is a soft one. */
-        body[data-attention="yourturn"]   { --attn: #89dceb; --attn-mix: 16%; }
-        body[data-attention="permission"] { --attn: #fab387; --attn-mix: 30%; }
-        body[data-attention="question"]   { --attn: #cba6f7; --attn-mix: 30%; }
-        body.light[data-attention="yourturn"]   { --attn: #04a5e5; }
-        body.light[data-attention="permission"] { --attn: #fe640b; }
-        body.light[data-attention="question"]   { --attn: #8839ef; }
-
-        body[data-attention="yourturn"] .status-bar-container,
-        body[data-attention="permission"] .status-bar-container,
-        body[data-attention="question"] .status-bar-container {
-            background: color-mix(in srgb, var(--attn) var(--attn-mix), var(--bg-card));
-            box-shadow: inset 6px 0 0 var(--attn);
         }
 
         /* ============================================
@@ -159,31 +141,9 @@
         }
 
         .terminal-name {
-            font-size: 20px; /* larger than the rest of the row: it is what tells the panes apart */
-            line-height: 1.15; /* keeps the identity row as tall as it was at 16px */
+            font-size: var(--font-size-sm);
             font-weight: 600;
             color: var(--text-primary);
-        }
-
-        /* Name + "working on" marker (task 19a26090). min-width:0 lets the marker ellipsize
-           instead of pushing the pills off the row. */
-        .name-line {
-            display: flex;
-            align-items: baseline;
-            gap: 8px;
-            min-width: 0;
-        }
-
-        .working-on {
-            font-size: var(--font-size-xs);
-            color: var(--text-secondary);
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-
-        .working-on[hidden] {
-            display: none;
         }
 
         .current-task {
@@ -308,12 +268,6 @@
 
         .home-button:active {
             transform: scale(0.95);
-        }
-
-        .home-button:disabled {
-            opacity: 0.35;
-            cursor: default;
-            pointer-events: none;
         }
 
         .home-button svg {
@@ -541,53 +495,9 @@
         .tok-cost { color: var(--ctx-green); }
         .tok-burn { color: var(--text-muted); }
 
-        /* ============================================
-           Row 4: GitHub band (task e4924065): the project's repo, a link that opens it, and its
-           open issue/PR counts. C# builds every URL; the page only names which page to open.
-           Slim, so the four rows still fit the bar's 140px (the bar does not grow; pipeline Run 1).
-           ============================================ */
-        .row-github {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            padding: 0 12px;
-            min-height: 24px;
-            border-top: 1px solid var(--border-color);
-            font-size: var(--font-size-xs);
-            font-family: 'Cascadia Code', 'Consolas', monospace;
-            color: var(--text-secondary);
-            white-space: nowrap;
-            overflow: hidden;
-        }
-
-        .github-mark {
-            flex-shrink: 0;
-            width: 14px;
-            height: 14px;
-            fill: var(--text-muted);
-        }
-
-        .github-link {
-            background: none;
-            border: none;
-            padding: 0;
-            font: inherit;
-            color: var(--text-primary);
-            cursor: pointer;
-            text-decoration: none;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-
-        .github-link:hover { text-decoration: underline; }
-        .github-link.count { color: var(--text-secondary); flex-shrink: 0; }
-        .github-sep { color: var(--text-muted); flex-shrink: 0; }
-        .github-counts.hidden { display: none; }
-
-        /* Hidden state for rows 2-4 before data arrives */
+        /* Hidden state for rows 2-3 before data arrives */
         .row-folder.hidden,
-        .row-statusline.hidden,
-        .row-github.hidden {
+        .row-statusline.hidden {
             display: none;
         }
 
@@ -616,10 +526,7 @@
                 <div class="status-indicator" id="status-indicator"></div>
             </div>
             <div class="info-container">
-                <div class="name-line">
-                    <div class="terminal-name" id="terminal-name">Terminal</div>
-                    <span class="working-on" id="working-on" hidden></span>
-                </div>
+                <div class="terminal-name" id="terminal-name">Terminal</div>
                 <div class="current-task" id="current-task">
                     <span class="task-label">Ready to work</span>
                 </div>
@@ -634,9 +541,6 @@
                     <div class="hud-toggle-thumb"></div>
                 </div>
             </div>
-            <button class="home-button" id="project-settings-button" title="This pane is not in a registered project" disabled onclick="onProjectSettingsClick()">
-                <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.56-1.62.94l-2.39-.96a.48.48 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.04.31-.07.63-.07.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
-            </button>
             <button class="home-button" id="home-button" title="Return to Start Screen (Ctrl+Shift+H)" onclick="onHomeClick()">
                 <svg viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
             </button>
@@ -657,7 +561,7 @@
 
         <!-- Row 3: Status Line (model / context / quota) -->
         <div class="row-statusline hidden" id="row-statusline">
-            <span class="sl-segment sl-model" id="sl-model">claude</span>
+            <span class="sl-segment sl-model" id="sl-model"></span>
             <span class="sl-context" id="sl-context">
                 <span class="context-label">Context:</span>
                 <span class="context-bar" id="context-bar"></span>
@@ -684,20 +588,6 @@
                 </span>
             </span>
         </div>
-
-        <!-- Row 4: the project's GitHub repo (task e4924065). LAST on purpose: on a bar shorter than
-             the four rows (dragged smaller, or Windows scaling above 100%) it is this row that is
-             clipped, not the model/context/quota row (pipeline Run 2). -->
-        <div class="row-github hidden" id="row-github">
-            <svg class="github-mark" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-            <button class="github-link" id="github-repo" title="Open the repository on GitHub" onclick="onGitHubClick('repo')"></button>
-            <span class="github-counts hidden" id="github-counts">
-                <span class="github-sep">·</span>
-                <button class="github-link count" id="github-issues" title="Open the issues on GitHub" onclick="onGitHubClick('issues')"></button>
-                <span class="github-sep">·</span>
-                <button class="github-link count" id="github-prs" title="Open the pull requests on GitHub" onclick="onGitHubClick('pulls')"></button>
-            </span>
-        </div>
     </div>
 
     <script>
@@ -708,16 +598,6 @@
 
         function onHomeClick() {
             postMessage('home', {});
-        }
-
-        function onProjectSettingsClick() {
-            postMessage('projectSettings', {});
-        }
-
-        function setProjectSettingsAvailable(available) {
-            var btn = document.getElementById('project-settings-button');
-            btn.disabled = !available;
-            btn.title = available ? 'Project settings' : 'This pane is not in a registered project';
         }
 
         function onHudToggleClick() {
@@ -741,27 +621,6 @@
                 el.classList.remove('remote');
                 valEl.textContent = 'Local';
             }
-        }
-
-        // GitHub band (task e4924065). Text only, through textContent: the repo name comes from the
-        // project's settings and the counts are numbers.
-        function setGitHub(info) {
-            var row = document.getElementById('row-github');
-            if (!info || !info.repo) { row.classList.add('hidden'); return; }
-            document.getElementById('github-repo').textContent = info.repo + ' ↗';
-            var counts = document.getElementById('github-counts');
-            if (typeof info.issues === 'number' && typeof info.prs === 'number') {
-                document.getElementById('github-issues').textContent = info.issues + (info.issues === 1 ? ' issue' : ' issues');
-                document.getElementById('github-prs').textContent = info.prs + (info.prs === 1 ? ' PR open' : ' PRs open');
-                counts.classList.remove('hidden');
-            } else {
-                counts.classList.add('hidden');
-            }
-            row.classList.remove('hidden');
-        }
-
-        function onGitHubClick(target) {
-            postMessage('openGitHub', { target: target });
         }
 
         function onOpenFolderClick() {
@@ -794,18 +653,6 @@
             // Update display name: show project name if available, otherwise agent name
             var displayName = (projectName && projectName.trim() !== '') ? projectName : (name || 'Terminal');
             document.getElementById('terminal-name').textContent = displayName;
-
-            // The active task's project, only when it differs from the one above (task 19a26090).
-            var workingOnEl = document.getElementById('working-on');
-            var workingOn = data.workingOnProject;
-            if (workingOn && workingOn.trim() !== '') {
-                workingOnEl.textContent = '· working on ' + workingOn;
-                workingOnEl.title = 'The active task belongs to ' + workingOn + '; this session runs in ' + displayName + '.';
-                workingOnEl.hidden = false;
-            } else {
-                workingOnEl.textContent = '';
-                workingOnEl.hidden = true;
-            }
 
             // Update avatar (still based on agent name)
             var avatarEl = document.getElementById('avatar');
@@ -869,7 +716,10 @@
 
             // Model badge
             var modelEl = document.getElementById('sl-model');
-            modelEl.textContent = model || 'claude';
+            // Provider comes from this terminal's effective launch profile; model is runtime telemetry.
+            modelEl.textContent = data.aiProvider || model || '';
+            modelEl.title = model || '';
+            modelEl.classList.toggle('hidden', !modelEl.textContent);
 
             // Context usage bar
             updateContextBar(contextPct);
@@ -1073,12 +923,6 @@
                         setHudToggleState(data.split(':')[1] === 'true');
                     } else if (data.startsWith('remoteMode:')) {
                         setRemoteMode(data.split(':')[1] === 'true');
-                    } else if (data.startsWith('projectSettings:')) {
-                        setProjectSettingsAvailable(data.split(':')[1] === 'true');
-                    } else if (data.startsWith('attention:')) {
-                        document.body.setAttribute('data-attention', data.substring(10));
-                    } else if (data.startsWith('github:')) {
-                        setGitHub(JSON.parse(data.substring(7)));
                     }
                 }
             });

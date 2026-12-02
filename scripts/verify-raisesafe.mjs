@@ -28,11 +28,12 @@
 
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
 const doSelfTest = args.includes('--self-test');
 
-const REPO_ROOT = path.join(path.dirname(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1'), '..');
+const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TARGET = 'MCPServer/Services/MessageBroker.cs';
 
 // Blank out comment + string content so patterns inside them never count. Identical state machine to

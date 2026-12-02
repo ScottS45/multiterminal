@@ -16,7 +16,7 @@ namespace MultiTerminal.Controls
     /// WebView2-based session timeline showing recent sessions for the current project.
     /// Displays agent name, session type, timestamps, and summary.
     /// </summary>
-    public class HudSessionsRenderer : UserControl, IZoomableTab
+    public class HudSessionsRenderer : UserControl
     {
         private WebView2 _webView;
         private bool _isInitialized;
@@ -119,16 +119,6 @@ namespace MultiTerminal.Controls
             }
         }
 
-        /// <summary>
-        /// Ticket c8ee0eec item 33: the terminal this tab belongs to says which Claude profile it was
-        /// launched under, so the sessions listed are that pane's and not those of whichever profile
-        /// the folder would get. Asked at each refresh. Not set (a host with no terminal), or
-        /// answering null (the pane has not launched), means the folder decides.
-        /// </summary>
-        internal void SetPaneProfileSource(Func<ClaudePaneProfile> paneProfile) => _paneProfile = paneProfile;
-
-        private Func<ClaudePaneProfile> _paneProfile;
-
         public void SetProject(string projectPath)
         {
             _projectPath = projectPath;
@@ -159,7 +149,7 @@ namespace MultiTerminal.Controls
 
             try
             {
-                string claudeFolder = SessionLineageService.GetClaudeProjectFolderForPane(_projectPath, _paneProfile?.Invoke());
+                string claudeFolder = SessionLineageService.GetClaudeProjectFolder(_projectPath);
                 if (string.IsNullOrEmpty(claudeFolder))
                 {
                     Send(new { type = "sessions", sessions = Array.Empty<object>() });

@@ -23,7 +23,7 @@ namespace MultiTerminal.Services.Startup
     public sealed class SingleInstanceGuard : IDisposable
     {
         /// <summary>Per-session single-instance mutex name.</summary>
-        public const string MutexName = @"Local\MultiTerminal.SingleInstance";
+        public const string MutexName = @"Local\MultiTerminal.CodexEdition.SingleInstance";
 
         private Mutex _mutex;
         private bool _disposed;
@@ -62,49 +62,46 @@ namespace MultiTerminal.Services.Startup
         /// Best-effort: find the already-running MultiTerminal window and bring it to the
         /// foreground so a duplicate launch feels like "focus the app I already have open".
         /// Silent no-op if the other instance has no window yet or activation is blocked by
-        /// the OS foreground-lock — the caller still shows its "already running" message.
+        /// the OS foreground lock.
         /// </summary>
         public static void ActivateExistingInstance()
         {
             try
             {
-                int currentPid;
-                using (var self = Process.GetCurrentProcess())
+                using var self = Process.GetCurrentProcess();
+                // Match this edition's executable and the mutex's Windows session scope.
+                var candidates = Process.GetProcessesByName(self.ProcessName);
+                try
                 {
-                    currentPid = self.Id;
+                    foreach (var proc in candidates)
+                    {
+                        try
+                        {
+                            if (proc.Id == self.Id || proc.SessionId != self.SessionId)
+                                continue;
+
+                            IntPtr handle = proc.MainWindowHandle;
+                            // The main form's captions include a suffix. A duplicate's notice is titled just "MultiTerminal".
+                            if (handle == IntPtr.Zero || !proc.MainWindowTitle.StartsWith("MultiTerminal ", StringComparison.Ordinal))
+                                continue;
+
+                            if (IsIconic(handle))
+                                ShowWindow(handle, SW_RESTORE);
+
+                            if (!MultiTerminal.Terminal.NativeMethods.FocusWindow(handle))
+                                MultiTerminal.Terminal.NativeMethods.FlashTaskbarUntilForeground(handle);
+                            return;
+                        }
+                        catch (Exception)
+                        {
+                            // The process may have exited during the lookup.
+                        }
+                    }
                 }
-
-                foreach (var proc in Process.GetProcessesByName("MultiTerminal"))
+                finally
                 {
-                    try
-                    {
-                        if (proc.Id == currentPid)
-                        {
-                            continue;
-                        }
-
-                        IntPtr handle = proc.MainWindowHandle;
-                        if (handle == IntPtr.Zero)
-                        {
-                            continue;
-                        }
-
-                        if (IsIconic(handle))
-                        {
-                            ShowWindow(handle, SW_RESTORE);
-                        }
-
-                        MultiTerminal.Terminal.NativeMethods.FocusWindow(handle);
-                        return;
-                    }
-                    catch (Exception)
-                    {
-                        // Ignore per-process access issues and keep scanning.
-                    }
-                    finally
-                    {
+                    foreach (var proc in candidates)
                         proc.Dispose();
-                    }
                 }
             }
             catch (Exception)

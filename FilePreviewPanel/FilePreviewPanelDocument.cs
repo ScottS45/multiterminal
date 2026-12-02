@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Reflection;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Forms;
@@ -13,295 +16,330 @@ using WeifenLuo.WinFormsUI.Docking;
 
 namespace MultiTerminal.FilePreviewPanel
 {
-    /// <summary>
-    /// Dockable file preview panel. Displays file content with syntax highlighting
-    /// and image preview. Opened from the header's Preview icon (the Project pane's file explorer
-    /// that also opened it was retired in e20e2ce0; see f789c458).
-    /// </summary>
+    /// <summary>Dockable viewer for files explicitly opened through a project or conversation.</summary>
     public class FilePreviewPanelDocument : DockContent
     {
-        private WebView2 _webView;
-        private bool _isInitialized;
-        private bool _isInitializing;
-        private string _pendingMessage;
-        private bool _isDarkTheme = true;
-        private string _currentFilePath;
+        private const string PreviewUrl = "https://file-preview.local/file-preview.html";
+        private const int UseImmersiveDarkMode = 20;
+        private const string MarkdownUrl = "https://file-preview.local/markdown.js";
+        private readonly WebView2 _webView = new() { Dock = DockStyle.Fill, Name = "filePreviewWebView" };
+        private readonly List<(string Path, string Root)> _documents = new();
+        private IReadOnlyList<(string Path, string Root)> _images;
+        private (string Path, string Root) _current;
         private Services.DebugLogService _debugLog;
+        private readonly bool _isPopup;
+        private string _shellUrl;
+        private bool _ready;
+        private bool _previewReleased;
+        internal event Action<string, string> DockedPreviewRequested;
+        private bool _isDarkTheme = true;
+        private DockState? _priorDockState;
 
-        /// <summary>
-        /// The file path currently being displayed.
-        /// </summary>
-        public string CurrentFilePath => _currentFilePath;
+        public string CurrentFilePath => _current.Path;
 
-        /// <summary>
-        /// Set the debug log service for logging to the app's debug panel.
-        /// </summary>
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public Services.DebugLogService DebugLogService { set => _debugLog = value; }
 
-        public FilePreviewPanelDocument()
-        {
-            InitializeComponent();
-        }
+        public FilePreviewPanelDocument() : this(false) { }
 
-        private void InitializeComponent()
+        internal FilePreviewPanelDocument(bool isPopup)
         {
-            Text = "File Preview";
-            TabText = "File Preview";
+            _isPopup = isPopup;
+            Text = TabText = "File Preview";
             DockAreas = DockAreas.DockLeft | DockAreas.DockRight | DockAreas.DockBottom |
                         DockAreas.DockTop | DockAreas.Float | DockAreas.Document;
             ShowHint = DockState.DockBottom;
             Icon = SystemIcons.Application;
-            CloseButtonVisible = true;
-            HideOnClose = true;
-
-            BackColor = Color.FromArgb(30, 30, 30);
-
-            _webView = new WebView2
+            HideOnClose = !isPopup;
+            if (isPopup)
             {
-                Dock = DockStyle.Fill,
-                Name = "filePreviewWebView"
-            };
-
+                Text = "Artifact Preview";
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.CenterParent;
+                ClientSize = new Size(1050, 720);
+                MinimumSize = new Size(480, 320);
+            }
+            ApplyTheme(true);
             Controls.Add(_webView);
-            HandleCreated += OnHandleCreated;
-        }
-
-        private async void OnHandleCreated(object sender, EventArgs e)
-        {
-            if (_isInitializing || _isInitialized) return;
-            _isInitializing = true;
-
-            try
+            DockStateChanged += (_, _) => UpdatePreviewVisibility();
+            VisibleChanged += (_, _) => UpdatePreviewVisibility();
+            Shown += async (_, _) =>
             {
-                var environment = await WebView2EnvironmentCache.GetEnvironmentAsync();
-                await _webView.EnsureCoreWebView2Async(environment);
-
-                var settings = _webView.CoreWebView2.Settings;
-                settings.IsScriptEnabled = true;
-                settings.AreDefaultContextMenusEnabled = false;
-                settings.AreDevToolsEnabled = true;
-                settings.IsStatusBarEnabled = false;
-
-                _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
-                _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
-
-                string htmlPath = GetHtmlPath();
-                if (File.Exists(htmlPath))
+                try
                 {
-                    _webView.CoreWebView2.Navigate(new Uri(htmlPath).AbsoluteUri);
+                    var environment = await WebView2EnvironmentCache.GetEnvironmentAsync();
+                    if (IsDisposed || Disposing) return;
+                    await _webView.EnsureCoreWebView2Async(environment);
+                    if (IsDisposed) return;
+                    _shellUrl = PreviewUrl + (_isDarkTheme ? "?theme=dark" : "?theme=light");
+                    ConfigurePreview(environment);
+                    _webView.CoreWebView2.Navigate(_shellUrl);
                 }
-                else
+                catch (Exception error)
                 {
-                    ShowError("File preview HTML not found: " + htmlPath);
-                    _isInitializing = false;
+                    _debugLog?.Error("FilePreview", error.Message);
+                    if (!IsDisposed) MessageBox.Show(this, error.Message, "File Preview");
                 }
-            }
-            catch (Exception ex)
-            {
-                ShowError("Failed to initialize WebView2: " + ex.Message);
-            }
-        }
-
-        private string GetHtmlPath()
-        {
-            string assemblyDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-
-            string path = Path.Combine(assemblyDir, "FilePreviewPanel", "file-preview.html");
-            if (File.Exists(path)) return path;
-
-            path = Path.Combine(assemblyDir, "file-preview.html");
-            if (File.Exists(path)) return path;
-
-            return Path.Combine(assemblyDir, "FilePreviewPanel", "file-preview.html");
-        }
-
-        private void ShowError(string message)
-        {
-            var errorLabel = new Label
-            {
-                Text = message,
-                ForeColor = Color.Red,
-                BackColor = Color.FromArgb(30, 30, 30),
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleCenter
             };
-            Controls.Clear();
-            Controls.Add(errorLabel);
         }
 
-        private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        private void UpdatePreviewVisibility()
         {
-            if (!e.IsSuccess)
+            if (!_ready || IsDisposed || Disposing || _webView.CoreWebView2 is not CoreWebView2 core) return;
+            var level = Visible ? CoreWebView2MemoryUsageTargetLevel.Normal : CoreWebView2MemoryUsageTargetLevel.Low;
+            if (core.MemoryUsageTargetLevel != level) core.MemoryUsageTargetLevel = level;
+            // Hide-on-close keeps the viewer and its tabs. Release the rendered file until it is visible again.
+            if (DockState == DockState.Hidden && !_previewReleased)
             {
-                ShowError("Failed to load file preview: " + e.WebErrorStatus);
-                _isInitializing = false;
+                _previewReleased = true;
+                Send("parked:");
+            }
+            else if (_previewReleased && Visible && DockState != DockState.Hidden)
+            {
+                _previewReleased = false;
+                PublishDocument();
             }
         }
 
-        private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        private void ConfigurePreview(CoreWebView2Environment environment)
         {
+            var core = _webView.CoreWebView2;
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.AreHostObjectsAllowed = false;
+            core.Settings.IsStatusBarEnabled = false;
+
+            // The shell and its parser are the only network-shaped resources served to this browser.
+            // Preview documents have a separate sandboxed frame and receive no application bridge.
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
+            core.WebResourceRequested += (_, args) =>
+            {
+                string resource = args.Request.Uri switch
+                {
+                    var url when url == _shellUrl => Path.Combine(AppContext.BaseDirectory, "FilePreviewPanel", "file-preview.html"),
+                    MarkdownUrl => Path.Combine(AppContext.BaseDirectory, "Conversation", "markdown.js"),
+                    _ => null
+                };
+                if (resource != null && File.Exists(resource))
+                {
+                    string mime = args.Request.Uri == _shellUrl ? "text/html" : "text/javascript";
+                    args.Response = environment.CreateWebResourceResponse(File.OpenRead(resource), 200, "OK",
+                        $"Content-Type: {mime}; charset=utf-8\r\nX-Content-Type-Options: nosniff");
+                    return;
+                }
+
+                args.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+            };
+            core.NavigationStarting += (_, args) => args.Cancel = args.Uri != _shellUrl;
+            core.FrameNavigationStarting += (_, args) => args.Cancel = args.Uri != "about:srcdoc" && args.Uri != "about:blank";
+            core.NewWindowRequested += (_, args) => args.Handled = true;
+            core.DownloadStarting += (_, args) => { args.Cancel = true; args.Handled = true; };
+            core.PermissionRequested += (_, args) => args.State = CoreWebView2PermissionState.Deny;
+            core.WebMessageReceived += OnWebMessage;
+        }
+
+        public void PreviewFile(string filePath, string artifactRoot = null,
+            IReadOnlyList<(string Path, string Root)> images = null)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return;
+            _images = images;
+            SelectDocument((filePath, artifactRoot));
+        }
+
+        private void SelectDocument((string Path, string Root) document)
+        {
+            _current = document;
+            if (!_documents.Contains(_current)) _documents.Add(_current);
+            if (_documents.Count > 20) _documents.RemoveAt(0);
+            if (_ready) PublishDocument();
+        }
+
+        private int CurrentImageIndex()
+        {
+            if (_images != null)
+                for (int index = 0; index < _images.Count; index++)
+                    if (string.Equals(_images[index].Path, _current.Path, StringComparison.OrdinalIgnoreCase)) return index;
+            return -1;
+        }
+
+        private void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs args)
+        {
+            if (args.Source != _shellUrl) return;
             try
             {
-                string json = e.WebMessageAsJson;
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-
-                if (root.TryGetProperty("type", out var typeEl))
+                using var message = JsonDocument.Parse(args.WebMessageAsJson);
+                var request = message.RootElement;
+                string type = request.GetProperty("type").GetString();
+                if (type == "ready")
                 {
-                    var type = typeEl.GetString();
-                    if (type == "ready")
-                    {
-                        _debugLog?.Info("FilePreview", $"WebView2 ready, hasPending={!string.IsNullOrEmpty(_pendingMessage)}");
-                        _isInitialized = true;
-                        _isInitializing = false;
-                        SendMessage($"theme:{(_isDarkTheme ? "dark" : "light")}");
-                        if (!string.IsNullOrEmpty(_pendingMessage))
-                        {
-                            _debugLog?.Info("FilePreview", "Sending pending message");
-                            SendMessage(_pendingMessage);
-                            _pendingMessage = null;
-                        }
-                    }
+                    _ready = true;
+                    ApplyTheme(_isDarkTheme);
+                    Send("popup:" + (_isPopup ? "true" : "false"));
+                    UpdatePreviewVisibility();
+                    PublishDocument();
+                }
+                else if (_ready)
+                {
+                    HandleAction(type, request);
                 }
             }
-            catch (Exception ex)
+            catch (Exception error)
             {
-                _debugLog?.Error("FilePreview", $"Error handling message: {ex.Message}");
+                _debugLog?.Error("FilePreview", error.Message);
+                MessageBox.Show(this, error.Message, "File Preview");
             }
         }
 
-        private void SendMessage(string message)
+        // Browser actions select already-open tabs. Paths supplied by web content are never used.
+        private void HandleAction(string type, JsonElement request)
         {
-            var msgPreview = message.Length > 80 ? message.Substring(0, 80) + "..." : message;
-            if (_webView?.CoreWebView2 != null && _isInitialized)
+            if (_current.Path == null) return;
+            switch (type)
             {
-                _debugLog?.Info("FilePreview", $"SendMessage (direct): {msgPreview}");
-                _webView.CoreWebView2.PostWebMessageAsString(message);
-            }
-            else
-            {
-                _debugLog?.Info("FilePreview", $"SendMessage (queued): {msgPreview}");
-                _pendingMessage = message;
+                case "select":
+                    int index = request.GetProperty("index").GetInt32();
+                    if (index >= 0 && index < _documents.Count)
+                    {
+                        _current = _documents[index];
+                        PublishDocument();
+                    }
+                    break;
+                case "close":
+                    _documents.Remove(_current);
+                    _current = _documents.Count > 0 ? _documents[^1] : default;
+                    if (_isPopup && _current.Path == null) Close();
+                    else PublishDocument();
+                    break;
+                case "previousImage":
+                case "nextImage":
+                    int imageIndex = CurrentImageIndex();
+                    if (imageIndex < 0) break;
+                    int destination = imageIndex + (type == "nextImage" ? 1 : -1);
+                    if (destination >= 0 && destination < _images.Count) SelectDocument(_images[destination]);
+                    break;
+                case "dockPreview" when _isPopup:
+                    DockedPreviewRequested?.Invoke(_current.Path, _current.Root);
+                    Close();
+                    break;
+                case "copyPath": Clipboard.SetText(_current.Path); break;
+                case "refresh": PublishDocument(); break;
+                case "zoomIn": _webView.ZoomFactor = Math.Min(3, _webView.ZoomFactor + .1); break;
+                case "zoomOut": _webView.ZoomFactor = Math.Max(.5, _webView.ZoomFactor - .1); break;
+                case "zoomReset": _webView.ZoomFactor = 1; break;
+                case "maximize":
+                    if (_isPopup)
+                    {
+                        WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                        break;
+                    }
+                    if (_priorDockState is DockState prior)
+                    {
+                        DockState = prior;
+                        _priorDockState = null;
+                    }
+                    else if (DockState != DockState.Document)
+                    {
+                        _priorDockState = DockState;
+                        DockState = DockState.Document;
+                    }
+                    break;
+                case "openExternal":
+                case "openFolder":
+                    string root = _current.Root ?? Path.GetDirectoryName(_current.Path);
+                    string path = ArtifactPath.Resolve(root, _current.Path);
+                    if (path == null) return;
+                    if (type == "openFolder") path = Path.GetDirectoryName(path);
+                    using (Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })) { }
+                    break;
             }
         }
 
-        /// <summary>
-        /// Display a file in the preview panel. Reads the file from disk and sends
-        /// the content to the WebView2 panel.
-        /// </summary>
-        /// <param name="filePath">Full path to the file.</param>
-        public void PreviewFile(string filePath)
+        private void PublishDocument()
         {
-            _debugLog?.Info("FilePreview", $"PreviewFile called: {filePath}, isInit={_isInitialized}, isIniting={_isInitializing}");
-            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
-            {
-                _debugLog?.Warning("FilePreview", $"PreviewFile: path empty or file not found: {filePath}");
-                return;
-            }
-
-            _currentFilePath = filePath;
-
-            // Show loading state
-            SendMessage($"loading:{filePath}");
-
+            if (_previewReleased || DockState == DockState.Hidden) return;
+            int active = _documents.IndexOf(_current);
+            Send("tabs:" + JsonSerializer.Serialize(new { active, titles = _documents.Select(document => Path.GetFileName(document.Path)) }));
+            Send("images:" + JsonSerializer.Serialize(new { index = CurrentImageIndex(), count = _images?.Count ?? 0 }));
+            if (_current.Path == null) { Send("welcome:"); return; }
             try
             {
-                var ext = Path.GetExtension(filePath).ToLowerInvariant();
-                var imageExts = new HashSet<string> { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".svg", ".webp" };
-
-                if (imageExts.Contains(ext))
+                var (path, root) = _current;
+                string mime = ArtifactPath.ImageMime(path);
+                if (Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
                 {
-                    var imageInfo = new FileInfo(filePath);
-                    if (imageInfo.Length > 5 * 1024 * 1024)
-                    {
-                        SendFileContent(filePath, "[Image too large to display (>5MB)]", false);
-                        return;
-                    }
-                    var bytes = File.ReadAllBytes(filePath);
-                    var mime = ext switch
-                    {
-                        ".png" => "image/png",
-                        ".jpg" or ".jpeg" => "image/jpeg",
-                        ".gif" => "image/gif",
-                        ".bmp" => "image/bmp",
-                        ".ico" => "image/x-icon",
-                        ".svg" => "image/svg+xml",
-                        ".webp" => "image/webp",
-                        _ => "application/octet-stream"
-                    };
-                    var base64 = Convert.ToBase64String(bytes);
-                    SendFileContent(filePath, $"data:{mime};base64,{base64}", true);
+                    SendFile("[Use Open externally to view this PDF.]", false);
+                    return;
+                }
+
+                using var source = root == null ? File.OpenRead(path) : ArtifactPath.OpenRead(root, path);
+                int maxSize = mime == null ? 512 * 1024 : 20 * 1024 * 1024;
+                if (source.Length > maxSize)
+                {
+                    SendFile(mime == null ? "[File too large to display (>512 KB)]" : "[Image too large to display (>20 MB)]", false);
+                    return;
+                }
+
+                if (mime == null)
+                {
+                    using var reader = new StreamReader(source, Encoding.UTF8);
+                    SendFile(reader.ReadToEnd(), false);
                 }
                 else
                 {
-                    var fileInfo = new FileInfo(filePath);
-                    if (fileInfo.Length > 512 * 1024)
-                    {
-                        SendFileContent(filePath, "[File too large to display (>512KB)]", false);
-                        return;
-                    }
-                    var content = File.ReadAllText(filePath);
-                    SendFileContent(filePath, content, false);
+                    var bytes = new byte[source.Length];
+                    source.ReadExactly(bytes);
+                    SendFile($"data:{mime};base64,{Convert.ToBase64String(bytes)}", true);
                 }
             }
-            catch (Exception ex)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                _debugLog?.Error("FilePreview", $"PreviewFile error: {ex.Message}");
-                SendFileContent(filePath, "[Unable to read file]", false);
+                _debugLog?.Error("FilePreview", error.Message);
+                SendFile("[Unable to read the file.]", false);
             }
         }
 
-        private void SendFileContent(string filePath, string content, bool isBinary)
+        private void SendFile(string content, bool isBinary) =>
+            Send("fileContent:" + JsonSerializer.Serialize(new { path = _current.Path, isBinary, content }));
+
+        private void Send(string message)
         {
-            try
-            {
-                var payload = new { path = filePath ?? "", isBinary = isBinary, content = content ?? "" };
-                string json = JsonSerializer.Serialize(payload);
-                _debugLog?.Info("FilePreview", $"SendFileContent: path={filePath}, isBinary={isBinary}, jsonLen={json.Length}");
-                SendMessage($"fileContent:{json}");
-            }
-            catch (Exception ex)
-            {
-                _debugLog?.Error("FilePreview", $"SendFileContent JSON error: {ex.Message}");
-            }
+            if (_ready && !IsDisposed) _webView.CoreWebView2.PostWebMessageAsString(message);
         }
 
-        /// <summary>
-        /// Apply theme (dark or light).
-        /// </summary>
         public void ApplyTheme(bool isDark)
         {
             _isDarkTheme = isDark;
-            BackColor = isDark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(243, 243, 243);
-            SendMessage($"theme:{(isDark ? "dark" : "light")}");
+            BackColor = isDark ? TerminalTheme.Dark.Background : TerminalTheme.Light.Background;
+            _webView.DefaultBackgroundColor = BackColor;
+            if (_isPopup && IsHandleCreated) ApplyCaptionTheme();
+            Send($"theme:{(isDark ? "dark" : "light")}");
         }
 
-        /// <summary>
-        /// Set the font size for the file preview panel.
-        /// </summary>
-        public void SetFontSize(float size)
+        protected override void OnHandleCreated(EventArgs e)
         {
-            size = Math.Max(8f, Math.Min(14f, size));
-            SendMessage($"fontSize:{size}");
+            base.OnHandleCreated(e);
+            if (_isPopup) ApplyCaptionTheme();
         }
 
-        protected override string GetPersistString()
+        // Use the application's theme for the native caption without changing the WebView profile or artifact.
+        private void ApplyCaptionTheme()
         {
-            return "FilePreviewPanel";
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
+            int enabled = _isDarkTheme ? 1 : 0;
+            _ = DwmSetWindowAttribute(Handle, UseImmersiveDarkMode, ref enabled, sizeof(int));
         }
+
+        [DllImport("dwmapi.dll", ExactSpelling = true)]
+        private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        public void SetFontSize(float size) => Send(FormattableString.Invariant($"fontSize:{Math.Clamp(size, 8f, 14f)}"));
+
+        protected override string GetPersistString() => "FilePreviewPanel";
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                if (_webView != null)
-                {
-                    _webView.CoreWebView2?.Stop();
-                    _webView.Dispose();
-                    _webView = null;
-                }
-            }
+            if (disposing) _webView.Dispose();
             base.Dispose(disposing);
         }
     }
 }
+

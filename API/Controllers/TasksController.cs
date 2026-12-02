@@ -202,16 +202,13 @@ namespace MultiTerminal.API.Controllers
         [HttpPatch("{taskId}/status")]
         public IActionResult UpdateStatus(string taskId, [FromBody] UpdateStatusRequest request)
         {
-            var result = _broker.UpdateTaskStatus(taskId, request.Status);
+            var result = _broker.UpdateTaskStatus(taskId, request.Status,
+                request.ExpectedProjectId, request.ExpectedAssignee, request.ExpectedUpdatedAt);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
             // Non-empty body: the phone PWA's api() calls res.json() on 2xx, so a status change (which it reaches via a PUT compat shim) must return JSON, not an empty ack.
-            // mergeOutcome is null unless marking this task done triggered an
-            // auto-merge (task b88e7017). A refused merge must reach the caller that
-            // caused it, not only the activity feed — the status change itself still
-            // succeeded, so this rides on the 200 rather than turning into a 400.
-            return Ok(new { status = request.Status, mergeOutcome = result.MergeOutcome });
+            return Ok(new { status = request.Status });
         }
 
         /// <summary>
@@ -255,12 +252,7 @@ namespace MultiTerminal.API.Controllers
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
-            // Dragging a card into Done runs the auto-merge, so this route can refuse a
-            // merge exactly like PATCH /status (task b88e7017, pipeline Run 2 verifier).
-            // ReorderTask was taught to carry the outcome in Run 1, but both consumers
-            // still dropped it — so the desktop drag-to-done, the likeliest way a human
-            // completes a task, showed nothing. Null on every non-done reorder.
-            return Ok(new { mergeOutcome = result.MergeOutcome });
+            return Ok();
         }
 
         /// <summary>
@@ -361,41 +353,6 @@ namespace MultiTerminal.API.Controllers
                 newStatus = result.NewStatus,
                 cycleCount = result.CycleCount,
                 escalationTriggered = result.EscalationTriggered
-            });
-        }
-
-        /// <summary>
-        /// Write the plain-language gloss onto ONE checklist item (task a455e295).
-        /// <para>Deliberately NOT part of the full-array PATCH above: this is the path a background
-        /// backfill agent uses, and it may write from a snapshot taken minutes earlier. Restricting
-        /// it to a single field is what stops a stale caller from reverting a transition made while
-        /// it was thinking.</para>
-        /// <para>A skip is a 200 with <c>written: false</c>, not an error — an already-authored
-        /// gloss means the task is correct, and answering 4xx would make a backfill agent retry
-        /// forever against work that needs nothing.</para>
-        /// </summary>
-        [HttpPut("{taskId}/checklist/{itemIndex}/gloss")]
-        public IActionResult SetChecklistItemGloss(string taskId, int itemIndex, [FromBody] SetChecklistGlossRequest request)
-        {
-            if (request == null)
-                return Problem(detail: "Request body is required.", statusCode: 400);
-
-            var result = _broker.SetChecklistItemGloss(taskId, itemIndex, new ChecklistItemGloss
-            {
-                What = request.What,
-                Why = request.Why,
-                Without = request.Without,
-                Source = request.Source,
-            });
-
-            if (!result.Success)
-                return Problem(detail: result.Error, statusCode: 400);
-
-            return Ok(new
-            {
-                written = result.Outcome == GlossWriteOutcome.Written,
-                outcome = result.Outcome.ToString(),
-                itemName = result.ItemName
             });
         }
 
@@ -658,44 +615,6 @@ namespace MultiTerminal.API.Controllers
             });
         }
 
-        /// <summary>
-        /// Get the task's checklist as a dependency graph (task 60665c6c).
-        /// <para>Backs the HUD graph tab. The graph is DERIVED from the live checklist on every
-        /// request rather than stored, so it cannot drift out of sync with the card the way a
-        /// hand-drawn diagram would.</para>
-        /// <para>Items that declare no dependencies produce no edges — stored checklist order is
-        /// presentation order, not a constraint. See <see cref="ChecklistGraphBuilder"/>.</para>
-        /// </summary>
-        [HttpGet("{taskId}/graph")]
-        public IActionResult GetTaskGraph(string taskId)
-        {
-            var task = _broker.GetTask(taskId);
-            if (task == null)
-                return Problem(detail: $"Task {taskId} not found", statusCode: 404);
-
-            var relationships = _broker.GetRelationships(taskId);
-            var relationshipList = relationships.Success ? relationships.Relationships : new List<TaskRelationship>();
-
-            var fileLinks = _broker.GetTaskFiles(taskId);
-            var fileLinkList = fileLinks.Success ? fileLinks.Files : new List<TaskFileLink>();
-
-            var graph = ChecklistGraphBuilder.Build(task, relationshipList, fileLinkList);
-
-            // Every member named explicitly in camelCase — shorthand (`graph.TaskId`) would emit
-            // PascalCase here and diverge from the HUD renderer's envelope, which is the exact
-            // drift that produced the Run-1 wire-format bug.
-            return Ok(new
-            {
-                taskId = graph.TaskId,
-                taskTitle = graph.TaskTitle,
-                taskStatus = task.Status,
-                assignee = task.Assignee,
-                nodes = graph.Nodes,
-                edges = graph.Edges,
-                warnings = graph.Warnings
-            });
-        }
-
         // =============================================
         // Relationship Endpoints
         // =============================================
@@ -948,6 +867,9 @@ namespace MultiTerminal.API.Controllers
     {
         public string Status { get; set; }
         public string UpdatedBy { get; set; }
+        public string ExpectedProjectId { get; set; }
+        public string ExpectedAssignee { get; set; }
+        public DateTime? ExpectedUpdatedAt { get; set; }
     }
 
     public class RenameTaskRequest
@@ -1003,28 +925,6 @@ namespace MultiTerminal.API.Controllers
     public class AssignChecklistRequest
     {
         public string Assignee { get; set; }
-    }
-
-    /// <summary>
-    /// Body for the narrow single-item gloss write (task a455e295). Flat rather than a nested
-    /// gloss object so the shape mirrors the other checklist request DTOs in this file.
-    /// </summary>
-    public class SetChecklistGlossRequest
-    {
-        /// <summary>What this step does, in one plain sentence.</summary>
-        public string What { get; set; }
-
-        /// <summary>Why it sits where it does — what gates it, or why it can run in parallel.</summary>
-        public string Why { get; set; }
-
-        /// <summary>What would go wrong if the step were skipped. The field that actually teaches.</summary>
-        public string Without { get; set; }
-
-        /// <summary>
-        /// Provenance. Omit it and the write is stamped <c>generated</c>: this endpoint exists for
-        /// the backfill agent, and the failure that matters is machine prose passing as a person's.
-        /// </summary>
-        public string Source { get; set; }
     }
 
     public class UpdateContinuationRequest

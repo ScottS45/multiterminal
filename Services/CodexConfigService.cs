@@ -37,7 +37,7 @@ namespace MultiTerminal.Services
         /// </summary>
         public static string GetSourceMcpJsonPath()
         {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string appData = global::MultiTerminal.Services.CodexEdition.RoamingRoot;
             string p = Path.Combine(appData, "multiterminal", ".mcp.json");
             return File.Exists(p) ? p : null;
         }
@@ -72,13 +72,9 @@ namespace MultiTerminal.Services
                 }
             }
 
-            // The DEFAULT Claude profile's .claude.json only (ticket c8ee0eec): inside MT's inherited
-            // CLAUDE_CONFIG_DIR when it was started with one, else %USERPROFILE%\.claude.json. A named
-            // profile's file is deliberately never read: ~/.codex/config.toml is one file shared by
-            // every Codex terminal, so copying a profile's MCP servers into it would carry them across
-            // the profile boundary.
-            string claudeJson = ClaudeProfileDataRoots.DefaultClaudeJsonPath();
-            if (claudeJson == null || !File.Exists(claudeJson))
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string claudeJson = Path.Combine(userProfile, ".claude.json");
+            if (!File.Exists(claudeJson))
                 return null;
 
             try
@@ -118,6 +114,9 @@ namespace MultiTerminal.Services
         /// </summary>
         public static string EnsureMcpRegistration()
         {
+            // Registration is passed with -c to this launch; never rewrite global config.
+            return GetCodexConfigPath();
+#pragma warning disable CS0162
             string jsonText = GetMcpServersJson();
             if (jsonText == null)
                 return null;

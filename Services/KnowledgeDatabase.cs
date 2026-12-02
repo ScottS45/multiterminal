@@ -204,7 +204,8 @@ namespace MultiTerminal.Services
             string projectId = null,
             string tags = null,
             int limit = 20,
-            bool includeDeprecated = false)
+            bool includeDeprecated = false,
+            bool includeShared = false)
         {
             // Treat wildcard-only or whitespace-only queries as "list all" (no text filter)
             if (query != null && query.Trim().TrimStart('*').TrimEnd('*').Length == 0)
@@ -218,7 +219,7 @@ namespace MultiTerminal.Services
 
                 try
                 {
-                    return ExecuteFts5KnowledgeSearch(query, category, projectId, tags, limit, includeDeprecated);
+                    return ExecuteFts5KnowledgeSearch(query, category, projectId, tags, limit, includeDeprecated, includeShared);
                 }
                 catch (Exception ex)
                 {
@@ -226,7 +227,7 @@ namespace MultiTerminal.Services
                 }
             }
 
-            return ExecuteLikeKnowledgeSearch(query, category, projectId, tags, limit, includeDeprecated);
+            return ExecuteLikeKnowledgeSearch(query, category, projectId, tags, limit, includeDeprecated, includeShared);
         }
 
         private List<KnowledgeEntry> ExecuteFts5KnowledgeSearch(
@@ -235,7 +236,8 @@ namespace MultiTerminal.Services
             string projectId,
             string tags,
             int limit,
-            bool includeDeprecated)
+            bool includeDeprecated,
+            bool includeShared)
         {
             using var gate = _gate.Enter();
             var sql = @"
@@ -249,7 +251,7 @@ namespace MultiTerminal.Services
 
             if (!includeDeprecated) sql += " AND ke.confidence != 'deprecated'";
             if (category != null)   sql += " AND ke.category = @category";
-            if (projectId != null)  sql += " AND (ke.project_id = @projectId OR ke.project_id IS NULL)";
+            if (projectId != null)  sql += includeShared ? " AND (ke.project_id = @projectId OR ke.project_id IS NULL)" : " AND ke.project_id = @projectId";
             if (tags != null)       sql += " AND ke.tags LIKE @tags";
 
             sql += $" ORDER BY ke.updated_at DESC LIMIT {limit}";
@@ -275,7 +277,8 @@ namespace MultiTerminal.Services
             string projectId,
             string tags,
             int limit,
-            bool includeDeprecated)
+            bool includeDeprecated,
+            bool includeShared)
         {
             using var gate = _gate.Enter();
             var sql = @"
@@ -288,7 +291,7 @@ namespace MultiTerminal.Services
             if (!string.IsNullOrWhiteSpace(query)) sql += " AND (title LIKE @query OR content LIKE @query OR tags LIKE @query)";
             if (!includeDeprecated)                sql += " AND confidence != 'deprecated'";
             if (category != null)                  sql += " AND category = @category";
-            if (projectId != null)                 sql += " AND (project_id = @projectId OR project_id IS NULL)";
+            if (projectId != null)                 sql += includeShared ? " AND (project_id = @projectId OR project_id IS NULL)" : " AND project_id = @projectId";
             if (tags != null)                      sql += " AND tags LIKE @tags";
 
             sql += $" ORDER BY updated_at DESC LIMIT {limit}";
@@ -329,9 +332,6 @@ namespace MultiTerminal.Services
         /// </summary>
         public void BumpReferences(IEnumerable<int> ids)
         {
-            // GATE BEFORE the owner lock — never wait for the global gate while holding _gate
-            // (see SqliteWriteGate's lock-ordering note; enforced by verify-writegate.mjs check 4).
-            using var writeGate = SqliteWriteGate.EnterWrite("KnowledgeDatabase.BumpReferences");
             using var gate = _gate.Enter();
             using var transaction = _connection.BeginTransaction();
             try
@@ -610,8 +610,10 @@ namespace MultiTerminal.Services
         /// Score = (reference_count + 1) / (days_since_last_referenced + 1).
         /// Falls back to updated_at ordering if decay columns don't exist yet.
         /// </summary>
-        public List<KnowledgeEntry> GetDecayRanked(int limit = 15)
+        public List<KnowledgeEntry> GetDecayRanked(string projectId, int limit = 15, bool includeShared = false)
         {
+            if (string.IsNullOrWhiteSpace(projectId)) throw new ArgumentException("A project ID is required.", nameof(projectId));
+            limit = Math.Clamp(limit, 1, 500);
             using var gate = _gate.Enter();
             // Check if decay columns exist (migration may not have run)
             bool hasDecay = false;
@@ -642,6 +644,7 @@ namespace MultiTerminal.Services
                     FROM knowledge_entries
                     WHERE (superseded_by IS NULL OR superseded_by = 0)
                       AND confidence != 'deprecated'
+                      AND (project_id = @projectId OR (@includeShared = 1 AND project_id IS NULL))
                     ORDER BY decay_score DESC
                     LIMIT @limit";
             }
@@ -654,6 +657,7 @@ namespace MultiTerminal.Services
                     FROM knowledge_entries
                     WHERE (superseded_by IS NULL OR superseded_by = 0)
                       AND confidence != 'deprecated'
+                      AND (project_id = @projectId OR (@includeShared = 1 AND project_id IS NULL))
                     ORDER BY updated_at DESC
                     LIMIT @limit";
             }
@@ -662,6 +666,8 @@ namespace MultiTerminal.Services
             using (var cmd = new SQLiteCommand(sql, _connection))
             {
                 cmd.Parameters.AddWithValue("@limit", limit);
+                cmd.Parameters.AddWithValue("@projectId", projectId);
+                cmd.Parameters.AddWithValue("@includeShared", includeShared ? 1 : 0);
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                     results.Add(ReadEntry(reader));

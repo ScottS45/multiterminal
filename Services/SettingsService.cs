@@ -26,23 +26,8 @@ namespace MultiTerminal.Services
         public static SettingsService Default { get; } = new SettingsService();
 
         public SettingsService()
-            : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MultiTerminal"))
         {
-        }
-
-        /// <summary>
-        /// Test seam (InternalsVisibleTo -> MultiTerminal.Tests): builds a service over an isolated
-        /// settings folder instead of %APPDATA%\MultiTerminal.
-        /// </summary>
-        /// <param name="settingsDirectory">Folder to hold settings.txt.</param>
-        /// <remarks>
-        /// Without this, any test that exercised persistence would read and overwrite the developer's
-        /// REAL settings.txt — a test for "does zoom survive a restart" would silently change the zoom
-        /// of the running app. Production code keeps using <see cref="Default"/>.
-        /// </remarks>
-        internal SettingsService(string settingsDirectory)
-        {
-            string folder = settingsDirectory;
+            string folder = Path.Combine(global::MultiTerminal.Services.CodexEdition.RoamingRoot, "MultiTerminal");
             try
             {
                 if (!Directory.Exists(folder))
@@ -111,7 +96,6 @@ namespace MultiTerminal.Services
         }
 
         private const string LastDirectoryKey = "LastDirectory";
-        private const string LastNewProjectQuietStartKey = "LastNewProjectQuietStart";
         private const string DefaultWorkingDirectoryKey = "DefaultWorkingDirectory";
         private const string RecentDirectoriesKey = "RecentDirectories";
         private const int MaxRecentDirectories = 10;
@@ -125,12 +109,13 @@ namespace MultiTerminal.Services
 
         // Terminal font size settings
         private const string TerminalFontSizeKey = "TerminalFontSize";
-        private const string AttentionPanelOrderKey = "AttentionPanelOrder";
-        private const string AttentionPanelAmbientKey = "AttentionPanelAmbient";
-        private const string AttentionPanelAlarmKey = "AttentionPanelAlarm";
         private const float DefaultTerminalFontSize = 10f;
         private const float MinTerminalFontSize = 6f;
         private const float MaxTerminalFontSize = 32f;
+
+        // Prompts panel font size settings
+        private const string PromptsFontSizeKey = "PromptsFontSize";
+        private const float DefaultPromptsFontSize = 9f;
 
         // Chat panel font size settings
         private const string ChatFontSizeKey = "ChatFontSize";
@@ -148,7 +133,6 @@ namespace MultiTerminal.Services
         private const string TasksPanelZoomKey = "TasksPanelZoom";
         private const string ChatPanelZoomKey = "ChatPanelZoom";
         private const string OfficePanelZoomKey = "OfficePanelZoom";
-        private const string AttentionPanelZoomKey = "AttentionPanelZoom";
         private const double DefaultPanelZoom = 1.0;
         private const double MinPanelZoom = 0.25;
         private const double MaxPanelZoom = 5.0;
@@ -156,6 +140,8 @@ namespace MultiTerminal.Services
         // Terminal placement settings
         private const string MaxGridPanesKey = "MaxGridPanes";
         private const int DefaultMaxGridPanes = 4;
+        private const string MaxTabsPerGridKey = "MaxTabsPerGrid";
+        private const int DefaultMaxTabsPerGrid = 3;
 
         // Agent panel layout settings
         private const string AgentPanelLayoutKey = "AgentPanelLayout";
@@ -176,24 +162,6 @@ namespace MultiTerminal.Services
         private const string TaskHudZoomKey = "TaskHudZoom";
         private const string AgentPanelSplitRatioKey = "AgentPanelSplitRatio";
         private const string HudSplitRatioKey = "HudSplitRatio";
-
-        // The Tasks pane's own board-HUD split (task f5744489). Deliberately NOT shared with
-        // HudSplitRatioKey: the board is normally docked narrow-and-tall while the terminal HUD sits
-        // wide-and-short at the bottom of a document, so one ratio driving both leaves both wrong.
-        private const string TasksPanelHudSplitRatioKey = "TasksPanelHudSplitRatio";
-
-        // Per-HUD-tab zoom (task 0d72698a). Keyed off the tab ids HudTabContainer already uses for
-        // registration and ordering (__tasks__, __graph__, __git__, ...), so the persistence
-        // vocabulary and the registration vocabulary cannot drift apart.
-        private const string HudTabZoomKeyPrefix = "HudTabZoom:";
-
-        // The HUD Notes rail (task 9a4a9d5e): one setting for every pane (Owner decision), not per pane.
-        private const string HudNotesRailWidthKey = "HudNotesRailWidth";
-        private const string HudNotesRailCollapsedKey = "HudNotesRailCollapsed";
-        private const string HudNotesFoldedCategoriesKey = "HudNotesFoldedCategories";
-        public const int HudNotesRailMinWidth = 140;
-        public const int HudNotesRailMaxWidth = 420;
-        public const int HudNotesRailDefaultWidth = 215;
         private const double DefaultAgentPanelZoom = 1.0;
         private const double DefaultTaskHudZoom = 1.0;
         private const double DefaultAgentPanelSplitRatio = 0.75;
@@ -231,54 +199,14 @@ namespace MultiTerminal.Services
         public const string PipelineProviderCodex = "codex";
         public const string PipelineProviderOff = "off";
 
-        // Per-task git worktree isolation. Stored as "on" or "off"; default "on".
+        // Per-task git worktree isolation. Stored as "on" or "off"; default "off".
         // Pushed into the process env var MULTITERMINAL_WORKTREE_MODE at app start
         // so WorktreeConfig (env-driven) sees it. The env var still overrides if set.
         private const string WorktreeModeKey = "WorktreeMode";
-        private const string DefaultWorktreeMode = "on";
+        private const string DefaultWorktreeMode = "off";
 
         public const string WorktreeModeOn = "on";
         public const string WorktreeModeOff = "off";
-
-        /// <summary>
-        /// The Notes rail's width (clamped), whether it is collapsed, and which category groups are folded
-        /// (task 9a4a9d5e). A missing or unreadable value falls back to the default rather than failing.
-        /// </summary>
-        public (int Width, bool Collapsed, string[] Folded) GetHudNotesRail()
-        {
-            int width = int.TryParse(Get(HudNotesRailWidthKey), System.Globalization.NumberStyles.Integer,
-                System.Globalization.CultureInfo.InvariantCulture, out int w) ? w : HudNotesRailDefaultWidth;
-            bool collapsed = string.Equals(Get(HudNotesRailCollapsedKey), "true", StringComparison.OrdinalIgnoreCase);
-            string[] folded = Array.Empty<string>();
-            try
-            {
-                string json = Get(HudNotesFoldedCategoriesKey);
-                if (!string.IsNullOrEmpty(json))
-                    folded = System.Text.Json.JsonSerializer.Deserialize<string[]>(json) ?? Array.Empty<string>();
-            }
-            catch (System.Text.Json.JsonException)
-            {
-                // A hand-edited or truncated value: nothing folded is the safe reading.
-            }
-            return (ClampNotesRailWidth(width), collapsed, folded);
-        }
-
-        /// <summary>Saves the Notes rail state (task 9a4a9d5e). The width is clamped.</summary>
-        public void SetHudNotesRail(int width, bool collapsed, IEnumerable<string> folded)
-        {
-            lock (_sync)
-            {
-                bool wasBatch = _batchMode;
-                _batchMode = true;
-                Set(HudNotesRailWidthKey, ClampNotesRailWidth(width).ToString(System.Globalization.CultureInfo.InvariantCulture));
-                Set(HudNotesRailCollapsedKey, collapsed ? "true" : "false");
-                Set(HudNotesFoldedCategoriesKey, System.Text.Json.JsonSerializer.Serialize(folded ?? Array.Empty<string>()));
-                _batchMode = wasBatch;
-                if (!_batchMode) Save();
-            }
-        }
-
-        internal static int ClampNotesRailWidth(int width) => Math.Clamp(width, HudNotesRailMinWidth, HudNotesRailMaxWidth);
 
         /// <summary>
         /// Returns "on" or "off". Default is "on" — the gate has graduated from spike.
@@ -304,143 +232,15 @@ namespace MultiTerminal.Services
             Set(WorktreeModeKey, normalized);
         }
 
-        // ── Start screen (Home) preferences (ticket e20e2ce0 item 8) ──────────────
-        private const string StartScreenHomeViewKey = "StartScreenHomeView";
-        private const string StartScreenSortKey = "StartScreenSort";
-
-        public const string StartScreenHomeViewList = "list";
-        public const string StartScreenHomeViewCards = "cards";
-
-        /// <summary>The Browse All sort when nothing (or nothing valid) is stored: pinned first, then by name.</summary>
-        public const string DefaultStartScreenSort = "pin:asc,name:asc";
-
-        /// <summary>The Browse All columns a stored sort may name (the page's sortable headers).</summary>
-        internal static readonly HashSet<string> StartScreenSortColumns = new HashSet<string>(StringComparer.Ordinal)
-        {
-            "pin", "name", "type", "version", "status", "lead", "created", "opened",
-        };
-
-        /// <summary>At most this many sort keys are kept (primary plus Shift-click additions).</summary>
-        internal const int MaxStartScreenSortKeys = 3;
-
-        /// <summary>Which view the start screen opens on: "list" (Browse All, the default) or "cards".</summary>
-        public string GetStartScreenHomeView() => NormalizeStartScreenHomeView(Get(StartScreenHomeViewKey));
-
-        public void SetStartScreenHomeView(string view) => Set(StartScreenHomeViewKey, NormalizeStartScreenHomeView(view));
-
-        /// <summary>"cards" only when asked for exactly (any case); everything else, blank included, is "list".</summary>
-        internal static string NormalizeStartScreenHomeView(string raw) =>
-            string.Equals(raw?.Trim(), StartScreenHomeViewCards, StringComparison.OrdinalIgnoreCase)
-                ? StartScreenHomeViewCards
-                : StartScreenHomeViewList;
-
-        /// <summary>The remembered Browse All sort, as "column:dir" keys joined by commas, primary first.</summary>
-        public string GetStartScreenSort() => NormalizeStartScreenSort(Get(StartScreenSortKey));
-
-        public void SetStartScreenSort(string spec) => Set(StartScreenSortKey, NormalizeStartScreenSort(spec));
-
-        /// <summary>
-        /// Cleans a sort spec sent by the page: keeps known columns only, the first occurrence of each,
-        /// direction "asc" or "desc" (anything else is "asc"), at most <see cref="MaxStartScreenSortKeys"/>
-        /// keys. A spec with nothing valid left is <see cref="DefaultStartScreenSort"/>.
-        /// </summary>
-        internal static string NormalizeStartScreenSort(string raw)
-        {
-            if (string.IsNullOrWhiteSpace(raw)) return DefaultStartScreenSort;
-            var keys = new List<string>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var part in raw.Split(','))
-            {
-                var pieces = part.Split(':');
-                string column = pieces[0].Trim().ToLowerInvariant();
-                if (!StartScreenSortColumns.Contains(column) || !seen.Add(column)) continue;
-                string dir = pieces.Length > 1 && string.Equals(pieces[1].Trim(), "desc", StringComparison.OrdinalIgnoreCase) ? "desc" : "asc";
-                keys.Add(column + ":" + dir);
-                if (keys.Count == MaxStartScreenSortKeys) break;
-            }
-            return keys.Count == 0 ? DefaultStartScreenSort : string.Join(",", keys);
-        }
-
-        // Claude Code config profiles (ticket c8ee0eec, GitHub #21). One line of JSON:
-        // [{"name":"Work","configDir":"C:\\Users\\me\\.claude-work"}, ...]. The implicit Default profile
-        // is never stored (ClaudeProfileResolver supplies it).
-        private const string ClaudeProfilesKey = "ClaudeProfiles";
-
-        private static readonly System.Text.Json.JsonSerializerOptions ClaudeProfilesJsonOptions = new System.Text.Json.JsonSerializerOptions
-        {
-            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
-            PropertyNameCaseInsensitive = true,
-            WriteIndented = false, // settings.txt is one key=value per line
-        };
-
-        /// <summary>
-        /// The stored Claude Code config profiles (never includes Default), in stored order. Entries that
-        /// break the structural rules (blank or reserved name, later duplicate name, non-absolute folder)
-        /// are skipped; unreadable JSON reads as no profiles. Does not check that folders exist.
-        /// </summary>
-        public List<ClaudeProfile> GetClaudeProfiles() => ParseClaudeProfiles(Get(ClaudeProfilesKey));
-
-        /// <summary>
-        /// Replaces the stored profile list. Run <see cref="ClaudeProfileResolver.Validate(IReadOnlyList{ClaudeProfile})"/>
-        /// first to show the user what is wrong; this method only refuses entries that could never be read
-        /// back (blank or reserved name, duplicate name, non-absolute folder). Null or empty clears the list.
-        /// </summary>
-        /// <exception cref="ArgumentException">An entry breaks a structural rule; nothing is written.</exception>
-        public void SetClaudeProfiles(IEnumerable<ClaudeProfile> profiles)
-        {
-            string json = SerializeClaudeProfiles(profiles);
-            if (json == null)
-                Remove(ClaudeProfilesKey);
-            else
-                Set(ClaudeProfilesKey, json);
-        }
-
-        /// <summary>Pure: settings value → profiles. See <see cref="GetClaudeProfiles"/>.</summary>
-        internal static List<ClaudeProfile> ParseClaudeProfiles(string json)
-        {
-            var result = new List<ClaudeProfile>();
-            if (string.IsNullOrWhiteSpace(json))
-                return result;
-
-            List<ClaudeProfile> parsed;
-            try
-            {
-                parsed = System.Text.Json.JsonSerializer.Deserialize<List<ClaudeProfile>>(json, ClaudeProfilesJsonOptions);
-            }
-            catch (System.Text.Json.JsonException ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[MultiTerminal] Unreadable {ClaudeProfilesKey} setting: {ex.Message}");
-                return result;
-            }
-
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in parsed ?? new List<ClaudeProfile>())
-            {
-                if (!ClaudeProfileResolver.IsStorable(p) || !names.Add(p.Name.Trim()))
-                    continue;
-                result.Add(new ClaudeProfile(p.Name.Trim(), p.ConfigDir.Trim()));
-            }
-
-            return result;
-        }
-
-        /// <summary>Pure: profiles → settings value (null for an empty list). See <see cref="SetClaudeProfiles"/>.</summary>
-        internal static string SerializeClaudeProfiles(IEnumerable<ClaudeProfile> profiles)
-        {
-            var list = new List<ClaudeProfile>();
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in profiles ?? Array.Empty<ClaudeProfile>())
-            {
-                if (!ClaudeProfileResolver.IsStorable(p))
-                    throw new ArgumentException($"Claude profile '{p?.Name}' needs a name other than '{ClaudeProfile.DefaultName}' and an absolute folder.", nameof(profiles));
-                if (!names.Add(p.Name.Trim()))
-                    throw new ArgumentException($"More than one Claude profile is named '{p.Name.Trim()}'.", nameof(profiles));
-                // The canonical folder, which is what Validate judged. IsStorable guarantees it is not null.
-                list.Add(new ClaudeProfile(p.Name.Trim(), ClaudeProfileResolver.Canonicalize(p.ConfigDir)));
-            }
-
-            return list.Count == 0 ? null : System.Text.Json.JsonSerializer.Serialize(list, ClaudeProfilesJsonOptions);
-        }
+        // Optional upstream integrations are off unless explicitly enabled; restart to apply.
+        public bool GetWorktreeMigrationEnabled() => Get("WorktreeMigrationEnabled") == "1";
+        public bool GetPhoneGatewayEnabled() => Get("PhoneGatewayEnabled") == "1";
+        public bool GetPresenceEnabled() => Get("presence.enabled") == "1";
+        public bool GetOracleEnabled() => Get("OracleEnabled") == "1";
+        public void SetWorktreeMigrationEnabled(bool enabled) => Set("WorktreeMigrationEnabled", enabled ? "1" : "0");
+        public void SetPhoneGatewayEnabled(bool enabled) => Set("PhoneGatewayEnabled", enabled ? "1" : "0");
+        public void SetPresenceEnabled(bool enabled) => Set("presence.enabled", enabled ? "1" : "0");
+        public void SetOracleEnabled(bool enabled) => Set("OracleEnabled", enabled ? "1" : "0");
 
         // Codex CLI settings (Phase 1 Codex integration).
         private const string CodexBinaryPathKey = "CodexBinaryPath";
@@ -483,9 +283,8 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// Default agent name used when launching a Codex terminal without an explicit
-        /// identity (e.g. from a project card launch with no team lead). Null/empty (or
-        /// "Unassigned") falls back to the Claude Code behavior: the project name, made unique
-        /// (task 6a8d029f, <see cref="ProjectLaunchIdentity"/>).
+        /// identity (e.g. from a project card launch with no team lead). Null/empty
+        /// falls back to the Claude Code behavior ("Unassigned").
         /// </summary>
         public string GetCodexDefaultAgentName() => Get(CodexDefaultAgentNameKey);
         public void SetCodexDefaultAgentName(string name) => Set(CodexDefaultAgentNameKey, name);
@@ -557,105 +356,26 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Gets how the attention panel orders its cards: <c>"attention"</c> or <c>"fixed"</c>
-        /// (task 2289bb8a item 8).
+        /// Gets the prompts panel font size (8-14pt range).
         /// </summary>
-        /// <remarks>
-        /// Defaults to <c>"attention"</c> — urgent cards first — which is what most people want
-        /// most of the time. <c>"fixed"</c> exists because attention-first reorders the list at
-        /// exactly the moment several agents block at once, which is also the moment the owner is
-        /// clicking fastest. Making it a preference settles that as a choice rather than an
-        /// argument; the panel additionally defers a reshuffle while the pointer is over the list.
-        /// <para>An unrecognised stored value normalises to the default rather than being trusted.</para>
-        /// </remarks>
-        public string GetAttentionPanelOrder()
+        public float GetPromptsFontSize()
         {
-            return NormalizeAttentionOrder(Get(AttentionPanelOrderKey));
-        }
-
-        /// <summary>
-        /// Sets the attention panel card ordering. Anything other than <c>"fixed"</c> is stored as
-        /// <c>"attention"</c>, so a malformed value from the view cannot poison the setting.
-        /// </summary>
-        public void SetAttentionPanelOrder(string order)
-        {
-            Set(AttentionPanelOrderKey, NormalizeAttentionOrder(order));
-        }
-
-        /// <summary>
-        /// Card ordering modes the attention panel understands.
-        /// </summary>
-        /// <remarks>
-        /// <c>project</c> (task 42052f0c) groups the calm cards by project. It does NOT outrank a
-        /// blocking agent in any mode — the panel ranks blocking first and then applies the mode to
-        /// what is left, so the one thing the rail exists to surface can never be filed away under
-        /// a heading.
-        /// <para>
-        /// <c>team</c> (task d71bb221) lists each PM with its helpers underneath. Same rule: a team
-        /// with anyone blocked moves to the top as a whole.
-        /// </para>
-        /// </remarks>
-        private static readonly string[] AttentionOrders = { "attention", "fixed", "project", "team" };
-
-        /// <summary>
-        /// Ambient treatments — the "is it working?" channel, running on every card at once.
-        /// </summary>
-        /// <remarks>
-        /// <para>
-        /// <c>off</c> is not an oversight, it is load-bearing. A user who finds all motion irritating
-        /// and is given no way to stop it closes the whole pane — and then the ALARM cannot reach
-        /// them either. Offering <c>off</c> is what keeps the alarm channel reachable.
-        /// </para>
-        /// <para>
-        /// The default is <c>stream</c> (Owner's choice), the quietest of the motion treatments.
-        /// That pairing is deliberate: the ambient channel stays near-silent so the alarm has
-        /// contrast left to spend. A change that makes the ambient treatment more eye-catching is
-        /// spending the alarm's budget, whatever it does to this list.
-        /// </para>
-        /// </remarks>
-        private static readonly string[] AttentionAmbients = { "stream", "vitals", "walker", "rail", "breath", "off" };
-
-        /// <summary>Alarm treatments — the rare "does it need me?" channel.</summary>
-        private static readonly string[] AttentionAlarms = { "redalert", "beacon", "klaxon", "hand" };
-
-        /// <summary>
-        /// Normalises a stored value against an allowlist, falling back to the first entry.
-        /// </summary>
-        /// <remarks>
-        /// The panel is driven by these strings, so an unrecognised one would select a treatment
-        /// that does not exist and render a card with no ambient layer and no error to explain it.
-        /// settings.txt is a plaintext file a user can edit, and a value can also survive a rename
-        /// across versions, so "trust what is stored" is not available. Same discipline as
-        /// <see cref="GetAttentionPanelOrder"/> has always applied.
-        /// </remarks>
-        private static string NormalizeFrom(string[] allowed, string value)
-        {
-            if (!string.IsNullOrWhiteSpace(value))
+            string value = Get(PromptsFontSizeKey);
+            if (!string.IsNullOrEmpty(value) && float.TryParse(value, out float size))
             {
-                foreach (var candidate in allowed)
-                {
-                    if (string.Equals(candidate, value.Trim(), StringComparison.OrdinalIgnoreCase)) return candidate;
-                }
+                return Math.Max(MinUIFontSize, Math.Min(MaxUIFontSize, size));
             }
-
-            return allowed[0];
+            return DefaultPromptsFontSize;
         }
 
-        private static string NormalizeAttentionOrder(string order) => NormalizeFrom(AttentionOrders, order);
-
-        /// <summary>Gets the attention panel's ambient (activity) treatment. Defaults to "stream".</summary>
-        public string GetAttentionPanelAmbient() => NormalizeFrom(AttentionAmbients, Get(AttentionPanelAmbientKey));
-
-        /// <summary>Sets the attention panel's ambient treatment. Unknown values store the default.</summary>
-        public void SetAttentionPanelAmbient(string ambient)
-            => Set(AttentionPanelAmbientKey, NormalizeFrom(AttentionAmbients, ambient));
-
-        /// <summary>Gets the attention panel's alarm treatment. Defaults to "redalert".</summary>
-        public string GetAttentionPanelAlarm() => NormalizeFrom(AttentionAlarms, Get(AttentionPanelAlarmKey));
-
-        /// <summary>Sets the attention panel's alarm treatment. Unknown values store the default.</summary>
-        public void SetAttentionPanelAlarm(string alarm)
-            => Set(AttentionPanelAlarmKey, NormalizeFrom(AttentionAlarms, alarm));
+        /// <summary>
+        /// Sets the prompts panel font size.
+        /// </summary>
+        public void SetPromptsFontSize(float size)
+        {
+            size = Math.Max(MinUIFontSize, Math.Min(MaxUIFontSize, size));
+            Set(PromptsFontSizeKey, size.ToString("F1"));
+        }
 
         /// <summary>
         /// Gets the chat panel font size (8-14pt range).
@@ -790,29 +510,6 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Gets the Attention panel WebView2 zoom level (0.25-5.0 range), task d71bb221. Same
-        /// storage, clamp and default as the chat panel's.
-        /// </summary>
-        public double GetAttentionPanelZoom()
-        {
-            string value = Get(AttentionPanelZoomKey);
-            if (!string.IsNullOrEmpty(value) && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double zoom))
-            {
-                return Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
-            }
-            return DefaultPanelZoom;
-        }
-
-        /// <summary>
-        /// Sets the Attention panel WebView2 zoom level.
-        /// </summary>
-        public void SetAttentionPanelZoom(double zoom)
-        {
-            zoom = Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
-            Set(AttentionPanelZoomKey, zoom.ToString("F2", CultureInfo.InvariantCulture));
-        }
-
-        /// <summary>
         /// Gets the maximum number of grid panes (1-9).
         /// </summary>
         public int GetMaxGridPanes()
@@ -829,6 +526,25 @@ namespace MultiTerminal.Services
         public void SetMaxGridPanes(int value)
         {
             Set(MaxGridPanesKey, Math.Max(1, Math.Min(9, value)).ToString());
+        }
+
+        /// <summary>
+        /// Gets the maximum number of tabs per grid pane (1-10).
+        /// </summary>
+        public int GetMaxTabsPerGrid()
+        {
+            string value = Get(MaxTabsPerGridKey);
+            if (int.TryParse(value, out int result))
+                return Math.Max(1, Math.Min(10, result));
+            return DefaultMaxTabsPerGrid;
+        }
+
+        /// <summary>
+        /// Sets the maximum number of tabs per grid pane (1-10).
+        /// </summary>
+        public void SetMaxTabsPerGrid(int value)
+        {
+            Set(MaxTabsPerGridKey, Math.Max(1, Math.Min(10, value)).ToString());
         }
 
         /// <summary>
@@ -877,9 +593,7 @@ namespace MultiTerminal.Services
         public double GetAgentPanelZoom()
         {
             string value = Get(AgentPanelZoomKey);
-            if (!string.IsNullOrEmpty(value)
-                && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double zoom)
-                && IsFiniteZoom(zoom))
+            if (!string.IsNullOrEmpty(value) && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double zoom))
             {
                 return Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
             }
@@ -896,20 +610,12 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Gets the legacy global HUD zoom level.
+        /// Gets the global task HUD WebView2 zoom level (shared across all terminals).
         /// </summary>
-        /// <remarks>
-        /// DO NOT RETIRE THIS KEY. Since task 0d72698a each HUD tab stores its own zoom, and this value
-        /// is the fallback <see cref="GetHudTabZoom"/> returns for any tab never zoomed individually.
-        /// Removing it would silently reset every such tab to 1.0 on the next launch — reproducing the
-        /// exact bug 0d72698a fixed, on every existing install, as the cleanup's own rollout.
-        /// </remarks>
         public double GetTaskHudZoom()
         {
             string value = Get(TaskHudZoomKey);
-            if (!string.IsNullOrEmpty(value)
-                && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double zoom)
-                && IsFiniteZoom(zoom))
+            if (!string.IsNullOrEmpty(value) && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double zoom))
             {
                 return Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
             }
@@ -917,97 +623,12 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Sets the legacy global HUD zoom level.
+        /// Sets the global task HUD WebView2 zoom level.
         /// </summary>
-        /// <remarks>
-        /// NO PRODUCTION CALLER BY DESIGN. Since task 0d72698a the global key is read-only in the app
-        /// — writes go through <see cref="SetHudTabZoom"/> under a per-tab key. This setter is retained
-        /// as the seam tests use to simulate a pre-0d72698a install; deleting it as "dead code" breaks
-        /// the upgrade-path test that proves existing users keep their zoom.
-        /// </remarks>
         public void SetTaskHudZoom(double zoom)
         {
             zoom = Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
             Set(TaskHudZoomKey, zoom.ToString("F2", CultureInfo.InvariantCulture));
-        }
-
-        /// <summary>
-        /// Gets the zoom level for a single HUD sub-tab, keyed by the container's tab id.
-        /// </summary>
-        /// <param name="tabId">The tab id used to register the tab (e.g. <c>__graph__</c>).</param>
-        /// <returns>The tab's own zoom, or the pre-per-tab global value when it has never been zoomed individually.</returns>
-        /// <remarks>
-        /// <para>A tab with no key of its own falls back to <see cref="GetTaskHudZoom"/> rather than to
-        /// 1.0, and that fallback IS the upgrade path. Before task 0d72698a a single global
-        /// <c>TaskHudZoom</c> was applied to every tab, so reading through to it makes the first launch
-        /// after the upgrade look exactly like the last launch before it.</para>
-        /// <para>Seeding instead by writing a key per tab was rejected: it needs a "has the migration
-        /// run" flag and performs writes from a read path, and read-through reaches the same visible
-        /// result with neither. The cost is that <c>TaskHudZoom</c> stays load-bearing as the default
-        /// for never-individually-zoomed tabs, which is a fair description of what it now means.</para>
-        /// </remarks>
-        public double GetHudTabZoom(string tabId)
-        {
-            string key = BuildHudTabZoomKey(tabId);
-            if (key != null)
-            {
-                string value = Get(key);
-                if (!string.IsNullOrEmpty(value)
-                    && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double zoom)
-                    && IsFiniteZoom(zoom))
-                {
-                    return Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
-                }
-            }
-
-            return GetTaskHudZoom();
-        }
-
-        /// <summary>
-        /// Sets the zoom level for a single HUD sub-tab. Unstorable tab ids are ignored.
-        /// </summary>
-        /// <param name="tabId">The tab id used to register the tab (e.g. <c>__graph__</c>).</param>
-        /// <param name="zoom">The zoom factor; clamped to the panel zoom range.</param>
-        public void SetHudTabZoom(string tabId, double zoom)
-        {
-            string key = BuildHudTabZoomKey(tabId);
-            if (key == null || !IsFiniteZoom(zoom)) return;
-            zoom = Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
-            Set(key, zoom.ToString("F2", CultureInfo.InvariantCulture));
-        }
-
-        /// <summary>
-        /// True when a zoom value can be meaningfully clamped and applied.
-        /// </summary>
-        /// <remarks>
-        /// <c>double.TryParse</c> accepts "NaN" and "Infinity", and <c>Math.Max</c>/<c>Math.Min</c>
-        /// PROPAGATE NaN rather than clamping it — so a hand-edited settings file could slip NaN
-        /// straight through the [Min,Max] guard and into WebView2.ZoomFactor. NaN also defeats every
-        /// downstream equality check (<c>Math.Abs(NaN - x) &lt; eps</c> is never true), which would
-        /// latch the container's echo guard permanently open. Reject rather than clamp.
-        /// </remarks>
-        private static bool IsFiniteZoom(double zoom) =>
-            !double.IsNaN(zoom) && !double.IsInfinity(zoom);
-
-        /// <summary>
-        /// Builds the settings key for a tab id, or returns null when the id cannot be stored safely.
-        /// </summary>
-        /// <remarks>
-        /// The settings file is line-oriented <c>key=value</c>, split on the FIRST '=' (see Load), so an
-        /// id carrying '=' or a line break would round-trip as a different key — or truncate a
-        /// neighbouring setting — on the next Save. Refusing such an id loses one tab's zoom; accepting
-        /// it can corrupt the whole file, so this fails closed.
-        /// </remarks>
-        private static string BuildHudTabZoomKey(string tabId)
-        {
-            if (string.IsNullOrWhiteSpace(tabId)) return null;
-            tabId = tabId.Trim();
-            if (tabId.IndexOf('=') >= 0 || tabId.IndexOf('\n') >= 0 || tabId.IndexOf('\r') >= 0)
-            {
-                return null;
-            }
-
-            return HudTabZoomKeyPrefix + tabId;
         }
 
         /// <summary>
@@ -1054,39 +675,6 @@ namespace MultiTerminal.Services
         {
             ratio = Math.Max(MinSplitRatio, Math.Min(MaxHudSplitRatio, ratio));
             Set(HudSplitRatioKey, ratio.ToString("F3", CultureInfo.InvariantCulture));
-        }
-
-        /// <summary>
-        /// Gets the Tasks pane's board-HUD split ratio (board height vs HUD height).
-        /// Default 0.60 means the kanban board gets 60% of the pane's height.
-        /// </summary>
-        /// <remarks>
-        /// Shares the clamp range with <see cref="GetHudSplitRatio"/> but NOT the key — see the
-        /// comment on <c>TasksPanelHudSplitRatioKey</c>. Reads that fail to parse fall back to the
-        /// default rather than to the terminal HUD's saved value: borrowing that number would make a
-        /// corrupted line silently adopt a ratio tuned for a differently-shaped container.
-        /// </remarks>
-        public double GetTasksPanelHudSplitRatio()
-        {
-            string value = Get(TasksPanelHudSplitRatioKey);
-            if (!string.IsNullOrEmpty(value)
-                && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double ratio)
-                && double.IsFinite(ratio))
-            {
-                return Math.Max(MinSplitRatio, Math.Min(MaxHudSplitRatio, ratio));
-            }
-
-            return DefaultHudSplitRatio;
-        }
-
-        /// <summary>
-        /// Sets the Tasks pane's board-HUD split ratio. Non-finite values are dropped, not stored.
-        /// </summary>
-        public void SetTasksPanelHudSplitRatio(double ratio)
-        {
-            if (!double.IsFinite(ratio)) return;
-            ratio = Math.Max(MinSplitRatio, Math.Min(MaxHudSplitRatio, ratio));
-            Set(TasksPanelHudSplitRatioKey, ratio.ToString("F3", CultureInfo.InvariantCulture));
         }
 
         /// <summary>
@@ -1276,7 +864,7 @@ namespace MultiTerminal.Services
         /// </summary>
         public string GetLayoutFilePath()
         {
-            string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MultiTerminal");
+            string folder = Path.Combine(global::MultiTerminal.Services.CodexEdition.RoamingRoot, "MultiTerminal");
             return Path.Combine(folder, "layout.xml");
         }
 
@@ -1286,32 +874,39 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// Gets the saved terminal sessions from the last run.
+        /// Format: "dir1|size1|title1;dir2|size2|title2;..."
         /// </summary>
-        /// <remarks>
-        /// Stored as versioned JSON since task d71bb221 (pipeline Run 1); the legacy
-        /// "dir|size|title[|paneKey|helper|spawnerPaneKey];..." form is still read. Both formats, the
-        /// rule for when a legacy column can be trusted, and the pane-key checks are documented on
-        /// <see cref="SessionTerminalsFormat"/>.
-        /// </remarks>
         public List<TerminalSessionInfo> GetSessionTerminals()
         {
             string data = Get(SessionTerminalsKey);
             if (string.IsNullOrEmpty(data))
                 return null;
 
-            List<TerminalSessionInfo> result;
+            var result = new List<TerminalSessionInfo>();
             try
             {
-                result = SessionTerminalsFormat.Read(data);
+                foreach (string entry in data.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string[] parts = entry.Split('|');
+                    if (parts.Length >= 2 &&
+                        float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float size))
+                    {
+                        var info = new TerminalSessionInfo
+                        {
+                            WorkingDirectory = parts[0],
+                            FontSize = size
+                        };
+                        // Custom title is optional (third part)
+                        if (parts.Length >= 3 && !string.IsNullOrEmpty(parts[2]))
+                        {
+                            info.CustomTitle = parts[2];
+                        }
+                        result.Add(info);
+                    }
+                }
             }
             catch
             {
-                return null;
-            }
-
-            if (result == null)
-            {
-                System.Diagnostics.Trace.WriteLine("[SettingsService.GetSessionTerminals] Unrecognised SessionTerminals value; restoring no panes.");
                 return null;
             }
 
@@ -1321,11 +916,6 @@ namespace MultiTerminal.Services
             // TerminalDocument / statusline renderer on restore. Empty/null titles are left
             // untouched — distinct unnamed terminals are legitimately distinct.
             result = DedupByCustomTitle(result, "GetSessionTerminals");
-
-            // Every restored pane key is a well-formed GUID no other restored pane holds, and no link
-            // points at an ambiguous one (pipeline Run 1). After the dedup, so a dropped duplicate
-            // terminal's key does not count.
-            SessionTerminalsFormat.NormalizePaneKeys(result);
 
             return result.Count > 0 ? result : null;
         }
@@ -1359,9 +949,8 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Saves the terminal sessions for the next run, as one line of versioned JSON (task
-        /// d71bb221, pipeline Run 1): every field — directory, title, pane key, helper link — is
-        /// escaped, so no value can reach another field. See <see cref="SessionTerminalsFormat"/>.
+        /// Saves the terminal sessions for the next run.
+        /// Format: "dir1|size1|title1;dir2|size2|title2;..."
         /// </summary>
         public void SetSessionTerminals(List<TerminalSessionInfo> terminals)
         {
@@ -1376,7 +965,15 @@ namespace MultiTerminal.Services
             // duplicate that a later restore could re-materialize (task d14048ef).
             terminals = DedupByCustomTitle(terminals, "SetSessionTerminals");
 
-            Set(SessionTerminalsKey, SessionTerminalsFormat.Write(terminals));
+            var entries = new List<string>();
+            foreach (var t in terminals)
+            {
+                string dir = t.WorkingDirectory ?? "";
+                string size = t.FontSize.ToString("F1", CultureInfo.InvariantCulture);
+                string title = t.CustomTitle ?? "";
+                entries.Add($"{dir}|{size}|{title}");
+            }
+            Set(SessionTerminalsKey, string.Join(";", entries));
         }
 
         /// <summary>
@@ -1417,18 +1014,6 @@ namespace MultiTerminal.Services
         {
             Set(DefaultWorkingDirectoryKey, path ?? "");
         }
-
-        /// <summary>
-        /// The Quiet start value chosen for the last project created in the New Project dialog,
-        /// which pre-fills the next one (Owner decision, GitHub #34 / task e0fa9d90). False until
-        /// a project has been created with it, so the dialog starts at today's behaviour.
-        /// </summary>
-        public bool GetLastNewProjectQuietStart() =>
-            string.Equals(Get(LastNewProjectQuietStartKey), "true", StringComparison.OrdinalIgnoreCase);
-
-        /// <summary>Records the Quiet start value of the project the dialog just created.</summary>
-        public void SetLastNewProjectQuietStart(bool quietStart) =>
-            Set(LastNewProjectQuietStartKey, quietStart ? "true" : "false");
 
         /// <summary>
         /// Gets the last working directory.
@@ -1752,129 +1337,6 @@ namespace MultiTerminal.Services
             {
                 System.Diagnostics.Debug.WriteLine($"[MultiTerminal] Failed to protect secret '{key}': {ex.Message}");
             }
-        }
-
-        // ----------------------------------------------------------------------------
-        // GitHub App identity (task b42b1883) — agents comment as a bot, not as the Owner.
-        //
-        // ⚠️ THE PRIVATE KEY GETS EXACTLY ONE COPY, AND IT LIVES HERE.
-        // Never per-project, never in SQLite, never in a repo. `.claude/project.json` is
-        // COMMITTED, so a key placed there would be published; MT's SQLite is readable by any
-        // agent that can run a shell command. Either would rebuild the credential-exposure
-        // problem this ticket exists to remove, with more moving parts. The routing values
-        // (app id, slug, installation id) are deliberately NOT secret and NOT protected — they
-        // say WHICH installation to authenticate as, never how to authenticate.
-        //
-        // What an agent is meant to hold is a ~1h installation token minted FROM this key by
-        // TokenService, fetched per operation. The key itself never leaves this process.
-        //
-        // Honest limit, stated so nobody oversells it later: the PEM is long-lived and it IS on
-        // disk. DPAPI (CurrentUser) means another Windows user on this machine cannot read it and
-        // a copied settings.txt is inert elsewhere — it does NOT stop code running as this user.
-        // The real gain is that the key is not directly usable against the API, tokens are narrow
-        // and expire, and rotation is cheap.
-        // ----------------------------------------------------------------------------
-        private const string GitHubAppIdKey = "GitHub.App.Id";
-        private const string GitHubAppSlugKey = "GitHub.App.Slug";
-        private const string GitHubAppClientIdKey = "GitHub.App.ClientId";
-        private const string GitHubAppDefaultInstallationIdKey = "GitHub.App.DefaultInstallationId";
-        private const string GitHubAppPrivateKeyPemKey = "GitHub.App.PrivateKeyPem";      // DPAPI
-        private const string GitHubAppClientSecretKey = "GitHub.App.ClientSecret";        // DPAPI
-        private const string GitHubAppWebhookSecretKey = "GitHub.App.WebhookSecret";      // DPAPI
-
-        // --- Non-secret routing: which App / which installation, never how to authenticate ---
-
-        /// <summary>Numeric GitHub App id, or null when no App is registered.</summary>
-        public string GetGitHubAppId() => Get(GitHubAppIdKey);
-
-        /// <summary>Sets, or (null/blank) clears, the GitHub App id.</summary>
-        public void SetGitHubAppId(string value) => SetOrRemove(GitHubAppIdKey, value);
-
-        /// <summary>
-        /// The App's slug (e.g. <c>clarionlive-agent</c>). Comments render as <c>{slug}[bot]</c>, so
-        /// this is what the acceptance check compares against — worth storing rather than re-deriving.
-        /// </summary>
-        public string GetGitHubAppSlug() => Get(GitHubAppSlugKey);
-
-        /// <summary>Sets, or (null/blank) clears, the App slug.</summary>
-        public void SetGitHubAppSlug(string value) => SetOrRemove(GitHubAppSlugKey, value);
-
-        /// <summary>OAuth client id from the manifest conversion. Semi-public; not protected.</summary>
-        public string GetGitHubAppClientId() => Get(GitHubAppClientIdKey);
-
-        /// <summary>Sets, or (null/blank) clears, the OAuth client id.</summary>
-        public void SetGitHubAppClientId(string value) => SetOrRemove(GitHubAppClientIdKey, value);
-
-        /// <summary>
-        /// Fallback installation id used when a project declares no routing of its own. Both repos in
-        /// play are under one account, so one installation covers them; per-project routing exists for
-        /// the case where that stops being true, not because it is needed today.
-        /// </summary>
-        public string GetGitHubAppDefaultInstallationId() => Get(GitHubAppDefaultInstallationIdKey);
-
-        /// <summary>Sets, or (null/blank) clears, the fallback installation id.</summary>
-        public void SetGitHubAppDefaultInstallationId(string value) => SetOrRemove(GitHubAppDefaultInstallationIdKey, value);
-
-        // --- DPAPI-protected App secrets (decrypted on read; null when unset/undecryptable) ---
-
-        /// <summary>
-        /// The App's RSA private key, PEM-encoded. Multi-line plaintext is fine: SetProtected stores the
-        /// base64 of the DPAPI blob, which is a single line, and Load() splits on the FIRST '=' so the
-        /// base64 padding survives intact.
-        /// <para>⚠️ Callers must never log this, return it over REST, or place it in a process
-        /// environment. It exists to sign a short-lived JWT inside MT and for nothing else.</para>
-        /// </summary>
-        public string GetGitHubAppPrivateKeyPem() => GetProtected(GitHubAppPrivateKeyPemKey);
-
-        /// <summary>Stores the App private key DPAPI-protected, or (null/blank) removes it.</summary>
-        public void SetGitHubAppPrivateKeyPem(string value) => SetProtected(GitHubAppPrivateKeyPemKey, value);
-
-        /// <summary>OAuth client secret from the manifest conversion.</summary>
-        public string GetGitHubAppClientSecret() => GetProtected(GitHubAppClientSecretKey);
-
-        /// <summary>Stores the OAuth client secret DPAPI-protected, or (null/blank) removes it.</summary>
-        public void SetGitHubAppClientSecret(string value) => SetProtected(GitHubAppClientSecretKey, value);
-
-        /// <summary>
-        /// Webhook secret returned by the manifest conversion. The manifest requests no webhook, so this
-        /// is unused today — stored rather than discarded because it cannot be retrieved again later,
-        /// and regenerating it means a new App.
-        /// </summary>
-        public string GetGitHubAppWebhookSecret() => GetProtected(GitHubAppWebhookSecretKey);
-
-        /// <summary>Stores the webhook secret DPAPI-protected, or (null/blank) removes it.</summary>
-        public void SetGitHubAppWebhookSecret(string value) => SetProtected(GitHubAppWebhookSecretKey, value);
-
-        /// <summary>
-        /// True when an App private key is stored, WITHOUT decrypting it. Use this for "is the bot
-        /// configured?" checks so a status read never handles the key material.
-        /// </summary>
-        public bool HasGitHubAppPrivateKey() => !string.IsNullOrWhiteSpace(Get(GitHubAppPrivateKeyPemKey));
-
-        /// <summary>
-        /// True when the App is registered AND routable — an id and a key, which is the minimum needed
-        /// to mint a token. Does not decrypt anything.
-        /// </summary>
-        public bool IsGitHubAppConfigured() =>
-            !string.IsNullOrWhiteSpace(Get(GitHubAppIdKey)) && HasGitHubAppPrivateKey();
-
-        /// <summary>
-        /// Removes every stored GitHub App value, secret and routing alike.
-        /// <para>This is the local half of revocation and exists because the ticket's acceptance is
-        /// "revoking the installation stops agent access immediately, with no leftover credential that
-        /// still works". Revoking on GitHub's side is what actually withdraws access; this makes sure MT
-        /// is not left holding a key it will keep trying to sign with, and that a re-registration starts
-        /// from nothing rather than inheriting half a previous App's identity.</para>
-        /// </summary>
-        public void ClearGitHubApp()
-        {
-            Remove(GitHubAppIdKey);
-            Remove(GitHubAppSlugKey);
-            Remove(GitHubAppClientIdKey);
-            Remove(GitHubAppDefaultInstallationIdKey);
-            Remove(GitHubAppPrivateKeyPemKey);
-            Remove(GitHubAppClientSecretKey);
-            Remove(GitHubAppWebhookSecretKey);
         }
 
         private void Load()

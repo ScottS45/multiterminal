@@ -64,15 +64,6 @@ namespace MultiTerminal.Terminal
         private WebView2 _webView;
         private bool _isInitialized;
         private bool _isInitializing;
-
-        // Host-side copy of the terminal menu's open state (SetContextMenuOpen), read by the Esc
-        // handler below on the UI thread, so it needs no round trip to the page (11edbec4).
-        // terminal.html keeps its own mirror of both (contextMenuOpen, swallowEscapeUntilKeyUp).
-        private bool _contextMenuOpen;
-
-        // Which Esc events are taken from the page once the menu is dismissed: the dismissing
-        // press's auto-repeats and keyup too, with no time-based expiry (see EscapeMenuLatch).
-        private readonly EscapeMenuLatch _escapeLatch = new EscapeMenuLatch();
         private TerminalTheme _theme = TerminalTheme.Dark;
         private float _fontSize = 10f;
         private int _cols = 80;
@@ -86,10 +77,8 @@ namespace MultiTerminal.Terminal
         private volatile bool _writeScheduled;
         private readonly object _writeLock = new object();
 
-        // Enter-key acknowledgment correlation (task f420feeb, census F2). The decision itself lives
-        // in EnterAckRegistry, which is pure and therefore testable — this control cannot be
-        // instantiated in a test. See that class for what the single shared field used to get wrong.
-        private readonly EnterAckRegistry _enterAcks = new();
+        // TaskCompletionSource for Enter key acknowledgment synchronization
+        private System.Threading.Tasks.TaskCompletionSource<bool> _enterAckTcs;
 
         // Output change tracking for Enter key retry mechanism
         private DateTime _lastOutputTime = DateTime.MinValue;
@@ -103,6 +92,7 @@ namespace MultiTerminal.Terminal
         /// Debug log sink, wired by the owning TerminalControl. Null until wired, so all
         /// call sites use the null-conditional.
         /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public DebugLogService DebugLogService { get; set; }
 
         /// <summary>
@@ -149,11 +139,6 @@ namespace MultiTerminal.Terminal
         /// Event fired when a context menu is requested (right-click).
         /// </summary>
         public event EventHandler<TerminalContextMenuEventArgs> ContextMenuRequested;
-
-        /// <summary>
-        /// Event fired when Esc is pressed while the context menu is open; the host closes it.
-        /// </summary>
-        public event EventHandler ContextMenuDismissRequested;
 
         /// <summary>
         /// Event fired when WebView2 initialization completes.
@@ -209,13 +194,6 @@ namespace MultiTerminal.Terminal
                 Dock = DockStyle.Fill,
                 Name = "webView"
             };
-
-            // Raised by the WinForms WebView2 from CoreWebView2Controller.AcceleratorKeyPressed,
-            // with e.Handled passed back (checked in Microsoft.Web.WebView2.WinForms
-            // 1.0.3800.47). Escape is always an accelerator, so this sees Esc before the page.
-            _webView.KeyDown += OnWebViewKeyDown;
-            _webView.KeyUp += OnWebViewKeyUp;
-            _webView.LostFocus += OnWebViewLostFocus;
 
             Controls.Add(_webView);
 
@@ -364,18 +342,7 @@ namespace MultiTerminal.Terminal
                         break;
 
                     case "paste":
-                        PasteFromClipboard();
-                        break;
-
-                    case "log":
-                        OnPageLog(message.Level, message.Message);
-                        break;
-
-                    case "dismissContextMenu":
-                        // Esc pressed while the Shift+Right-click menu was open (GH #24). The page's
-                        // path: normally OnWebViewKeyDown has already taken the Esc (11edbec4).
-                        DebugLogService?.Trace("WebViewTerminalRenderer", "dismissContextMenu from page (host-side menu flag: " + _contextMenuOpen + ")");
-                        ContextMenuDismissRequested?.Invoke(this, EventArgs.Empty);
+                        OnPasteRequested();
                         break;
 
                     case "copy":
@@ -383,8 +350,8 @@ namespace MultiTerminal.Terminal
                         break;
 
                     case "enterAck":
-                        // Complete ONLY the waiter that asked for this Enter (task f420feeb).
-                        OnEnterAcknowledged(message.EnterJobId);
+                        // Complete the TaskCompletionSource to signal Enter was processed
+                        _enterAckTcs?.TrySetResult(true);
                         break;
                 }
             }
@@ -424,18 +391,6 @@ namespace MultiTerminal.Terminal
             TerminalResized?.Invoke(this, new TerminalSizeEventArgs(_cols, _rows));
         }
 
-        /// <summary>Inputs at least this long (a paste, not a keystroke) are logged with their size.</summary>
-        private const int LargeInputLogThreshold = 1024;
-
-        private static readonly byte[] BracketedPasteStart = Encoding.ASCII.GetBytes("\x1b[200~");
-        private static readonly byte[] BracketedPasteEnd = Encoding.ASCII.GetBytes("\x1b[201~");
-
-        private static bool StartsWith(byte[] data, byte[] prefix) =>
-            data.Length >= prefix.Length && data.AsSpan(0, prefix.Length).SequenceEqual(prefix);
-
-        private static bool EndsWith(byte[] data, byte[] suffix) =>
-            data.Length >= suffix.Length && data.AsSpan(data.Length - suffix.Length).SequenceEqual(suffix);
-
         private void OnTerminalInput(string base64Data)
         {
             if (string.IsNullOrEmpty(base64Data)) return;
@@ -462,20 +417,6 @@ namespace MultiTerminal.Terminal
                     // Alt+V
                     AltVKeyPressed?.Invoke(this, EventArgs.Empty);
                     return; // Don't send to terminal
-                }
-
-                bool bracketed = StartsWith(data, BracketedPasteStart);
-                if (bracketed || data.Length >= LargeInputLogThreshold)
-                {
-                    // A paste arrives as one input message. Logging its size lets a truncated
-                    // paste (GH #24.3) be told apart: was it short here, or lost after ConPTY?
-                    // For a bracketed paste, also whether the closing ESC[201~ is present — a
-                    // lost closer leaves the app stuck inside the paste. Sizes and flags only,
-                    // never content.
-                    string bracketInfo = bracketed
-                        ? $" (bracketed: starts=true, ends={EndsWith(data, BracketedPasteEnd).ToString().ToLowerInvariant()})"
-                        : string.Empty;
-                    DebugLogService?.Info("WebViewTerminalRenderer", $"Input: {data.Length} bytes forwarded to ConPTY{bracketInfo}");
                 }
 
                 DataReceived?.Invoke(data);
@@ -513,134 +454,27 @@ namespace MultiTerminal.Terminal
         private void OnContextMenuRequested(int x, int y, string selectedText)
         {
             var location = new Point(x, y);
-            try
+            ContextMenuRequested?.Invoke(this, new TerminalContextMenuEventArgs(location, selectedText));
+        }
+
+        private void OnPasteRequested()
+        {
+            // Read clipboard on UI thread and send to terminal
+            if (System.Windows.Forms.Clipboard.ContainsText())
             {
-                ContextMenuRequested?.Invoke(this, new TerminalContextMenuEventArgs(location, selectedText));
-            }
-            finally
-            {
-                // The page marked its menu open when it asked (terminal.html requestContextMenu). Only
-                // a shown menu ever clears that (Closed -> contextMenu:0), so a host with no
-                // subscriber (the Oracle pane) or a handler that threw before showing would leave
-                // every later Esc swallowed. ContextMenuStrip.Show does not block, so the flag is
-                // set here only if a menu really is up. An exception still reaches the caller's
-                // catch and is logged there.
-                if (!_contextMenuOpen && _isInitialized && _webView?.CoreWebView2 != null)
+                string text = System.Windows.Forms.Clipboard.GetText();
+                if (!string.IsNullOrEmpty(text))
                 {
-                    DebugLogService?.Trace("WebViewTerminalRenderer", "Menu requested but none shown; clearing the page's menu flag");
-                    _webView.CoreWebView2.PostWebMessageAsString("contextMenu:0");
+                    byte[] data = System.Text.Encoding.UTF8.GetBytes(text);
+                    DataReceived?.Invoke(data);
                 }
             }
-        }
-
-        /// <summary>Longest page log message written to the debug log; the text comes from the page.</summary>
-        private const int MaxPageLogLength = 500;
-
-        private void OnPageLog(string level, string text)
-        {
-            if (DebugLogService == null) return;
-            text ??= string.Empty;
-            if (text.Length > MaxPageLogLength) text = text.Substring(0, MaxPageLogLength) + "...";
-
-            switch (level)
-            {
-                case "info": DebugLogService.Info("terminal.html", text); break;
-                case "warning": DebugLogService.Warning("terminal.html", text); break;
-                case "error": DebugLogService.Error("terminal.html", text); break;
-                default: DebugLogService.Trace("terminal.html", text); break;
-            }
-        }
-
-        /// <summary>
-        /// Pastes the clipboard into the terminal (GH #24). The ONE paste path: Ctrl+V,
-        /// right-click and the context menu's Paste all end here. The text goes back to xterm.js
-        /// as <c>paste:&lt;base64&gt;</c> and through <c>term.paste()</c>, which applies bracketed
-        /// paste when the app enabled it — writing the text straight to ConPTY, as this used to,
-        /// made the app see it as typed keys. Must run on the UI thread (clipboard is STA).
-        /// </summary>
-        public void PasteFromClipboard()
-        {
-            if (!_isInitialized || _webView?.CoreWebView2 == null)
-            {
-                DebugLogService?.Info("WebViewTerminalRenderer", "Paste ignored: terminal view not ready");
-                return;
-            }
-
-            string text;
-            try
-            {
-                text = ClipboardPaste.ResolvePasteText(
-                    System.Windows.Forms.Clipboard.GetDataObject(),
-                    ClipboardPaste.DefaultImageDirectory,
-                    DateTime.Now);
-            }
-            catch (Exception ex)
-            {
-                // Clipboard locked by another process, or the bitmap could not be saved.
-                DebugLogService?.Error("WebViewTerminalRenderer", "Paste failed: " + ex.Message);
-                return;
-            }
-
-            if (string.IsNullOrEmpty(text)) return;
-
-            byte[] utf8 = Encoding.UTF8.GetBytes(text);
-            DebugLogService?.Info("WebViewTerminalRenderer", $"Paste: {text.Length} chars, {utf8.Length} UTF-8 bytes sent to xterm.js");
-            _webView.CoreWebView2.PostWebMessageAsString("paste:" + Convert.ToBase64String(utf8));
-        }
-
-        /// <summary>
-        /// Tells xterm.js whether the Shift+Right-click menu is showing, so an Esc meant for the
-        /// menu is swallowed there instead of reaching the app (GH #24).
-        /// </summary>
-        public void SetContextMenuOpen(bool open)
-        {
-            _contextMenuOpen = open;
-            DebugLogService?.Trace("WebViewTerminalRenderer", "SetContextMenuOpen(" + open + "), posted to page: " + (_isInitialized && _webView?.CoreWebView2 != null));
-            if (_isInitialized && _webView?.CoreWebView2 != null)
-            {
-                _webView.CoreWebView2.PostWebMessageAsString(open ? "contextMenu:1" : "contextMenu:0");
-            }
-        }
-
-        /// <summary>
-        /// Esc while the terminal menu is open closes it, and the page never sees the key (11edbec4).
-        /// The ContextMenuStrip cannot do this itself: keyboard focus stays in WebView2's
-        /// browser-process window, outside the WinForms message loop its menu filter watches, so
-        /// the dropdown never receives the key. Handling it here does not depend on the page
-        /// knowing the menu is open, which the page-side swallow in terminal.html does.
-        /// </summary>
-        private void OnWebViewKeyDown(object sender, KeyEventArgs e)
-        {
-            if (_escapeLatch.OnKeyDown(e.KeyCode == Keys.Escape, _contextMenuOpen, out bool dismiss))
-            {
-                e.Handled = true;
-            }
-
-            if (dismiss)
-            {
-                DebugLogService?.Trace("WebViewTerminalRenderer", "Esc with the terminal menu open: handled host-side, dismissing");
-                ContextMenuDismissRequested?.Invoke(this, EventArgs.Empty);
-            }
-        }
-
-        private void OnWebViewKeyUp(object sender, KeyEventArgs e)
-        {
-            if (_escapeLatch.OnKeyUp(e.KeyCode == Keys.Escape))
-            {
-                e.Handled = true;
-            }
-        }
-
-        // A keyup that lands elsewhere (focus moved, app deactivated) must not leave the latch set.
-        private void OnWebViewLostFocus(object sender, EventArgs e)
-        {
-            _escapeLatch.OnLostFocus();
         }
 
         private void OnCopyRequested(string text)
         {
             // Write the selection to the Windows clipboard on the UI thread.
-            // Mirrors PasteFromClipboard: the WebView2 page is hosted from a file://
+            // Mirrors OnPasteRequested: the WebView2 page is hosted from a file://
             // URL where navigator.clipboard.writeText silently fails, so Ctrl-C
             // (and right-click Copy) must route the copy through the host instead.
             if (!string.IsNullOrEmpty(text))
@@ -903,23 +737,14 @@ namespace MultiTerminal.Terminal
         }
 
         /// <summary>
-        /// Sends Enter by escalating through three send methods, retrying for as long as the SEND
-        /// itself reports failure.
-        ///
-        /// <para>⚠️ WHAT IT DOES NOT DO (task 8b270b37). This comment used to say it "detects if
-        /// Claude is busy by monitoring terminal output changes" and "retries with exponential
-        /// backoff". Neither was ever true: the output time was copied into a local nothing read, and
-        /// no delay is taken between attempts. A retry happens ONLY when a send fails — an attempt
-        /// whose acknowledgment did not arrive within 3s, or which threw. An acknowledged attempt is
-        /// reported as success whether or not a prompt was submitted, because the acknowledgment
-        /// cannot tell the two apart (see the <c>sendEnter</c> case in <c>Terminal/terminal.html</c>).
-        /// Nothing in MT checks that a typed prompt was submitted; a spawned helper's job avoids the
-        /// question: the helper collects it with <c>get_my_spawn_job</c>, so it is never typed.</para>
+        /// Sends Enter key with retry mechanism and output monitoring.
+        /// Detects if Claude is busy by monitoring terminal output changes.
+        /// Retries with exponential backoff if Enter is ignored.
         /// </summary>
-        /// <param name="maxRetries">Maximum number of attempts, across all three methods.</param>
-        /// <param name="initialDelayMs">Currently UNUSED: threaded in from <c>ConfigureEnterRetry</c> and the public overloads, read by nothing. Left in place because removing it is an API change.</param>
-        /// <param name="cancellationToken">Cancellation token.</param>
-        /// <returns>True when one attempt's send was acknowledged (Method 1) or completed without throwing (Methods 2 and 3) — the keypress was delivered, NOT that a prompt was submitted.</returns>
+        /// <param name="maxRetries">Maximum number of retry attempts</param>
+        /// <param name="initialDelayMs">Initial retry delay in milliseconds</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <returns>True if Enter was successfully processed.</returns>
         private async System.Threading.Tasks.Task<bool> SendEnterWithRetryAsync(int maxRetries, int initialDelayMs, System.Threading.CancellationToken cancellationToken)
         {
             if (!_isInitialized || _webView?.CoreWebView2 == null)
@@ -940,6 +765,13 @@ namespace MultiTerminal.Terminal
                 {
                     DebugLogService?.Trace("WebViewTerminalRenderer", $"SendEnterWithRetryAsync cancelled at attempt {attempt}");
                     return false;
+                }
+
+                // Capture output time before sending Enter
+                DateTime outputTimeBefore;
+                lock (_outputTimeLock)
+                {
+                    outputTimeBefore = _lastOutputTime;
                 }
 
                 // Determine which method to use based on attempt number
@@ -995,11 +827,10 @@ namespace MultiTerminal.Terminal
                     continue;
                 }
 
-                // The send was acknowledged (Method 1) or completed without throwing (Methods 2 and 3).
-                // ⚠️ NOT "the Enter was processed", which this used to claim (task 8b270b37): the
-                // page acks on ANY cursor movement — including a CR the composer took as a newline —
-                // and acks again when its own 500ms poll expires.
-                DebugLogService?.Trace("WebViewTerminalRenderer", $"{methodName} send acknowledged (not a submission guarantee).");
+                // Success! The JavaScript side (for Method 1) now verifies cursor movement
+                // before sending acknowledgment, so we can trust that the Enter was processed.
+                // For Method 2 and 3, the Enter key was sent via focus or SendInput API.
+                DebugLogService?.Trace("WebViewTerminalRenderer", $"✅ {methodName} succeeded! Enter key processed.");
                 return true;
             }
 
@@ -1057,83 +888,29 @@ namespace MultiTerminal.Terminal
         }
 
         /// <summary>
-        /// Completes the waiter for one acknowledged Enter, and REPORTS WHICH PATH IT TOOK.
-        /// <para>⚠️ The compatibility path logs at Warning on success, which reads like an
-        /// over-reaction and is not. If the page's id echo were broken — a mistyped field, or an
-        /// echo added to only one of terminal.html's two ack sites — every ack would arrive id-less
-        /// and be silently rescued here. Enters would complete promptly, the suite would stay green,
-        /// and the correlation this exists to provide would never run once. So routine firing of
-        /// that path is not compatibility working; it is the fix not working, and this log is the
-        /// only thing that can tell the two apart at runtime.</para>
-        /// </summary>
-        /// <param name="jobId">Job id carried by the ack; null/empty only from a page predating it.</param>
-        private void OnEnterAcknowledged(string jobId)
-        {
-            switch (_enterAcks.Complete(jobId))
-            {
-                case EnterAckOutcome.Correlated:
-                    break;
-
-                case EnterAckOutcome.NoWaiter:
-                    // Worded for BOTH shapes. It used to name a job id unconditionally, which read as
-                    // nonsense for an id-less ack arriving when nothing was outstanding — the case
-                    // that used to be misreported as "multiple waiters" (see EnterAckOutcome).
-                    DebugLogService?.Trace(
-                        "WebViewTerminalRenderer",
-                        string.IsNullOrEmpty(jobId)
-                            ? "enterAck carried no job id and nothing was waiting — dropped"
-                            : $"enterAck for job '{jobId}' has no waiter (already timed out) — dropped");
-                    break;
-
-                case EnterAckOutcome.CompatibilitySingleWaiter:
-                    DebugLogService?.Warning("WebViewTerminalRenderer", "enterAck carried NO job id — released the single outstanding waiter via the compatibility path. If this is routine, terminal.html is not echoing the id and per-job correlation is NOT in effect.");
-                    break;
-
-                case EnterAckOutcome.AmbiguousDropped:
-                    DebugLogService?.Warning("WebViewTerminalRenderer", "enterAck carried NO job id while multiple waiters were outstanding — dropped rather than guess which caller it belonged to.");
-                    break;
-            }
-        }
-
-        /// <summary>
         /// Try sending Enter via JS with acknowledgment wait.
         /// </summary>
         private async System.Threading.Tasks.Task<bool> TrySendEnterViaJsAsync()
         {
             if (_webView?.CoreWebView2 == null) return false;
 
-            // Identity per request (task f420feeb).
-            var (jobId, ack) = _enterAcks.Register();
+            _enterAckTcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+            _webView.CoreWebView2.PostWebMessageAsString("sendEnter:");
 
-            try
+            // Increased timeout for reliability under high load (3s instead of 1.5s)
+            var timeout = System.Threading.Tasks.Task.Delay(3000);
+            var completed = await System.Threading.Tasks.Task.WhenAny(_enterAckTcs.Task, timeout);
+
+            // Log TaskCompletionSource timeout explicitly for monitoring
+            if (completed == timeout)
             {
-                _webView.CoreWebView2.PostWebMessageAsString("sendEnter:" + jobId);
-
-                // Increased timeout for reliability under high load (3s instead of 1.5s)
-                var timeout = System.Threading.Tasks.Task.Delay(3000);
-                var completed = await System.Threading.Tasks.Task.WhenAny(ack, timeout);
-
-                // Log TaskCompletionSource timeout explicitly for monitoring
-                if (completed == timeout)
-                {
-                    DebugLogService?.Trace("WebViewTerminalRenderer", $"⚠️ TaskCompletionSource TIMEOUT after 3000ms - Enter acknowledgment not received (job {jobId})");
-                    return false;
-                }
-
-                // ⚠️ AWAIT THE TASK THIS CALL CREATED. The previous version re-read the shared field
-                // here and called .Result on it, so a concurrent injection that had replaced the field
-                // turned this line into a blocking wait on an incomplete TaskCompletionSource — on the
-                // UI thread. `ack` is a local and cannot be swapped out from under it.
-                bool result = await ack;
-                DebugLogService?.Trace("WebViewTerminalRenderer", $"TaskCompletionSource completed successfully (job {jobId}, result={result})");
-                return result;
+                DebugLogService?.Trace("WebViewTerminalRenderer", "⚠️ TaskCompletionSource TIMEOUT after 3000ms - Enter acknowledgment not received");
+                return false;
             }
-            finally
-            {
-                // Timed-out and faulted attempts must not accumulate: this runs up to 5 times per
-                // failed injection and the renderer outlives every one of them.
-                _enterAcks.Release(jobId);
-            }
+
+            var result = _enterAckTcs.Task.Result;
+            DebugLogService?.Trace("WebViewTerminalRenderer", $"TaskCompletionSource completed successfully (result={result})");
+            return result;
         }
 
         /// <summary>
@@ -1184,16 +961,12 @@ namespace MultiTerminal.Terminal
         /// <summary>
         /// Sends Enter key via xterm.js input path (synchronous, no acknowledgment).
         /// Use SendEnterViaXtermAsync for reliable synchronization.
-        /// <para>Sends the sentinel job id <c>fire-and-forget</c> rather than an empty one (task
-        /// f420feeb). It has no waiter by definition, and the sentinel makes the resulting ack match
-        /// nothing instead of arriving id-less and tripping OnEnterAcknowledged's single-waiter
-        /// shim — which would complete a REAL concurrent injection's wait with this method's ack.</para>
         /// </summary>
         public void SendEnterViaXterm()
         {
             if (_isInitialized && _webView?.CoreWebView2 != null)
             {
-                _webView.CoreWebView2.PostWebMessageAsString("sendEnter:fire-and-forget");
+                _webView.CoreWebView2.PostWebMessageAsString("sendEnter:");
             }
         }
 
@@ -1207,9 +980,6 @@ namespace MultiTerminal.Terminal
                     {
                         _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
                     }
-                    _webView.KeyDown -= OnWebViewKeyDown;
-                    _webView.KeyUp -= OnWebViewKeyUp;
-                    _webView.LostFocus -= OnWebViewLostFocus;
                     _webView.Dispose();
                     _webView = null;
                 }
@@ -1230,18 +1000,6 @@ namespace MultiTerminal.Terminal
             public int X { get; set; }
             public int Y { get; set; }
             public string SelectedText { get; set; }
-
-            /// <summary>
-            /// Job id echoed back on an <c>enterAck</c> (task f420feeb). Carried as a STRING, not a
-            /// number: ParseJsonMessage's number branch reads digits only, so a wrapped (negative)
-            /// counter would parse as garbage. A string round-trips whatever the counter produces.
-            /// </summary>
-            public string EnterJobId { get; set; }
-
-            /// <summary>Level and text of a <c>log</c> message from the page.</summary>
-            public string Level { get; set; }
-
-            public string Message { get; set; }
         }
 
         /// <summary>
@@ -1346,9 +1104,6 @@ namespace MultiTerminal.Terminal
                 case "data": msg.Data = value; break;
                 case "title": msg.Title = value; break;
                 case "selectedtext": msg.SelectedText = value; break;
-                case "enterjobid": msg.EnterJobId = value; break;
-                case "level": msg.Level = value; break;
-                case "message": msg.Message = value; break;
             }
         }
 

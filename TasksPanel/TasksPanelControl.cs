@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -69,25 +69,13 @@ namespace MultiTerminal.TasksPanel
         /// Raised when the user requests to inject a task into a terminal.
         /// </summary>
         public event EventHandler<InjectMessageEventArgs> InjectRequested;
+        public event Action<string, string, string> RunTaskRequested;
+        internal event Action<string, string> ArtifactRequested;
 
         /// <summary>
         /// Raised when the WebView2 zoom factor changes (e.g. Ctrl+wheel).
         /// </summary>
         public event EventHandler<double> ZoomChanged;
-
-        /// <summary>
-        /// Raised when the user selects a card. The argument is the task id, or null when the
-        /// selection was cleared (task f5744489).
-        /// </summary>
-        /// <remarks>
-        /// <para>This replaced <c>PlanGraphRequested</c>, and the difference is the point of the
-        /// ticket. That event carried a request to go and OPEN something elsewhere — it had to name
-        /// an assignee, because the host then had to decide whose terminal HUD to commandeer. This
-        /// one reports a fact about the board and nothing else; the only thing listening is the
-        /// board's own HUD, sitting in the same panel.</para>
-        /// <para>No assignee travels with it, because no other window is involved any more.</para>
-        /// </remarks>
-        public event EventHandler<string> TaskSelected;
 
         /// <summary>
         /// Set the zoom factor for this panel. Applies immediately if initialized, otherwise deferred.
@@ -144,7 +132,12 @@ namespace MultiTerminal.TasksPanel
             // Only initialize if Initialize() was already called with a broker
             if (!_initializePending || _isInitializing || _isInitialized) return;
             DebugLog("OnHandleCreated: proceeding to InitializeWebView2Async");
-            await InitializeWebView2Async();
+            // Creating WebView2 inside a dock-layout restore can reenter its UI loop.
+            // Queue initialization after the current layout operation has returned.
+            BeginInvoke((Action)(async () =>
+            {
+                if (!IsDisposed && !Disposing && IsHandleCreated) await InitializeWebView2Async();
+            }));
         }
 
         /// <summary>
@@ -261,6 +254,23 @@ namespace MultiTerminal.TasksPanel
             PostMessage($"{{\"type\":\"error\",\"message\":\"{escaped}\"}}");
         }
 
+        private bool _sideDocked;
+        private bool? _collapsed;
+        internal event Action<bool> CollapseRequested;
+
+        internal void SetDockLayout(bool sideDocked, bool? collapsed)
+        {
+            _sideDocked = sideDocked;
+            _collapsed = collapsed;
+            SendDockLayout();
+        }
+
+        private void SendDockLayout()
+        {
+            if (_webView?.CoreWebView2 != null)
+                PostMessage(JsonSerializer.Serialize(new { type = "dock_layout", sideDocked = _sideDocked, collapsed = _collapsed }));
+        }
+
         private void OnWebViewInitialized(object sender, CoreWebView2InitializationCompletedEventArgs e)
         {
             DebugLog($"OnWebViewInitialized: success={e.IsSuccess}");
@@ -361,6 +371,11 @@ namespace MultiTerminal.TasksPanel
                         OnPanelReady();
                         break;
 
+                    case "set_board_collapse":
+                        if (root.TryGetProperty("collapsed", out var collapsed) && collapsed.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            CollapseRequested?.Invoke(collapsed.GetBoolean());
+                        break;
+
                     case "task_drag_start":
                         {
                             var dragTaskId = root.TryGetProperty("taskId", out var dtid) ? dtid.GetString() : null;
@@ -396,22 +411,6 @@ namespace MultiTerminal.TasksPanel
                     case "task_drag_end":
                         ClearPendingDragData();
                         DebugLog("Drag ended");
-                        break;
-
-                    case "card_selected":
-                        // Selection, not navigation (task f5744489). An absent or empty taskId is a
-                        // legitimate message meaning "selection cleared" — the card was deleted,
-                        // filtered out of view, or deselected — so it is forwarded as null rather
-                        // than dropped. Dropping it would leave the HUD describing a card the user
-                        // can no longer see.
-                        {
-                            string selectedId = root.TryGetProperty("taskId", out var selEl)
-                                ? selEl.GetString()
-                                : null;
-                            if (string.IsNullOrWhiteSpace(selectedId)) selectedId = null;
-                            TaskSelected?.Invoke(this, selectedId);
-                        }
-
                         break;
 
                     case "open_lifecycle_board":
@@ -509,6 +508,13 @@ namespace MultiTerminal.TasksPanel
                                         }
                                     }
                                 }
+
+                                PostMessage(JsonSerializer.Serialize(new
+                                {
+                                    type = "task_created",
+                                    taskId,
+                                    title = titleEl.GetString()
+                                }));
                             }
                             else
                             {
@@ -519,6 +525,36 @@ namespace MultiTerminal.TasksPanel
                                 PostErrorMessage(result?.Error ?? "Failed to create task");
                             }
                         }
+                        break;
+
+                    case "assign_profile":
+                        if (root.TryGetProperty("taskId", out var profileTaskEl) && root.TryGetProperty("profileId", out var profileIdEl))
+                        {
+                            string profileId = profileIdEl.GetString();
+                            if (!string.IsNullOrEmpty(profileId) && _broker?.GetProfile(profileId)?.Success != true)
+                            {
+                                PostErrorMessage("Choose an existing profile.");
+                                break;
+                            }
+                            var assignment = _broker?.UpdateTaskAssignee(profileTaskEl.GetString(), profileId);
+                            if (assignment?.Success == true)
+                                PostMessage(JsonSerializer.Serialize(new { type = "task_assigned", taskId = profileTaskEl.GetString(), profileId }));
+                            else PostErrorMessage(assignment?.Error ?? "Could not assign task.");
+                        }
+                        break;
+
+                    case "open_task_artifact":
+                        if (e.Source != MultiTerminal.API.PanelHosting.Origin + "/tasks-panel.html") break;
+                        if (!root.TryGetProperty("taskId", out var artifactTaskId) ||
+                            !root.TryGetProperty("target", out var artifactTarget)) break;
+                        var artifactTask = _broker?.GetTask(artifactTaskId.GetString());
+                        string target = artifactTarget.GetString();
+                        if (FilePreviewPanel.VisualProposalLink.FromTask(artifactTask).Any(link => link.Target == target))
+                            ArtifactRequested?.Invoke(artifactTask.ProjectId, target);
+                        break;
+                    case "run_task_with_profile":
+                        if (root.TryGetProperty("taskId", out var runTaskEl) && root.TryGetProperty("profileId", out var runProfileEl))
+                            RunTaskRequested?.Invoke(runTaskEl.GetString(), runProfileEl.GetString(), root.TryGetProperty("terminalKind", out var runKindEl) ? runKindEl.GetString() : null);
                         break;
 
                     case "claim_task":
@@ -596,19 +632,6 @@ namespace MultiTerminal.TasksPanel
                             if (reorderResult?.Success == false)
                             {
                                 PostErrorMessage(reorderResult.Error ?? "Failed to reorder task");
-                            }
-                            else if (reorderResult?.MergeOutcome?.NeedsAttention == true)
-                            {
-                                // Dragging a card into Done runs the auto-merge, and the
-                                // reorder itself SUCCEEDED — so this is not an error, but
-                                // the branch did not land and the person who dragged the
-                                // card is the only one positioned to act (task b88e7017,
-                                // pipeline Run 2 verifier). Without this the desktop
-                                // drag-to-done stays exactly as silent as the MCP tool
-                                // was before this ticket.
-                                PostErrorMessage(
-                                    "Task moved, but the auto-merge did not land: "
-                                    + reorderResult.MergeOutcome.Message);
                             }
                         }
                         break;
@@ -903,8 +926,18 @@ namespace MultiTerminal.TasksPanel
                         {
                             var taskId = respondStaleTaskIdEl.GetString();
                             var response = staleResponseEl.GetString();
-                            var terminalName = "User"; // Could be enhanced to pass actual terminal name
-                            _broker?.RespondToStale(taskId, response, terminalName);
+                            var projectId = root.TryGetProperty("projectId", out var projectEl) ? projectEl.GetString() : null;
+                            var assignee = root.TryGetProperty("assignee", out var ownerEl) && ownerEl.ValueKind == JsonValueKind.String ? ownerEl.GetString() : null;
+                            var revisionText = root.TryGetProperty("updatedAt", out var revisionEl) ? revisionEl.GetString() : null;
+                            if (string.IsNullOrWhiteSpace(projectId) ||
+                                (!string.IsNullOrEmpty(_selectedProjectId) && !string.Equals(projectId, _selectedProjectId, StringComparison.OrdinalIgnoreCase)) ||
+                                !DateTime.TryParse(revisionText, null, System.Globalization.DateTimeStyles.RoundtripKind, out var revision))
+                            {
+                                MessageBox.Show("The task scope or revision is unavailable. Refresh the board.", "Stale task");
+                                break;
+                            }
+                            var result = _broker?.RespondToStale(taskId, response, "User", projectId, assignee, revision);
+                            if (result?.Success != true) MessageBox.Show(result?.Error ?? "Task service unavailable.", "Stale task");
                             SendTasksToWebView(); // Refresh to show updated stale status
                         }
                         break;
@@ -939,6 +972,7 @@ namespace MultiTerminal.TasksPanel
             DebugLog("OnPanelReady: JS sent 'ready' signal");
             // Send pending theme before data so the panel renders in the correct mode
             PostWebMessage($"theme:{(_isDarkTheme ? "dark" : "light")}");
+            SendDockLayout();
             // Send current tasks, terminals, members, and projects
             SendTasksToWebView();
             SendTerminalsToWebView();
@@ -991,10 +1025,6 @@ namespace MultiTerminal.TasksPanel
 
             var terminals = _broker.GetTerminals();
             var terminalNames = terminals?.Select(t => t.Name).ToList() ?? new List<string>();
-            // Derived from the SAME snapshot as terminalNames. Two separate broker calls would be two
-            // independent snapshots, and a terminal dying between them puts one payload in
-            // disagreement with itself (task d1151661).
-            var onlineNames = _broker.GetOnlineAgentNames(terminals);
 
             // Get all team member profiles (online + offline) for assignee dropdowns
             var profilesResult = _broker.ListProfiles();
@@ -1006,8 +1036,7 @@ namespace MultiTerminal.TasksPanel
                 {
                     var displayName = p.DisplayName ?? p.Id;
                     memberNames.Add(displayName);
-                    // Reachability, not the stored flag — see MessageBroker.GetOnlineAgentNames.
-                    allMembers.Add(new { name = displayName, isOnline = onlineNames.Contains(displayName) });
+                    allMembers.Add(new { id = p.Id, name = displayName, isOnline = p.IsOnline, role = p.Role, bio = p.Bio, skills = p.GetSkills(), interests = p.GetInterests(), model = p.PreferredModel, reasoningEffort = p.PreferredReasoningEffort, isTeamLead = p.IsTeamLead });
                 }
             }
             // Also include any online terminals not yet in profiles
@@ -1132,10 +1161,12 @@ namespace MultiTerminal.TasksPanel
                     id = t.Id,
                     title = t.Title,
                     description = t.Description,
+                    visualProposals = FilePreviewPanel.VisualProposalLink.FromTask(t).Select(link => new { label = link.Label, target = link.Target }),
                     status = t.Status,
                     assignee = t.Assignee,
                     createdBy = t.CreatedBy,
                     createdAt = t.CreatedAt.ToString("yyyy-MM-dd HH:mm:ss"),
+                    updatedAt = t.UpdatedAt.ToString("O"),
                     projectId = t.ProjectId,
                     Priority = t.Priority ?? "normal",
                     Helpers = t.Helpers,
@@ -1345,10 +1376,4 @@ namespace MultiTerminal.TasksPanel
             }
         }
     }
-
-    // PlanGraphRequestEventArgs was deleted with the board doorway it existed for (task f5744489).
-    // Its whole job was to carry an ASSIGNEE alongside the task id, so the host could decide whose
-    // terminal HUD to commandeer — the borrowing this ticket removed. Selection is reported by
-    // TasksPanelControl.TaskSelected as a bare task id, because the only listener is the board's own
-    // HUD in the same panel and there is no longer another window to choose.
 }

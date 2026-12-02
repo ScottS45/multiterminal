@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -93,8 +93,7 @@ namespace MultiTerminal.Terminal
         /// <param name="gatewayProfile">MCP Gateway profile name (sets MCP_GATEWAY_PROFILE env var)</param>
         /// <param name="taskWorktreePath">Per-task worktree path resolved from the active task (sets MULTITERMINAL_TASK_WORKTREE env var). Empty when no task worktree is in play.</param>
         /// <param name="launchNonce">Per-launch proof-of-origin nonce (sets MULTITERMINAL_LAUNCH_NONCE env var). The child echoes it back through register_terminal so the broker/MainForm can verify a placeholder adoption comes from the terminal MT actually launched, not a foreign process that leaked the docId (task fd3437e6).</param>
-        /// <param name="claudeProfile">The Claude Code config profile this launch runs under (sets or removes CLAUDE_CONFIG_DIR; ticket c8ee0eec). Null means the Default profile. Already resolved by the caller with <see cref="Services.ClaudeProfileResolver"/>.</param>
-        public void Start(int cols, int rows, string shellPath = null, string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null)
+        public void Start(int cols, int rows, string shellPath = null, string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null)
         {
             if (_isRunning)
                 throw new InvalidOperationException("Terminal is already running");
@@ -126,7 +125,7 @@ namespace MultiTerminal.Terminal
                 CreatePseudoConsole(cols, rows);
 
                 // Start the shell process
-                StartProcess(shellPath, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce, claudeProfile);
+                StartProcess(shellPath, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce);
 
                 // Close the pipe ends that belong to the pseudo console.
                 // CreatePseudoConsole() duplicates these handles internally, so our
@@ -175,12 +174,9 @@ namespace MultiTerminal.Terminal
                 _inputWriter.Write(data, 0, data.Length);
                 _inputWriter.Flush();
             }
-            catch (IOException ex)
+            catch (IOException)
             {
-                // Pipe broken - process likely exited. Logged, not silent: a write that fails
-                // here drops the whole input, which is indistinguishable from a truncated paste
-                // (GH #24.3) unless it leaves a trace.
-                DebugLogService?.Error("ConPtyTerminal", $"Input write of {data.Length} bytes failed: {ex.Message}");
+                // Pipe broken - process likely exited
             }
         }
 
@@ -290,134 +286,6 @@ namespace MultiTerminal.Terminal
         }
 
         /// <summary>
-        /// Builds the <c>MULTITERMINAL_PROJECT_PM</c> assignment for a launch (task 760827ad): <c>'true'</c>
-        /// when the terminal has a project and no spawner, otherwise the <c>$null</c> clear form so a stale
-        /// value is never inherited. The session-start hook reads it to give the Owner's terminal the
-        /// project-manager role. It is deliberately NOT <c>MULTITERMINAL_TEAM_LEAD</c>: that flag follows
-        /// <c>isTeamLead</c>, which also picks the terminal's name and permanently sets the profile's team-lead
-        /// flag, and is off for a project with no team lead configured — which the Owner ruled is still a PM.
-        /// It uses the same <c>string.IsNullOrEmpty</c> tests as the <c>MULTITERMINAL_PROJECT_ID</c> and
-        /// <c>MULTITERMINAL_SPAWNER</c> branches in <see cref="Start"/>; change them together, or a
-        /// whitespace-only value would be a project for one variable and not the other.
-        ///
-        /// <para>The decision itself lives in <see cref="TerminalRoles"/> (task ad7f6721), because the tab
-        /// title labels the same role. One resolver, two renderings — a private copy here would let the
-        /// tab say PM for a terminal this method never gave the role to.</para>
-        /// </summary>
-        internal static string BuildProjectPmEnvAssignment(string projectId, string spawnerName) =>
-            TerminalRoles.IsProjectManager(projectId, spawnerName)
-                ? ProjectPmSetAssignment
-                : ProjectPmClearAssignment;
-
-        internal const string ProjectPmSetAssignment = "$env:MULTITERMINAL_PROJECT_PM = 'true'; ";
-        internal const string ProjectPmClearAssignment = "$env:MULTITERMINAL_PROJECT_PM = $null; ";
-
-        /// <summary>
-        /// Whether the session in this terminal starts quietly (GitHub #34, task e0fa9d90). Set by the
-        /// owner BEFORE <see cref="Start"/>; the caller has already applied
-        /// <see cref="TerminalRoles.IsQuietStart"/>. Emitted as <c>MULTITERMINAL_QUIET_START</c>, which
-        /// the plugin's SessionStart hook reads to skip the session-start auto-run and prefetch.
-        /// </summary>
-        public bool QuietStart { get; set; }
-
-        /// <summary>
-        /// The <c>MULTITERMINAL_QUIET_START</c> assignment: <c>'true'</c> for a quiet start, otherwise the
-        /// <c>$null</c> clear form, so a shell started inside a quiet terminal (or an MT launched from
-        /// one) can never pass the flag on to a terminal that is not quiet.
-        /// </summary>
-        internal static string BuildQuietStartEnvAssignment(bool quietStart) =>
-            quietStart ? QuietStartSetAssignment : QuietStartClearAssignment;
-
-        internal const string QuietStartSetAssignment = "$env:MULTITERMINAL_QUIET_START = 'true'; ";
-        internal const string QuietStartClearAssignment = "$env:MULTITERMINAL_QUIET_START = $null; ";
-
-        /// <summary>
-        /// The longest session name Claude Code accepts. A name at this cap was once rejected by
-        /// <c>SendMessage</c> even when copied straight out of <c>ListAgents</c> (CLI 2.1.234).
-        /// </summary>
-        internal const int MaxSessionNameLength = 200;
-
-        /// <summary>
-        /// Adds <c>-n '&lt;terminalName&gt;'</c> to a Claude Code launch so the agent's MT name IS the address
-        /// other sessions message it by (task 0ff1b520). Returns <paramref name="autoRunCommand"/> unchanged
-        /// when the name cannot be used verbatim, or when the command is not a Claude launch.
-        ///
-        /// <para>WHY HERE, AND NOT IN <c>LaunchCommandBuilder</c>. The name does not exist when the command is
-        /// built: <c>MainForm.OnStartScreenJustClaude</c> calls <c>BuildClaudeCommand(null)</c> BEFORE
-        /// <c>IdentityPickerDialog</c> runs, and consumes the returned working directory as that picker's
-        /// fallback folder, so the call cannot simply move later. <see cref="StartProcess"/> is the one place
-        /// that holds BOTH the command and the chosen name, and every launch path funnels through it —
-        /// including the hand-rolled sites <c>LaunchFlagContractTests</c> exists to police, which is the
-        /// point: a site that forgets a flag cannot forget this one.</para>
-        ///
-        /// <para>NEVER EMIT A NAME THAT DIFFERS FROM <c>MULTITERMINAL_NAME</c>. Truncating an over-long name,
-        /// or rewriting an unusable one, would make a terminal answer to an address its board identity does not
-        /// use — the same two-values-drifting-apart fault <see cref="TerminalRoles"/> was extracted to prevent,
-        /// reached from the other side. So an unusable name skips the flag entirely and is logged: an
-        /// unaddressable terminal is a visible gap, while a silently renamed one routes real messages to the
-        /// wrong place. A leading <c>/</c> is refused for the same reason — such names were unaddressable and
-        /// displayed as "(untitled)" before CLI 2.1.239, so the name would not be the address even though we
-        /// asked for it.</para>
-        /// </summary>
-        /// <param name="autoRunCommand">The launch command, e.g. <c>claude --mcp-config … ; exit</c>.</param>
-        /// <param name="terminalName">The agent's MT name, exactly as <c>MULTITERMINAL_NAME</c> receives it.</param>
-        internal static string ApplySessionName(string autoRunCommand, string terminalName)
-        {
-            if (string.IsNullOrEmpty(autoRunCommand) || string.IsNullOrEmpty(terminalName))
-                return autoRunCommand;
-
-            if (!IsClaudeLaunch(autoRunCommand))
-                return autoRunCommand;
-
-            // Refuse rather than repair — see the drift note above.
-            if (terminalName.Length > MaxSessionNameLength || terminalName.StartsWith('/'))
-                return autoRunCommand;
-
-            string safeName = terminalName.Replace("'", "''");
-            int claudeTokenEnd = autoRunCommand.IndexOf("claude", StringComparison.Ordinal) + "claude".Length;
-            return autoRunCommand.Insert(claudeTokenEnd, $" -n '{safeName}'");
-        }
-
-        /// <summary>
-        /// True when the command's FIRST token is exactly <c>claude</c>. Deliberately not a
-        /// <c>Contains("claude")</c>: the Codex launch resolves paths that can contain the word, and a
-        /// substring match would splice a Claude-only flag into a Codex command line.
-        /// </summary>
-        private static bool IsClaudeLaunch(string autoRunCommand)
-        {
-            if (string.IsNullOrEmpty(autoRunCommand))
-                return false;
-
-            string trimmed = autoRunCommand.TrimStart();
-            if (!trimmed.StartsWith("claude", StringComparison.Ordinal))
-                return false;
-
-            // "claude" alone, or followed by a separator — never "claudette".
-            return trimmed.Length == "claude".Length || !char.IsLetterOrDigit(trimmed["claude".Length]);
-        }
-
-        internal const string NoFlickerAssignment = "$env:CLAUDE_CODE_NO_FLICKER = '1'; ";
-
-        /// <summary>
-        /// The Claude Code part of the launch environment, appended last to <c>envSetup</c>: the
-        /// flicker-free renderer flag, then the Claude profile prologue (ticket c8ee0eec).
-        /// <para>EVERY pane MT starts gets the prologue, whatever its auto-run command is. This method
-        /// is deliberately not given the command, so it cannot make the prologue depend on it. It once
-        /// did (only a command whose first token was <c>claude</c>, or a plain shell, got one), and a
-        /// pane started through a full path to <c>claude.exe</c> or a wrapper script then ran Claude
-        /// under whatever CLAUDE_CONFIG_DIR the shell already had: another profile, with nothing on
-        /// screen to say so. A command that does not read the two variables (the Codex launcher) is
-        /// unaffected by having them set, so there is nothing to protect by leaving them out.</para>
-        /// <para>An exception from <paramref name="getProfilePrologue"/> (normally
-        /// <see cref="Services.ClaudeProfileResolver.GetPrologue(Models.ClaudeProfile)"/>) is NOT
-        /// caught: a launch whose profile cannot be applied does not start. The same rule as a headless
-        /// agent, where <c>GetEnvironment</c> throws out of <c>AgentProcess.SpawnAsync</c> before any
-        /// process exists.</para>
-        /// </summary>
-        internal static string BuildClaudeEnvSetup(Func<string> getProfilePrologue) =>
-            NoFlickerAssignment + (getProfilePrologue() ?? "");
-
-        /// <summary>
         /// Redacts the <c>MULTITERMINAL_LAUNCH_NONCE</c> assignment from a launch command line before it
         /// is written to <see cref="DebugLogService"/> (task fd3437e6). The launch nonce is a live secret;
         /// debug-log output is readable by agents via the <c>debug_logs</c> MCP tool, so logging the raw
@@ -434,8 +302,10 @@ namespace MultiTerminal.Terminal
                     @"(\$env:MULTITERMINAL_LAUNCH_NONCE = ')[^']*(')",
                     "$1***REDACTED***$2");
 
-        private void StartProcess(string shellPath, string workingDirectory, string docId, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null)
+        private void StartProcess(string shellPath, string workingDirectory, string docId, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null)
         {
+            if (autoRunCommand != null && autoRunCommand.IndexOf("--danger", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw new NotSupportedException("Permission-bypass launches are disabled in this edition.");
             DebugLogService?.Info("ConPtyTerminal", $"StartProcess ===== START =====");
             DebugLogService?.Trace("ConPtyTerminal", $"shellPath: '{shellPath}'");
             DebugLogService?.Trace("ConPtyTerminal", $"workingDirectory: '{workingDirectory}'");
@@ -571,17 +441,6 @@ namespace MultiTerminal.Terminal
                 DebugLogService?.Trace("ConPtyTerminal", "Clearing inherited MULTITERMINAL_TEAM_LEAD");
             }
 
-            string projectPmAssignment = BuildProjectPmEnvAssignment(projectId, spawnerName);
-            envSetup += projectPmAssignment;
-            DebugLogService?.Trace("ConPtyTerminal", projectPmAssignment == ProjectPmSetAssignment
-                ? "Setting MULTITERMINAL_PROJECT_PM = 'true'"
-                : "Clearing inherited MULTITERMINAL_PROJECT_PM");
-
-            envSetup += BuildQuietStartEnvAssignment(QuietStart);
-            DebugLogService?.Trace("ConPtyTerminal", QuietStart
-                ? "Setting MULTITERMINAL_QUIET_START = 'true'"
-                : "Clearing inherited MULTITERMINAL_QUIET_START");
-
             if (!string.IsNullOrEmpty(gatewayProfile))
             {
                 string safeGatewayProfile = gatewayProfile.Replace("'", "''");
@@ -606,53 +465,8 @@ namespace MultiTerminal.Terminal
                 DebugLogService?.Trace("ConPtyTerminal", "Clearing inherited MULTITERMINAL_TASK_WORKTREE");
             }
 
-            // Point git and gh at the bot identity (task b42b1883, item 6). Everything added here is a
-            // file path or a git config KEY — no credential — so nothing new needs redacting before
-            // this command line is logged. That is asserted by AgentGitIdentityWiringTests rather than
-            // promised; if it ever stops being true, the design has drifted back toward a credential in
-            // the environment and must be re-examined instead of gaining another redaction rule.
-            string scriptsDirectory = Services.AgentGitIdentityWiring.ResolveScriptsDirectory();
-            if (Services.AgentGitIdentityWiring.ScriptsArePresent(scriptsDirectory))
-            {
-                string shimDirectory = Services.AgentGitIdentityWiring.EnsureGhLauncher(
-                    scriptsDirectory,
-                    Services.AgentGitIdentityWiring.ResolveShimDirectory(),
-                    message => DebugLogService?.Trace("ConPtyTerminal", message));
-
-                envSetup += Services.AgentGitIdentityWiring.BuildEnvironmentSetup(scriptsDirectory, shimDirectory);
-                DebugLogService?.Trace(
-                    "ConPtyTerminal",
-                    shimDirectory != null
-                        ? "Wired git credential helper + gh shim for the bot identity"
-                        : "Wired git credential helper; gh launcher unavailable");
-            }
-            else
-            {
-                // Same anti-inheritance rule the MULTITERMINAL_* variables follow: rather than let a
-                // child inherit MT's own GIT_CONFIG_* and end up pointed at a helper that is not
-                // there, clear them.
-                envSetup += Services.AgentGitIdentityWiring.BuildEnvironmentClear();
-                DebugLogService?.Trace("ConPtyTerminal", "Bot-identity scripts not found; cleared inherited git wiring");
-            }
-
-            // Enable flicker-free alternate-screen renderer for Claude Code, then put the launch under
-            // its Claude profile (ticket c8ee0eec), whatever the pane runs: a plain shell, `claude`, a
-            // full path to claude.exe, a wrapper script or Codex. The prologue comes from the resolver and nowhere
-            // else: it is what keeps the Default profile from ever pointing CLAUDE_CONFIG_DIR at
-            // %USERPROFILE%\.claude. A profile whose prologue cannot be built REFUSES the launch (Owner
-            // decision 2026-10-10): running on the shell's own environment would be a silent move to
-            // another profile. MainForm refuses such a profile before it gets here; this is the backstop.
-            try
-            {
-                envSetup += BuildClaudeEnvSetup(() => Services.ClaudeProfileResolver.GetPrologue(claudeProfile));
-            }
-            catch (ArgumentException ex)
-            {
-                DebugLogService?.Error("ConPtyTerminal", $"Launch refused: Claude profile '{claudeProfile?.Name}' cannot be applied: {ex.Message}");
-                throw new Services.ClaudeProfileRefusedException(
-                    $"Claude profile '{claudeProfile?.Name}' cannot be applied, so nothing was started. Fix its folder in Settings > Claude Profiles. ({ex.Message})",
-                    ex);
-            }
+            // Enable flicker-free alternate-screen renderer for Claude Code
+            envSetup += "$env:CLAUDE_CODE_NO_FLICKER = '1'; ";
 
             string promptFunc = "function prompt { $Host.UI.RawUI.WindowTitle = $PWD.Path; return \\\"PS $($PWD.Path)> \\\" }";
 
@@ -690,24 +504,7 @@ namespace MultiTerminal.Terminal
             string autoRun = "";
             if (!string.IsNullOrEmpty(autoRunCommand))
             {
-                // Name the Claude session after the agent, so the MT name IS the address peers use
-                // (task 0ff1b520). Applied here because this is the only place holding both the
-                // command and the chosen name — see ApplySessionName for why not LaunchCommandBuilder.
-                string namedCommand = ApplySessionName(autoRunCommand, terminalName);
-                if (!string.Equals(namedCommand, autoRunCommand, StringComparison.Ordinal))
-                {
-                    DebugLogService?.Trace("ConPtyTerminal", $"Naming Claude session -n '{terminalName}'");
-                }
-                else if (!string.IsNullOrEmpty(terminalName) && IsClaudeLaunch(autoRunCommand))
-                {
-                    // Refused rather than repaired: the name would not have survived verbatim, and an
-                    // address that differs from MULTITERMINAL_NAME is worse than none.
-                    DebugLogService?.Trace(
-                        "ConPtyTerminal",
-                        $"NOT naming Claude session - terminalName unusable verbatim (length {terminalName.Length}, leading slash {terminalName.StartsWith('/')})");
-                }
-
-                autoRun = $"; {namedCommand}";
+                autoRun = $"; {autoRunCommand}";
             }
             else
             {
@@ -718,7 +515,7 @@ namespace MultiTerminal.Terminal
             // specified (e.g. Claude Code), PowerShell should exit after the command finishes so
             // that ProcessExited fires and the terminal returns to the Start Screen.
             string noExit = string.IsNullOrEmpty(autoRunCommand) ? "-NoExit " : "";
-            string commandLine = $"\"{shellPath}\" -NoLogo -ExecutionPolicy Bypass {noExit}-Command \"{envSetup}{cdPrefix}{promptFunc}{autoRun}\"";
+            string commandLine = $"\"{shellPath}\" -NoLogo {noExit}-Command \"{envSetup}{cdPrefix}{promptFunc}{autoRun}\"";
             // fd3437e6: the command line embeds $env:MULTITERMINAL_LAUNCH_NONCE = '<secret>', and
             // DebugLogService output is readable by agents via the debug_logs MCP tool — logging the
             // raw value would let any agent recover a LIVE nonce and replay the placeholder adoption

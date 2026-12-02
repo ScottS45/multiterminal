@@ -95,8 +95,7 @@ namespace MultiTerminal.TaskLifecycleBoard
             MinimumSize = new Size(700, 500);
             StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
-            // Its own taskbar entry, so it shows the app icon (GH #36); without the resource, WinForms' default.
-            if (AppIcon.Value != null) Icon = AppIcon.Value;
+            Icon = null; // Use default
             ShowInTaskbar = true;
             Font = new Font("Segoe UI", 9f);
 
@@ -224,10 +223,6 @@ namespace MultiTerminal.TaskLifecycleBoard
 
             var terminals = _broker.GetTerminals();
             var terminalNames = terminals?.Select(t => t.Name).ToList() ?? new List<string>();
-            // Derived from the SAME snapshot as terminalNames. Two separate broker calls would be two
-            // independent snapshots, and a terminal dying between them puts one payload in
-            // disagreement with itself (task d1151661).
-            var onlineNames = _broker.GetOnlineAgentNames(terminals);
 
             // Get all team member profiles (online + offline) for assignee dropdowns
             var profilesResult = _broker.ListProfiles();
@@ -239,8 +234,7 @@ namespace MultiTerminal.TaskLifecycleBoard
                 {
                     var displayName = p.DisplayName ?? p.Id;
                     memberNames.Add(displayName);
-                    // Reachability, not the stored flag — see MessageBroker.GetOnlineAgentNames.
-                    allMembers.Add(new { name = displayName, isOnline = onlineNames.Contains(displayName) });
+                    allMembers.Add(new { name = displayName, isOnline = p.IsOnline });
                 }
             }
             // Also include any online terminals not yet in profiles
@@ -454,19 +448,11 @@ namespace MultiTerminal.TaskLifecycleBoard
             // If status changed, validate the transition
             if (oldStatus != newStatus)
             {
-                // ⚠️ SECOND OF THREE COPIES (task dc813ddd), and the one that surprises people: this
-                // method does NOT call TaskService.TransitionChecklistItem. It reimplements the whole
-                // transition — validation, status, Done, CycleCount, note append — so the board's drag
-                // path never passes through the API gate. Keep this table identical to the one in
-                // TaskService.TransitionChecklistItem and to VALID_TRANSITIONS in lifecycle-board.html;
-                // ChecklistTransitionRuleCensusTests parses all three and fails if they diverge.
-                // Collapsing the duplication is ticket 12eb1e7c.
                 var validTransitions = new Dictionary<string, string[]>
                 {
                     { "pending", new[] { "coding" } },
                     { "coding", new[] { "testing" } },
-                    { "testing", new[] { "coding", "done" } },
-                    { "done", new[] { "testing" } }
+                    { "testing", new[] { "coding", "done" } }
                 };
 
                 if (!validTransitions.ContainsKey(oldStatus) || !validTransitions[oldStatus].Contains(newStatus))
@@ -476,11 +462,8 @@ namespace MultiTerminal.TaskLifecycleBoard
                     return;
                 }
 
-                // Notes required for transitions from coding, testing, or done (the reopen — task
-                // dc813ddd). Must match TaskService.TransitionChecklistItem and
-                // transitionRequiresNotes() in lifecycle-board.html.
-                if ((oldStatus == "coding" || oldStatus == "testing" || oldStatus == "done")
-                    && string.IsNullOrWhiteSpace(notes))
+                // Notes required for transitions from coding or testing
+                if ((oldStatus == "coding" || oldStatus == "testing") && string.IsNullOrWhiteSpace(notes))
                 {
                     SendTaskToWebView();
                     return;

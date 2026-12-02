@@ -56,6 +56,7 @@ namespace MultiTerminal.ProfilePanel
         /// </summary>
         public bool IsInitialized => _isInitialized;
 
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public DebugLogService DebugLogService { get; set; }
 
         public ProfilePanelRenderer()
@@ -277,6 +278,9 @@ namespace MultiTerminal.ProfilePanel
                 profile.AgentInstructions = instrEl.GetString();
             if (element.TryGetProperty("preferredModel", out var modelEl) && modelEl.ValueKind == JsonValueKind.String)
                 profile.PreferredModel = modelEl.GetString();
+
+            if (element.TryGetProperty("preferredReasoningEffort", out var effortEl) && effortEl.ValueKind == JsonValueKind.String)
+                profile.PreferredReasoningEffort = AiModelService.NormalizeEffort(effortEl.GetString()) ?? "";
             if (element.TryGetProperty("isTeamLead", out var teamLeadEl) &&
                 (teamLeadEl.ValueKind == JsonValueKind.True || teamLeadEl.ValueKind == JsonValueKind.False))
                 profile.IsTeamLead = teamLeadEl.GetBoolean();
@@ -309,10 +313,13 @@ namespace MultiTerminal.ProfilePanel
                     interests = p.GetInterests(),
                     agentInstructions = p.AgentInstructions,
                     preferredModel = p.PreferredModel,
+                    preferredReasoningEffort = p.PreferredReasoningEffort,
+                    guide = CodexAgentProfileService.Guide(p),
                     isTeamLead = p.IsTeamLead
                 }).ToList();
 
                 string json = JsonSerializer.Serialize(profileData);
+                PostMessageToPage($"modelCatalog:{JsonSerializer.Serialize(AiModelService.GetCodexModels())}");
                 PostMessageToPage($"profiles:{json}");
                 DebugLogService?.Trace("ProfilePanel", $"Sent {profiles.Count} profiles to page");
             }
@@ -342,6 +349,8 @@ namespace MultiTerminal.ProfilePanel
                     interests = profile.GetInterests(),
                     agentInstructions = profile.AgentInstructions,
                     preferredModel = profile.PreferredModel,
+                    preferredReasoningEffort = profile.PreferredReasoningEffort,
+                    guide = CodexAgentProfileService.Guide(profile),
                     isTeamLead = profile.IsTeamLead
                 };
 
@@ -375,6 +384,8 @@ namespace MultiTerminal.ProfilePanel
                     interests = profile.GetInterests(),
                     agentInstructions = profile.AgentInstructions,
                     preferredModel = profile.PreferredModel,
+                    preferredReasoningEffort = profile.PreferredReasoningEffort,
+                    guide = CodexAgentProfileService.Guide(profile),
                     isTeamLead = profile.IsTeamLead
                 };
 

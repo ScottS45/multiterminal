@@ -353,19 +353,9 @@ body.light .chip-assignee {
     border-color: #3B82F6;
 }
 
-/* The wrap holds the field and its clear (x) button (task 28343a65). */
-.notes-stream-search-wrap {
-    flex: 1;
-    min-width: 0;
-    position: relative;
-    display: flex;
-    align-items: center;
-}
-
 .notes-stream-search {
     flex: 1;
-    /* right padding reserves room for the x so text never runs under it */
-    padding: 3px 22px 3px 6px;
+    padding: 3px 6px;
     border: 1px solid var(--border-input);
     border-radius: 4px;
     background: var(--bg-input);
@@ -382,32 +372,6 @@ body.light .chip-assignee {
 .notes-stream-search::placeholder {
     color: var(--text-muted);
 }
-
-/* Clear (x) button inside the notes search: hidden until the field has text
-   (same look as the Task HUD's na-clear). */
-.search-clear {
-    appearance: none;
-    position: absolute;
-    right: 3px;
-    top: 50%;
-    transform: translateY(-50%);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    width: 16px;
-    height: 16px;
-    padding: 0;
-    border: none;
-    border-radius: 3px;
-    background: transparent;
-    color: var(--text-muted);
-    font-family: inherit;
-    font-size: 15px;
-    line-height: 1;
-    cursor: pointer;
-}
-.search-clear.visible { display: flex; }
-.search-clear:hover { color: var(--text-primary); background: var(--bg-card-hover); }
 
 .notes-stream-body {
     flex: 1;
@@ -2144,10 +2108,7 @@ body.light .helper-chip {
                         <option value="continuation">Continuation</option>
                         <option value="report">Reports</option>
                     </select>
-                    <div class="notes-stream-search-wrap">
-                        <input type="text" class="notes-stream-search" id="notesStreamSearch" placeholder="Search...">
-                        <button type="button" class="search-clear" id="notesStreamSearchClear" tabindex="-1" title="Clear search" aria-label="Clear search">&times;</button>
-                    </div>
+                    <input type="text" class="notes-stream-search" id="notesStreamSearch" placeholder="Search...">
                 </div>
             </div>
             <div class="notes-stream-body" id="notesStreamBody">
@@ -2885,17 +2846,11 @@ body.light .helper-chip {
     // -----------------------------------------------------------
     // Transition Validation
     // -----------------------------------------------------------
-    // ⚠️ THIRD OF THREE COPIES (task dc813ddd). The others are the dictionaries in
-    // TaskService.TransitionChecklistItem (the API gate) and TaskLifecycleBoardForm (which
-    // reimplements the transition rather than calling it). All three must agree;
-    // ChecklistTransitionRuleCensusTests parses all three and fails if they do not.
-    // NOTE this copy states "done" EXPLICITLY where the C# ones omit the key — same outcome
-    // before, but it means a reopen is a CHANGED cell here and an ADDED one there.
     var VALID_TRANSITIONS = {
         "pending":  ["coding"],
         "coding":   ["testing"],
         "testing":  ["coding", "done"],
-        "done":     ["testing"]
+        "done":     []
     };
 
     function isValidTransition(fromStatus, toStatus) {
@@ -2947,9 +2902,8 @@ body.light .helper-chip {
 
     function transitionRequiresNotes(fromStatus, toStatus) {
         if (fromStatus === toStatus) return false;
-        // Notes required when leaving coding, testing, or done (the reopen — task dc813ddd).
-        // Must match TaskService.TransitionChecklistItem and TaskLifecycleBoardForm.
-        return fromStatus === "coding" || fromStatus === "testing" || fromStatus === "done";
+        // Notes required when leaving coding or testing
+        return fromStatus === "coding" || fromStatus === "testing";
     }
 
     function getTransitionPromptText(fromStatus, toStatus) {
@@ -3529,21 +3483,8 @@ body.light .helper-chip {
         document.getElementById("notesStreamFilter").addEventListener("change", function () {
             renderNotesStream();
         });
-        // Clear (x) button: shows only while the search has text; clearing re-runs the same render
-        // a keystroke does and keeps focus in the box (its mousedown is cancelled; task 28343a65).
-        var search = document.getElementById("notesStreamSearch");
-        var clear = document.getElementById("notesStreamSearchClear");
-        function syncClear() { clear.classList.toggle("visible", search.value.length > 0); }
-        search.addEventListener("input", function () {
-            syncClear();
+        document.getElementById("notesStreamSearch").addEventListener("input", function () {
             renderNotesStream();
-        });
-        clear.addEventListener("mousedown", function (e) { e.preventDefault(); });
-        clear.addEventListener("click", function () {
-            search.value = "";
-            syncClear();
-            renderNotesStream();
-            search.focus();
         });
     }
 

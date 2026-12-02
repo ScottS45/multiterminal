@@ -18,7 +18,7 @@ namespace MultiTerminal.Services
         public PromptService()
         {
             string appDataFolder = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                global::MultiTerminal.Services.CodexEdition.RoamingRoot,
                 "MultiTerminal");
 
             try

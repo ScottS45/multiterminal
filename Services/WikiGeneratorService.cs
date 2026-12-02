@@ -138,7 +138,8 @@ namespace MultiTerminal.Services
             {
                 foreach (var file in ExpandRootFiles(sub, projectRoot))
                 {
-                    if (!map.ContainsKey(file)) map[file] = sub.Id;
+                    var relativeFile = MakeRelative(file, projectRoot);
+                    if (!map.ContainsKey(relativeFile)) map[relativeFile] = sub.Id;
                 }
             }
             return map;
@@ -190,7 +191,7 @@ namespace MultiTerminal.Services
 
             foreach (var relFile in rootFiles)
             {
-                var absFile = Path.Combine(projectRoot, relFile.Replace('/', Path.DirectorySeparatorChar));
+                var absFile = Path.GetFullPath(Path.Combine(projectRoot, relFile.Replace('/', Path.DirectorySeparatorChar)));
                 var absFileForward = absFile.Replace('\\', '/');
                 // CA3003: projectRoot is pre-sanitized by WikiController.SafeProjectRoot. relFile originates from the trusted
                 // wiki-manifest.json (RootFiles / ControllerGlob expansion) on disk under the sanitized root, not from a request body.
@@ -239,7 +240,7 @@ namespace MultiTerminal.Services
             }
 
             // External callers: for each key class/method, find callers outside this subsystem
-            CollectExternalCallersAndDeps(article, rootFiles, fileToSubsystem, dependsOn);
+            CollectExternalCallersAndDeps(article, projectRoot, rootFiles, fileToSubsystem, dependsOn);
             article.DependsOn = dependsOn.OrderBy(x => x).ToList();
             article.Gotchas = gotchasSet.Take(10).ToList();
 
@@ -386,11 +387,12 @@ namespace MultiTerminal.Services
 
         private void CollectExternalCallersAndDeps(
             WikiArticle article,
+            string projectRoot,
             List<string> rootFiles,
             Dictionary<string, string> fileToSubsystem,
             HashSet<string> dependsOn)
         {
-            var rootFileSet = new HashSet<string>(rootFiles, StringComparer.OrdinalIgnoreCase);
+            var rootFileSet = new HashSet<string>(rootFiles.Select(file => MakeRelative(file, projectRoot)), StringComparer.OrdinalIgnoreCase);
             var seen = new HashSet<string>();
 
             // Sample: use the first 5 key classes/methods for caller lookups (perf bound)
@@ -415,7 +417,7 @@ namespace MultiTerminal.Services
                         if (string.IsNullOrEmpty(callFile)) continue;
 
                         // Is this caller inside our subsystem or outside?
-                        var callRel = MakeRelative(callFile);
+                        var callRel = MakeRelative(callFile, projectRoot);
                         if (rootFileSet.Contains(callRel)) continue;
 
                         var callerName = row["name"]?.ToString() ?? "";
@@ -470,14 +472,11 @@ namespace MultiTerminal.Services
             catch { return null; }
         }
 
-        private string MakeRelative(string absPath)
+        private string MakeRelative(string filePath, string projectRoot)
         {
-            // Normalize to forward slashes; try to strip common project root prefixes
-            var normalized = absPath.Replace('\\', '/');
-            var marker = "/MultiTerminal/";
-            var idx = normalized.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-            if (idx >= 0) return normalized.Substring(idx + marker.Length);
-            return normalized;
+            // Compare manifest and indexed paths in the same project-relative namespace.
+            var absolutePath = Path.GetFullPath(Path.IsPathRooted(filePath) ? filePath : Path.Combine(projectRoot, filePath));
+            return Path.GetRelativePath(Path.GetFullPath(projectRoot), absolutePath).Replace('\\', '/');
         }
 
         private string RenderMarkdown(WikiArticle article)

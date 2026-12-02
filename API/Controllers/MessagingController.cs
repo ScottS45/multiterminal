@@ -13,12 +13,10 @@ namespace MultiTerminal.API.Controllers
     public class MessagingController : ControllerBase
     {
         private readonly MessageBroker _broker;
-        private readonly MessagingCredentialStore _credentials;
 
-        public MessagingController(MessageBroker broker, MessagingCredentialStore credentials)
+        public MessagingController(MessageBroker broker)
         {
             _broker = broker;
-            _credentials = credentials;
         }
 
         /// <summary>
@@ -27,36 +25,11 @@ namespace MultiTerminal.API.Controllers
         [HttpPost("register")]
         public IActionResult RegisterTerminal([FromBody] RegisterTerminalRequest request)
         {
-            var result = _broker.RegisterTerminal(request.Name, request.DocId, channelPort: request.ChannelPort, nonce: request.Nonce, ownerPid: request.OwnerPid);
+            var result = _broker.RegisterTerminal(request.Name, request.DocId, channelPort: request.ChannelPort, nonce: request.Nonce);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
             return Ok(new { terminalId = result.TerminalId });
-        }
-
-        /// <summary>
-        /// Resolve the agent name registered for a given Claude Code process id, so a channel server
-        /// that started with no identity can discover the name its own session has since claimed
-        /// (task c9285d2a). Returns 404 while nothing has claimed one, which is the normal state for
-        /// a session that is simply not part of MultiTerminal.
-        /// </summary>
-        /// <remarks>
-        /// Discloses only a NAME, which <c>GET /api/messaging/terminals</c> already lists in full, so
-        /// this adds no new disclosure. It deliberately does NOT return the launch nonce: that is a
-        /// secret, and handing it to anything that can guess a pid would turn proof-of-origin into a
-        /// bearer token — the exact collapse TerminalInfo.LaunchNonce is JsonIgnore'd to prevent.
-        /// </remarks>
-        [HttpGet("channel-identity")]
-        public IActionResult GetChannelIdentity([FromQuery] int ppid)
-        {
-            if (ppid <= 0)
-                return BadRequest(new { error = "ppid must be a positive process id." });
-
-            string name = _broker.GetTerminalNameByOwnerPid(ppid);
-            if (string.IsNullOrEmpty(name))
-                return NotFound();
-
-            return Ok(new { name });
         }
 
         /// <summary>
@@ -143,77 +116,8 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrEmpty(request?.Name))
                 return Problem(detail: "Name is required", statusCode: 400);
 
-            // A session's ingress credential dies with the session, and the broker's teardown is what
-            // clears it: DisconnectTerminalByName snapshots the credential under _registrationLock and
-            // compare-and-clears it only when no live row still carries the name. This action used to
-            // clear by name unconditionally BEFORE that call (0ff1b520 item 3), which cut the ingress
-            // of a live same-name session whenever any one of them disconnected, and cleared a
-            // credential a new session had just stored. Removed by ticket 9a731cda item 4; there is
-            // one clear, and it is the guarded one.
             _broker.DisconnectTerminalByName(request.Name);
             return Ok(new { name = request.Name });
-        }
-
-        /// <summary>
-        /// Records a terminal's Claude Code cross-session messaging ingress, posted by the
-        /// SessionStart hook (ticket 0ff1b520, item 3).
-        /// </summary>
-        /// <remarks>
-        /// <para>
-        /// The body carries a CREDENTIAL. It is held in memory only and never persisted — see
-        /// <see cref="MessagingCredentialStore"/> for why persisting it would be strictly worse than
-        /// useless. The response deliberately echoes nothing back but the name and a boolean: a
-        /// handler that returns what it just stored is the easiest way for a secret to end up in a
-        /// client log nobody was thinking about.
-        /// </para>
-        /// <para>
-        /// Format validation is intentionally minimal here because the hook already refuses malformed
-        /// values at the source, where the environment is visible. This end checks only that the
-        /// fields are present, so that a future non-hook caller cannot store blanks.
-        /// </para>
-        /// <para>
-        /// ORIGIN is checked (ticket 9a731cda item 3), by the broker, against the connected row that
-        /// holds the name: 409 when no live row holds it, when a pid-held row's owner pid is not
-        /// presented, or when a nonce-held row gets a different nonce. See
-        /// <see cref="MessageBroker.TryStoreMessagingCredentials"/> for the rules. Refusals are
-        /// logged by name and verdict only, never with the body.
-        /// </para>
-        /// </remarks>
-        [HttpPost("credentials")]
-        public IActionResult StoreMessagingCredentials([FromBody] StoreMessagingCredentialsRequest request)
-        {
-            if (string.IsNullOrWhiteSpace(request?.Name))
-                return Problem(detail: "Name is required", statusCode: 400);
-            if (string.IsNullOrWhiteSpace(request.Socket) || string.IsNullOrWhiteSpace(request.Token))
-                return Problem(detail: "Socket and token are required", statusCode: 400);
-
-            CredentialPostVerdict verdict = _broker.TryStoreMessagingCredentials(
-                _credentials, request.Name, request.SessionId, request.Socket, request.Token, request.OwnerPid, request.Nonce);
-
-            if (verdict != CredentialPostVerdict.Accepted)
-            {
-                _broker.DebugLogService?.Warning("MessagingController",
-                    $"Credential post for '{request.Name}' refused: {verdict}. ticket 9a731cda");
-            }
-
-            switch (verdict)
-            {
-                case CredentialPostVerdict.Accepted:
-                    break;
-                case CredentialPostVerdict.NotConnected:
-                    return Problem(detail: $"'{request.Name}' is not registered as a connected terminal", statusCode: 409);
-                case CredentialPostVerdict.OwnerPidMismatch:
-                    return Problem(detail: "Credentials must come from the terminal's owning process", statusCode: 409);
-                case CredentialPostVerdict.NonceMismatch:
-                    return Problem(detail: "Launch nonce does not match the terminal holding this name", statusCode: 409);
-                default:
-                    return Problem(detail: "Credentials could not be stored", statusCode: 400);
-            }
-
-            // Item 15: the name only, never the body. See MessageBroker.MessagingCredentialsStored.
-            _broker.NotifyMessagingCredentialsStored(request.Name);
-
-            return Ok(new { name = request.Name, stored = true });
         }
 
         /// <summary>
@@ -290,15 +194,6 @@ namespace MultiTerminal.API.Controllers
         /// null/absent for legacy clients (broker fails open on an unseeded placeholder).
         /// </summary>
         public string Nonce { get; set; }
-
-        /// <summary>
-        /// PID of the Claude Code process this registration came from (task c9285d2a), sent as
-        /// process.ppid by the MCP server and the channel server — siblings under one claude.exe.
-        /// It is what lets an ADOPTED terminal (one MT never launched, and which therefore has no
-        /// launch nonce) prove that its two processes belong to the same session. Null/absent for
-        /// every other client; the broker simply has no pid proof to check in that case.
-        /// </summary>
-        public int? OwnerPid { get; set; }
     }
 
     public class SendMessageRequest
@@ -321,35 +216,6 @@ namespace MultiTerminal.API.Controllers
     public class DisconnectTerminalRequest
     {
         public string Name { get; set; }
-    }
-
-    /// <summary>
-    /// Body of <c>POST /api/messaging/credentials</c> (ticket 0ff1b520, item 3).
-    /// <see cref="Token"/> is a credential — do not log this object, and do not echo it back.
-    /// </summary>
-    public class StoreMessagingCredentialsRequest
-    {
-        public string Name { get; set; }
-
-        public string SessionId { get; set; }
-
-        public string Socket { get; set; }
-
-        public string Token { get; set; }
-
-        /// <summary>
-        /// PID of the Claude Code process posting (ticket 9a731cda item 3). Required, and must match,
-        /// when the terminal holding the name is pid-held (bound owner pid, no launch nonce). Ignored
-        /// for other rows.
-        /// </summary>
-        public int? OwnerPid { get; set; }
-
-        /// <summary>
-        /// The session's launch nonce (ticket 9a731cda item 3). When present it must match a
-        /// nonce-held row's nonce. Omitting it is accepted for now so the deployed SessionStart hook,
-        /// which sends none, keeps working; ticket c032a177 section D closes that.
-        /// </summary>
-        public string Nonce { get; set; }
     }
 
     public class UploadMessageImagesRequest

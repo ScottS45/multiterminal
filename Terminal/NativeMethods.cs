@@ -372,5 +372,38 @@ namespace MultiTerminal.Terminal
         {
             return GetForegroundWindow();
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FLASHWINFO
+        {
+            public uint cbSize;
+            public IntPtr hwnd;
+            public uint dwFlags;
+            public uint uCount;
+            public uint dwTimeout;
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FlashWindowEx(ref FLASHWINFO info);
+
+        // Windows stops flashing the taskbar when this window comes to the foreground.
+        internal static void FlashTaskbarUntilForeground(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return;
+            const uint flashTrayUntilForeground = 0x2 | 0xC;
+            var info = new FLASHWINFO
+            {
+                cbSize = (uint)Marshal.SizeOf<FLASHWINFO>(),
+                hwnd = handle,
+                dwFlags = flashTrayUntilForeground,
+                uCount = uint.MaxValue
+            };
+            FlashWindowEx(ref info);
+        }
+
+        internal static bool ForegroundBelongsToThisProcess() =>
+            GetWindowThreadProcessId(GetForegroundWindow(), out uint processId) != 0 &&
+            processId == (uint)Environment.ProcessId;
     }
 }

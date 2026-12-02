@@ -42,14 +42,17 @@ namespace MultiTerminal.API.Controllers
             [FromQuery] string category,
             [FromQuery] string projectId,
             [FromQuery] string tags,
-            [FromQuery] int limit = 20)
+            [FromQuery] int limit = 20,
+            [FromQuery] bool includeShared = false)
         {
+            if (string.IsNullOrWhiteSpace(projectId))
+                return Problem(detail: "projectId is required", statusCode: 400);
             if (limit <= 0 || limit > 500) limit = 20;
 
             var service = GetService();
             if (service == null) return ServiceUnavailable();
 
-            var results = service.SearchKnowledge(query, category, projectId, tags, limit: limit);
+            var results = service.SearchKnowledge(query, category, projectId, tags, limit: limit, includeShared: includeShared);
 
             // Bump attention decay counters for returned entries
             if (results.Count > 0)
@@ -65,17 +68,19 @@ namespace MultiTerminal.API.Controllers
         /// Get decay-ranked knowledge entries for context injection.
         /// Returns pre-formatted markdown with tiered injection: top 10 get full content preview,
         /// next 5 get title-only. Bumps reference counts for all returned entries.
-        /// GET /api/knowledge/inject?limit=15
+        /// GET /api/knowledge/inject?projectId=...&amp;limit=15
         /// </summary>
         [HttpGet("inject")]
-        public IActionResult GetDecayRankedInjection([FromQuery] int limit = 15)
+        public IActionResult GetDecayRankedInjection([FromQuery] string projectId, [FromQuery] int limit = 15, [FromQuery] bool includeShared = false)
         {
+            if (string.IsNullOrWhiteSpace(projectId))
+                return Problem(detail: "projectId is required", statusCode: 400);
             var service = GetService();
             if (service == null) return ServiceUnavailable();
 
             try
             {
-                var entries = service.GetDecayRanked(limit);
+                var entries = service.GetDecayRanked(projectId, limit, includeShared);
                 if (entries.Count == 0)
                     return Ok(new { markdown = "", entryCount = 0 });
 

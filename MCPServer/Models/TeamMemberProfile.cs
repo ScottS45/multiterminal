@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 
 namespace MultiTerminal.MCPServer.Models
@@ -64,6 +64,9 @@ namespace MultiTerminal.MCPServer.Models
         /// Preferred model when spawning as a Team Agent (sonnet/opus/haiku).
         /// </summary>
         public string PreferredModel { get; set; } = "sonnet";
+
+        /// <summary>Codex reasoning effort; null/empty inherits the application/model default.</summary>
+        public string PreferredReasoningEffort { get; set; }
 
         /// <summary>
         /// Whether this terminal is currently online (connected to MultiTerminal).

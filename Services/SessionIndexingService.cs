@@ -596,7 +596,7 @@ namespace MultiTerminal.Services
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "nodejs", "node.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "nvm", "current", "node.exe"),
+                Path.Combine(global::MultiTerminal.Services.CodexEdition.RoamingRoot, "nvm", "current", "node.exe"),
                 @"C:\Program Files\nodejs\node.exe",
             };
 

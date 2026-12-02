@@ -196,21 +196,7 @@ namespace MultiTerminal.Services
                 ("team_lead",          "TEXT"),
                 ("default_terminal",   "TEXT NOT NULL DEFAULT 'claude-code'"),
                 ("source_control_account_id", "TEXT"),
-                ("status",             "TEXT DEFAULT 'active'"),
-                // No DEFAULT: NULL reads as off, so every existing project keeps today's startup
-                // (Owner decision, GitHub #34 / task e0fa9d90). Project.QuietStart explains why null.
-                ("quiet_start",        "INTEGER"),
-                // Claude Code config profile NAME (ticket c8ee0eec, GitHub #21). NULL = the implicit
-                // Default profile, so every existing project keeps launching as it does today.
-                ("claude_profile",     "TEXT"),
-                // No DEFAULT: NULL reads as 'ask' (task ec2ed636), so every existing project keeps
-                // prompting. Project.ParseLaunchMode maps NULL/unknown to Ask.
-                ("launch_mode",        "TEXT"),
-                // GitHub watch (task 92eeeb47). No DEFAULTs: NULL reads as off, so no existing
-                // project starts calling GitHub. SQLite-only, like launch_mode.
-                ("github_watch_mode",     "TEXT"),
-                ("github_check_on_start", "INTEGER"),
-                ("github_check_interval", "TEXT")
+                ("status",             "TEXT DEFAULT 'active'")
             };
 
             foreach (var (colName, colDef) in newColumns)
@@ -301,88 +287,10 @@ namespace MultiTerminal.Services
                     UNIQUE(project_id, skill_name)
                 );
                 CREATE INDEX IF NOT EXISTS idx_project_skills_project ON project_skills(project_id);
-
-                -- GitHub watch (task 92eeeb47): per project and repo, the newest issue/PR number
-                -- already accounted for. GitHub numbers issues and PRs from one rising sequence, so
-                -- anything above the baseline is new.
-                CREATE TABLE IF NOT EXISTS github_watch_state (
-                    project_id TEXT NOT NULL,
-                    repo TEXT NOT NULL,
-                    -- NULL until a check SUCCEEDS: a failed first check must not invent a baseline
-                    -- (0 would make the whole backlog new; pipeline Run 1).
-                    baseline_number INTEGER,
-                    last_checked_at DATETIME,
-                    last_success_at DATETIME,
-                    last_error TEXT,
-                    -- Open issue and PR counts at the last check that could read them (task e4924065),
-                    -- shown in each of the project's terminal headers. NULL = not known yet.
-                    open_issues INTEGER,
-                    open_prs INTEGER,
-                    counts_at DATETIME,
-                    PRIMARY KEY (project_id, repo)
-                );
-
-                -- New issues/PRs waiting to be told to the project's agent (task e4924065). A row is
-                -- deleted once delivered; it waits while no agent pane for the project is open or the
-                -- agent is mid-turn.
-                CREATE TABLE IF NOT EXISTS github_watch_pending (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    project_id TEXT NOT NULL,
-                    repo TEXT NOT NULL,
-                    number INTEGER NOT NULL,
-                    is_pr INTEGER NOT NULL DEFAULT 0,
-                    task_id TEXT,
-                    url TEXT,
-                    created_at DATETIME NOT NULL,
-                    UNIQUE (project_id, repo, number)
-                );
-
-                -- One row per issue/PR the watcher reported; the INSERT OR IGNORE on it is what
-                -- makes a card at most once, even if two checks overlap.
-                CREATE TABLE IF NOT EXISTS github_watch_seen (
-                    project_id TEXT NOT NULL,
-                    repo TEXT NOT NULL,
-                    number INTEGER NOT NULL,
-                    is_pr INTEGER NOT NULL DEFAULT 0,
-                    task_id TEXT,
-                    seen_at DATETIME NOT NULL,
-                    PRIMARY KEY (project_id, repo, number)
-                );
             ";
-
-            // A github_watch_state from an unreleased build of task 92eeeb47 has a NOT NULL baseline and
-            // no last_success_at, and CREATE TABLE IF NOT EXISTS would keep it. Nothing in it is worth
-            // keeping (it only holds baselines), so drop it and let the CREATE below make it again.
-            using (var probe = new SQLiteCommand(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'github_watch_state' " +
-                "AND NOT EXISTS (SELECT 1 FROM pragma_table_info('github_watch_state') WHERE name = 'last_success_at')", _connection))
-            {
-                if (Convert.ToInt64(probe.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture) > 0)
-                {
-                    using var drop = new SQLiteCommand("DROP TABLE github_watch_state", _connection);
-                    drop.ExecuteNonQuery();
-                }
-            }
 
             using var command = new SQLiteCommand(createSql, _connection);
             command.ExecuteNonQuery();
-
-            // The open counts (task e4924065) came after the table shipped (task 92eeeb47).
-            var stateColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (var info = new SQLiteCommand("SELECT name FROM pragma_table_info('github_watch_state')", _connection))
-            using (var reader = info.ExecuteReader())
-            {
-                while (reader.Read()) stateColumns.Add(reader.GetString(0));
-            }
-            foreach (var (name, definition) in new[] { ("open_issues", "INTEGER"), ("open_prs", "INTEGER"), ("counts_at", "DATETIME") })
-            {
-                if (stateColumns.Contains(name)) continue;
-                // CA2100: name/definition come from the literal list above; no input reaches this SQL.
-#pragma warning disable CA2100
-                using var alter = new SQLiteCommand($"ALTER TABLE github_watch_state ADD COLUMN {name} {definition}", _connection);
-#pragma warning restore CA2100
-                alter.ExecuteNonQuery();
-            }
         }
 
         #region Project Operations (MCPServer.Models.Project — used by MessageBroker)
@@ -507,8 +415,7 @@ namespace MultiTerminal.Services
             "build_command", "deploy_command", "launch_command", "project_type", "current_version",
             "change_log", "icon", "icon_color", "git_repo_url", "git_default_branch", "git_auto_commit",
             "is_pinned", "status", "created_by", "last_opened_at", "team_lead", "default_terminal",
-            "source_control_account_id", "quiet_start", "claude_profile",
-            "github_watch_mode", "github_check_on_start", "github_check_interval"
+            "source_control_account_id"
         };
 
         // Map camelCase JS field names to snake_case SQLite column names.
@@ -526,17 +433,12 @@ namespace MultiTerminal.Services
             ["status"] = "status", ["createdBy"] = "created_by", ["lastOpenedAt"] = "last_opened_at",
             ["teamLead"] = "team_lead", ["defaultTerminal"] = "default_terminal",
             ["sourceControlAccountId"] = "source_control_account_id",
-            ["quietStart"] = "quiet_start",
-            ["claudeProfile"] = "claude_profile",
-            ["gitHubWatchMode"] = "github_watch_mode",
-            ["gitHubCheckOnStart"] = "github_check_on_start",
-            ["gitHubCheckInterval"] = "github_check_interval",
         };
 
         // Fields that map to INTEGER 0/1 booleans in the database.
         private static readonly HashSet<string> _booleanProjectFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "git_auto_commit", "is_pinned", "quiet_start", "github_check_on_start"
+            "git_auto_commit", "is_pinned"
         };
 
         /// <summary>
@@ -556,15 +458,11 @@ namespace MultiTerminal.Services
                 fieldName = mapped;
 
             // Enforce column whitelist — fieldName is embedded directly in SQL so it MUST be validated
-            if (!_allowedProjectFields.TryGetValue(fieldName, out var canonicalField))
+            if (!_allowedProjectFields.Contains(fieldName))
             {
                 System.Diagnostics.Debug.WriteLine($"[ProjectDatabase] UpdateProjectField rejected disallowed field: {fieldName}");
                 return false;
             }
-            // The whitelist ignores case; everything after it compares exactly, so carry on with the
-            // whitelist's own spelling. "GIT_REPO_URL" would otherwise be written while skipping the
-            // GitHub watch reset below (task 92eeeb47, pipeline Run 3).
-            fieldName = canonicalField;
 
             // Determine the parameter value — booleans are stored as 0/1 INTEGER
             object paramValue;
@@ -582,11 +480,6 @@ namespace MultiTerminal.Services
                 string existingSourcePath = ReadProjectSourcePath(projectId);
                 paramValue = (object)CanonicalizeProjectPath(value, existingSourcePath, projectId, projectId) ?? DBNull.Value;
             }
-            else if (string.Equals(fieldName, "claude_profile", StringComparison.OrdinalIgnoreCase))
-            {
-                // Blank or "Default" clears the column, the same as SetClaudeProfile.
-                paramValue = (object)NormalizeClaudeProfileName(value) ?? DBNull.Value;
-            }
             else
             {
                 paramValue = (object)value ?? DBNull.Value;
@@ -597,9 +490,6 @@ namespace MultiTerminal.Services
 
             lock (_dbLock)
             {
-                bool watchField = fieldName == "github_watch_mode" || fieldName == "git_repo_url";
-                string oldValue = watchField ? ReadProjectText(projectId, fieldName) : null;
-
                 // CA2100 / CA3001: fieldName is whitelist-validated against _allowedProjectFields above (rejected if not present);
                 // all user-supplied values (projectId, paramValue) flow through SQLiteParameter.
                 #pragma warning disable CA2100
@@ -611,59 +501,7 @@ namespace MultiTerminal.Services
                 command.Parameters.AddWithValue("@value", paramValue);
                 command.Parameters.AddWithValue("@updatedAt", DateTime.UtcNow);
 
-                bool updated = command.ExecuteNonQuery() > 0;
-                // Here, not in one caller: the form, PATCH /api/projects/{id} and the MCP update_project
-                // tool all write through this method (task 92eeeb47, pipeline Run 2).
-                if (updated && watchField && ShouldResetGitHubWatch(fieldName, oldValue, value))
-                    ResetGitHubWatchState(projectId);
-                // Watching turned off: the Owner no longer wants to hear, so drop what was waiting for
-                // the agent (task e4924065, pipeline Run 1).
-                if (updated && fieldName == "github_watch_mode"
-                    && MultiTerminal.Models.GitHubWatchSettings.ParseMode(value) == MultiTerminal.Models.GitHubWatchMode.Off)
-                {
-                    using var drop = new SQLiteCommand("DELETE FROM github_watch_pending WHERE project_id = @id", _connection);
-                    drop.Parameters.AddWithValue("@id", projectId);
-                    drop.ExecuteNonQuery();
-                }
-                return updated;
-            }
-        }
-
-        /// <summary>
-        /// Whether a write to a GitHub watch field starts the watch from a fresh baseline (task 92eeeb47):
-        /// watching turned on from Off, or the Repository URL now names another repository. A baseline
-        /// left from before covers a gap nobody watched, and everything created in it would become
-        /// cards. The URL is compared as the parsed <c>owner/name</c>, so writing the same repository
-        /// another way (ssh form, a trailing .git) keeps the baseline. Pure.
-        /// </summary>
-        internal static bool ShouldResetGitHubWatch(string column, string oldValue, string newValue)
-        {
-            if (column == "github_watch_mode")
-                return MultiTerminal.Models.GitHubWatchSettings.ParseMode(oldValue) == MultiTerminal.Models.GitHubWatchMode.Off
-                    && MultiTerminal.Models.GitHubWatchSettings.ParseMode(newValue) != MultiTerminal.Models.GitHubWatchMode.Off;
-            if (column == "git_repo_url")
-                return !string.Equals(GitHubRepoRef.TryParse(oldValue)?.FullName, GitHubRepoRef.TryParse(newValue)?.FullName,
-                    StringComparison.OrdinalIgnoreCase);
-            return false;
-        }
-
-        /// <summary>A project's stored GitHub watch mode or Repository URL, or null.</summary>
-        private string ReadProjectText(string projectId, string column)
-        {
-            // Fixed statements, not an interpolated column: nothing a caller passes reaches the SQL text.
-            string sql = column switch
-            {
-                "github_watch_mode" => "SELECT github_watch_mode FROM projects WHERE id = @id",
-                "git_repo_url" => "SELECT git_repo_url FROM projects WHERE id = @id",
-                _ => throw new ArgumentOutOfRangeException(nameof(column), column, "Not a GitHub watch column."),
-            };
-            // Re-entrant: both callers already hold _dbLock.
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(sql, _connection);
-                command.Parameters.AddWithValue("@id", projectId);
-                var result = command.ExecuteScalar();
-                return result == null || result is DBNull ? null : Convert.ToString(result, System.Globalization.CultureInfo.InvariantCulture);
+                return command.ExecuteNonQuery() > 0;
             }
         }
 
@@ -672,71 +510,16 @@ namespace MultiTerminal.Services
         /// </summary>
         public bool DeleteProject(string projectId)
         {
-            // One transaction: the child rows, then the project row (task 9f95ab0c Run 4). The child tables
-            // declare ON DELETE CASCADE, but SQLite enforces foreign keys only with PRAGMA foreign_keys=ON,
-            // which MultiterminalDb.Open never sets, so the cascade never ran and every delete left orphans.
-            // Deleted explicitly rather than enabling foreign keys globally: existing data may already hold
-            // dangling references that enforcement would start rejecting elsewhere.
-            // GATE BEFORE _dbLock, the SqliteWriteGate lock-ordering rule.
-            using var writeGate = SqliteWriteGate.EnterWrite("ProjectDatabase.DeleteProject", projectId);
             lock (_dbLock)
             {
-                using var tx = _connection.BeginTransaction();
-                foreach (var table in ProjectChildTables)
-                {
-#pragma warning disable CA2100 // table names come from the constant ProjectChildTables list; the id is a parameter
-                    using var child = new SQLiteCommand($"DELETE FROM {table} WHERE project_id = @id", _connection, tx);
-#pragma warning restore CA2100
-                    child.Parameters.AddWithValue("@id", projectId);
-                    child.ExecuteNonQuery();
-                }
+                const string sql = "DELETE FROM projects WHERE id = @id";
 
-                // A deleted project's queued GitHub notices could never be delivered (task e4924065).
-                using (var pending = new SQLiteCommand("DELETE FROM github_watch_pending WHERE project_id = @id", _connection, tx))
-                {
-                    pending.Parameters.AddWithValue("@id", projectId);
-                    pending.ExecuteNonQuery();
-                }
-
-                using var command = new SQLiteCommand("DELETE FROM projects WHERE id = @id", _connection, tx);
+                using var command = new SQLiteCommand(sql, _connection);
                 command.Parameters.AddWithValue("@id", projectId);
-                bool deleted = command.ExecuteNonQuery() > 0;
-                tx.Commit();
-                return deleted;
+
+                return command.ExecuteNonQuery() > 0;
             }
         }
-
-        /// <summary>
-        /// Runs <paramref name="body"/> as one transaction on this class's connection: every write the body
-        /// makes through this class's public methods commits together or not at all (ticket e20e2ce0, so a
-        /// project settings save cannot leave half its lists written). _dbLock is held throughout and is
-        /// re-entrant, so those methods run inside it unchanged; other threads wait for the commit.
-        /// The body must not touch another connection owner: that owner's write would wait on this
-        /// transaction's file lock while this thread waits on it.
-        /// </summary>
-        public void RunInTransaction(string operation, string projectId, Action body)
-        {
-            if (body == null) throw new ArgumentNullException(nameof(body));
-            // GATE BEFORE _dbLock, the SqliteWriteGate lock-ordering rule.
-            using var writeGate = SqliteWriteGate.EnterWrite(operation, projectId);
-            lock (_dbLock)
-            {
-                using var tx = _connection.BeginTransaction();
-                body();
-                tx.Commit();
-            }
-        }
-
-        /// <summary>Every table whose rows belong to a project (project_id REFERENCES projects(id)).</summary>
-        internal static readonly string[] ProjectChildTables =
-        {
-            "project_agents",
-            "project_mcp_servers",
-            "project_specialist_agents",
-            "project_paths",
-            "project_prompts",
-            "project_skills",
-        };
 
         /// <summary>
         /// Get task count for a project.
@@ -800,9 +583,7 @@ namespace MultiTerminal.Services
                            source_path, deploy_path, build_output_path, build_command, deploy_command,
                            launch_command, project_type, current_version, change_log, is_pinned,
                            icon, icon_color, last_opened_at, git_repo_url, git_default_branch, git_auto_commit,
-                           team_lead, default_terminal, source_control_account_id, status, quiet_start,
-                           claude_profile, launch_mode,
-                           github_watch_mode, github_check_on_start, github_check_interval
+                           team_lead, default_terminal, source_control_account_id, status
                     FROM projects
                     WHERE id = @id
                 ";
@@ -834,9 +615,7 @@ namespace MultiTerminal.Services
                            source_path, deploy_path, build_output_path, build_command, deploy_command,
                            launch_command, project_type, current_version, change_log, is_pinned,
                            icon, icon_color, last_opened_at, git_repo_url, git_default_branch, git_auto_commit,
-                           team_lead, default_terminal, source_control_account_id, status, quiet_start,
-                           claude_profile, launch_mode,
-                           github_watch_mode, github_check_on_start, github_check_interval
+                           team_lead, default_terminal, source_control_account_id, status
                     FROM projects
                     ORDER BY is_pinned DESC, created_at DESC
                 ";
@@ -911,15 +690,10 @@ namespace MultiTerminal.Services
             // fields like team_lead, icon, project_type, etc.) from wiping those values.
             // source_control_account_id is ALSO COALESCE-ed: several callers re-save via the
             // SaveProject -> SaveRichProject wrapper from a project.json that doesn't carry the
-            // binding (ChangelogService task-done, VersioningService bump), so a null here must
-            // NOT erase the SQLite binding. The deliberate "(None)"/clear is applied out-of-band by
-            // UpdateProjectField (ProjectSettingsService, ticket e20e2ce0; SetSourceControlAccount
-            // does the same but lost its last caller with EditProjectDialog), never via this UPSERT.
-            // claude_profile is stricter still: it is written on INSERT only and the ON CONFLICT
-            // branch leaves it alone. project.json DOES carry the profile name, so a COALESCE would
-            // let a stale file value replace a profile changed since (the re-savers above), and a
-            // terminal would then launch under the wrong account with nothing said. An existing
-            // row's profile changes only through SetClaudeProfile / UpdateProjectField.
+            // binding (ProjectManagerDialog edit, ChangelogService task-done, VersioningService
+            // bump), so a null here must NOT erase the SQLite binding. The deliberate
+            // "(None)"/clear is applied out-of-band by ProjectDatabase.SetSourceControlAccount
+            // (EditProjectDialog) and UpdateProjectField (ProjectPanel), never via this UPSERT.
             lock (_dbLock)
             {
                 const string sql = @"
@@ -927,14 +701,12 @@ namespace MultiTerminal.Services
                            source_path, deploy_path, build_output_path, build_command, deploy_command,
                            launch_command, project_type, current_version, change_log, is_pinned,
                            icon, icon_color, last_opened_at, git_repo_url, git_default_branch, git_auto_commit,
-                           team_lead, default_terminal, source_control_account_id, status, quiet_start,
-                           claude_profile)
+                           team_lead, default_terminal, source_control_account_id, status)
                     VALUES (@id, @name, @description, @path, @createdBy, @createdAt, @updatedAt,
                            @sourcePath, @deployPath, @buildOutputPath, @buildCommand, @deployCommand,
                            @launchCommand, @projectType, @currentVersion, @changeLog, @isPinned,
                            @icon, @iconColor, @lastOpenedAt, @gitRepoUrl, @gitDefaultBranch, @gitAutoCommit,
-                           @teamLead, @defaultTerminal, @sourceControlAccountId, @status, @quietStart,
-                           @claudeProfile)
+                           @teamLead, @defaultTerminal, @sourceControlAccountId, @status)
                     ON CONFLICT(id) DO UPDATE SET
                         name = COALESCE(@name, projects.name),
                         description = COALESCE(@description, projects.description),
@@ -959,8 +731,7 @@ namespace MultiTerminal.Services
                         team_lead = COALESCE(@teamLead, projects.team_lead),
                         default_terminal = COALESCE(@defaultTerminal, projects.default_terminal),
                         source_control_account_id = COALESCE(@sourceControlAccountId, projects.source_control_account_id),
-                        status = COALESCE(@status, projects.status),
-                        quiet_start = COALESCE(@quietStart, projects.quiet_start)
+                        status = COALESCE(@status, projects.status)
                 ";
 
                 using var command = new SQLiteCommand(sql, _connection);
@@ -1002,21 +773,8 @@ namespace MultiTerminal.Services
                     string.IsNullOrWhiteSpace(project.Status)
                         ? (object)DBNull.Value
                         : MultiTerminal.Models.Project.NormalizeStatus(project.Status).ToLowerInvariant());
-                // NULL when unset so the COALESCE keeps the stored value (see Project.QuietStart).
-                command.Parameters.AddWithValue("@quietStart",
-                    project.QuietStart.HasValue ? (object)(project.QuietStart.Value ? 1 : 0) : DBNull.Value);
-                // Used by the INSERT only; the ON CONFLICT branch never mentions claude_profile.
-                command.Parameters.AddWithValue("@claudeProfile",
-                    (object)NormalizeClaudeProfileName(project.ClaudeProfile) ?? DBNull.Value);
-
-                // A null URL keeps the stored one (COALESCE), so only a non-null one can repoint the
-                // watch; the same reset rule as UpdateProjectField (task 92eeeb47, pipeline Run 2).
-                string oldRepoUrl = project.GitRepoUrl != null ? ReadProjectText(project.Id, "git_repo_url") : null;
 
                 command.ExecuteNonQuery();
-
-                if (project.GitRepoUrl != null && ShouldResetGitHubWatch("git_repo_url", oldRepoUrl, project.GitRepoUrl))
-                    ResetGitHubWatchState(project.Id);
             }
         }
 
@@ -1070,373 +828,6 @@ namespace MultiTerminal.Services
             }
         }
 
-        /// <summary>
-        /// Sets a project's quiet-start flag (GitHub #34, task e0fa9d90) out-of-band from the
-        /// COALESCE-ing SaveRichProject UPSERT, for the same reason as
-        /// <see cref="SetSourceControlAccount"/>: an explicit "off" must be writable, and a
-        /// project.json re-save must not be able to reset it.
-        /// </summary>
-        /// <returns>True if a row was updated, false if the project was not found.</returns>
-        public bool SetQuietStart(string projectId, bool quietStart)
-        {
-            if (string.IsNullOrWhiteSpace(projectId))
-                return false;
-
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "UPDATE projects SET quiet_start = @quietStart, updated_at = @updatedAt WHERE id = @id",
-                    _connection);
-                command.Parameters.AddWithValue("@quietStart", quietStart ? 1 : 0);
-                command.Parameters.AddWithValue("@updatedAt", DateTime.UtcNow);
-                command.Parameters.AddWithValue("@id", projectId);
-
-                return command.ExecuteNonQuery() > 0;
-            }
-        }
-
-        /// <summary>
-        /// Sets a project's Claude Code config profile by NAME (ticket c8ee0eec, GitHub #21), or clears
-        /// it: null, blank or "Default" stores NULL, which reads as the implicit Default profile. This
-        /// and <see cref="UpdateProjectField"/> are the only writers for an existing row; the
-        /// SaveRichProject UPSERT deliberately leaves the column alone on update.
-        /// </summary>
-        /// <returns>True if a row was updated, false if the project was not found.</returns>
-        public bool SetClaudeProfile(string projectId, string profileName)
-        {
-            if (string.IsNullOrWhiteSpace(projectId))
-                return false;
-
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "UPDATE projects SET claude_profile = @claudeProfile, updated_at = @updatedAt WHERE id = @id",
-                    _connection);
-                command.Parameters.AddWithValue("@claudeProfile",
-                    (object)NormalizeClaudeProfileName(profileName) ?? DBNull.Value);
-                command.Parameters.AddWithValue("@updatedAt", DateTime.UtcNow);
-                command.Parameters.AddWithValue("@id", projectId);
-
-                return command.ExecuteNonQuery() > 0;
-            }
-        }
-
-        /// <summary>
-        /// The stored form of a profile name. A forwarder: the rule itself is
-        /// <see cref="MultiTerminal.Models.ClaudeProfile.NormalizeName"/>.
-        /// </summary>
-        internal static string NormalizeClaudeProfileName(string profileName) =>
-            MultiTerminal.Models.ClaudeProfile.NormalizeName(profileName);
-
-        /// <summary>One project's watch state for one repo (task 92eeeb47).</summary>
-        public sealed class GitHubWatchStateRow
-        {
-            /// <summary>Newest number accounted for; null = never checked for this project.</summary>
-            public int? Baseline { get; set; }
-
-            /// <summary>Last attempt, successful or not.</summary>
-            public DateTime? LastCheckedUtc { get; set; }
-
-            /// <summary>Last check that worked; the interval is counted from this (pipeline Run 1).</summary>
-            public DateTime? LastSuccessUtc { get; set; }
-
-            /// <summary>The last attempt's error; null when it worked.</summary>
-            public string LastError { get; set; }
-
-            /// <summary>Open issues (not PRs) at the last count; null = not known (task e4924065).</summary>
-            public int? OpenIssues { get; set; }
-
-            /// <summary>Open pull requests at the last count; null = not known.</summary>
-            public int? OpenPullRequests { get; set; }
-        }
-
-        /// <summary>One new issue/PR waiting to be told to the project's agent (task e4924065).</summary>
-        public sealed class GitHubPendingNotice
-        {
-            public long Id { get; set; }
-            public string Repo { get; set; }
-            public int Number { get; set; }
-            public bool IsPullRequest { get; set; }
-
-            /// <summary>The To Do ticket made for it (Board mode), or null (Notify mode).</summary>
-            public string TaskId { get; set; }
-
-            /// <summary>An https://github.com/ link, or null.</summary>
-            public string Url { get; set; }
-        }
-
-        /// <summary>
-        /// The GitHub watch state for a project's repo (task 92eeeb47). It survives a restart, so a
-        /// daily check is not reset by one.
-        /// </summary>
-        public GitHubWatchStateRow GetGitHubWatchState(string projectId, string repo)
-        {
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "SELECT baseline_number, last_checked_at, last_success_at, last_error, open_issues, open_prs FROM github_watch_state WHERE project_id = @p AND repo = @r",
-                    _connection);
-                command.Parameters.AddWithValue("@p", projectId);
-                command.Parameters.AddWithValue("@r", repo);
-                using var reader = command.ExecuteReader();
-                var row = new GitHubWatchStateRow();
-                if (!reader.Read()) return row;
-                row.Baseline = reader.IsDBNull(0) ? (int?)null : reader.GetInt32(0);
-                // ToUniversalTime, not SpecifyKind: System.Data.SQLite hands the stored UTC value back
-                // as LOCAL wall time (TaskDatabase reads its DATETIMEs the same way; pipeline Run 1).
-                row.LastCheckedUtc = reader.IsDBNull(1) ? (DateTime?)null : reader.GetDateTime(1).ToUniversalTime();
-                row.LastSuccessUtc = reader.IsDBNull(2) ? (DateTime?)null : reader.GetDateTime(2).ToUniversalTime();
-                row.LastError = reader.IsDBNull(3) ? null : reader.GetString(3);
-                row.OpenIssues = reader.IsDBNull(4) ? (int?)null : reader.GetInt32(4);
-                row.OpenPullRequests = reader.IsDBNull(5) ? (int?)null : reader.GetInt32(5);
-                return row;
-            }
-        }
-
-        /// <summary>
-        /// Stores a repo's open issue and PR counts (task e4924065) on the state row a check has just
-        /// recorded. No row (the check never recorded one) changes nothing.
-        /// </summary>
-        public void RecordGitHubOpenCounts(string projectId, string repo, int openIssues, int openPullRequests)
-        {
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "UPDATE github_watch_state SET open_issues = @i, open_prs = @pr, counts_at = @at WHERE project_id = @p AND repo = @r",
-                    _connection);
-                command.Parameters.AddWithValue("@p", projectId);
-                command.Parameters.AddWithValue("@r", repo);
-                command.Parameters.AddWithValue("@i", openIssues);
-                command.Parameters.AddWithValue("@pr", openPullRequests);
-                command.Parameters.AddWithValue("@at", DateTime.UtcNow);
-                command.ExecuteNonQuery();
-            }
-        }
-
-        /// <summary>
-        /// Queues new issues/PRs to be told to the project's agent (task e4924065). An item already
-        /// queued is not queued twice, and nothing is queued while the project's watch is off: a check
-        /// that started before the Owner turned it off must not refill the queue the Off just emptied
-        /// (pipeline Run 2). The test is in the INSERT itself, so it cannot race the Off write. It reads
-        /// the stored mode the way GitHubWatchSettings.ParseMode does (trimmed, any case, anything but
-        /// notify or board is off), because a REST or MCP write stores the value as given (Run 3).
-        /// </summary>
-        public void AddGitHubPendingNotices(string projectId, string repo, IEnumerable<GitHubPendingNotice> notices)
-        {
-            if (notices == null) return;
-            // GATE BEFORE _dbLock, the SqliteWriteGate lock-ordering rule.
-            using var writeGate = SqliteWriteGate.EnterWrite("ProjectDatabase.AddGitHubPendingNotices", projectId);
-            lock (_dbLock)
-            {
-                using var tx = _connection.BeginTransaction();
-                foreach (var n in notices)
-                {
-                    using var command = new SQLiteCommand(@"
-                        INSERT OR IGNORE INTO github_watch_pending (project_id, repo, number, is_pr, task_id, url, created_at)
-                        SELECT @p, @r, @n, @pr, @t, @u, @at
-                        WHERE EXISTS (SELECT 1 FROM projects WHERE id = @p AND lower(trim(github_watch_mode)) IN ('notify', 'board'))", _connection, tx);
-                    command.Parameters.AddWithValue("@p", projectId);
-                    command.Parameters.AddWithValue("@r", repo);
-                    command.Parameters.AddWithValue("@n", n.Number);
-                    command.Parameters.AddWithValue("@pr", n.IsPullRequest ? 1 : 0);
-                    command.Parameters.AddWithValue("@t", (object)n.TaskId ?? DBNull.Value);
-                    command.Parameters.AddWithValue("@u", (object)n.Url ?? DBNull.Value);
-                    command.Parameters.AddWithValue("@at", DateTime.UtcNow);
-                    command.ExecuteNonQuery();
-                }
-                tx.Commit();
-            }
-        }
-
-        /// <summary>The project's queued notices, oldest first.</summary>
-        public List<GitHubPendingNotice> GetGitHubPendingNotices(string projectId)
-        {
-            var list = new List<GitHubPendingNotice>();
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "SELECT id, repo, number, is_pr, task_id, url FROM github_watch_pending WHERE project_id = @p ORDER BY repo, number",
-                    _connection);
-                command.Parameters.AddWithValue("@p", projectId);
-                using var reader = command.ExecuteReader();
-                while (reader.Read())
-                {
-                    list.Add(new GitHubPendingNotice
-                    {
-                        Id = reader.GetInt64(0),
-                        Repo = reader.GetString(1),
-                        Number = reader.GetInt32(2),
-                        IsPullRequest = reader.GetInt32(3) != 0,
-                        TaskId = reader.IsDBNull(4) ? null : reader.GetString(4),
-                        Url = reader.IsDBNull(5) ? null : reader.GetString(5),
-                    });
-                }
-            }
-            return list;
-        }
-
-        /// <summary>The projects that have queued notices.</summary>
-        public List<string> GetProjectsWithGitHubPendingNotices()
-        {
-            var list = new List<string>();
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand("SELECT DISTINCT project_id FROM github_watch_pending", _connection);
-                using var reader = command.ExecuteReader();
-                while (reader.Read()) list.Add(reader.GetString(0));
-            }
-            return list;
-        }
-
-        /// <summary>Removes notices that were delivered, by id, so ones queued meanwhile stay.</summary>
-        public void DeleteGitHubPendingNotices(IEnumerable<long> ids)
-        {
-            if (ids == null) return;
-            // GATE BEFORE _dbLock, the SqliteWriteGate lock-ordering rule.
-            using var writeGate = SqliteWriteGate.EnterWrite("ProjectDatabase.DeleteGitHubPendingNotices", null);
-            lock (_dbLock)
-            {
-                using var tx = _connection.BeginTransaction();
-                foreach (long id in ids)
-                {
-                    using var command = new SQLiteCommand("DELETE FROM github_watch_pending WHERE id = @id", _connection, tx);
-                    command.Parameters.AddWithValue("@id", id);
-                    command.ExecuteNonQuery();
-                }
-                tx.Commit();
-            }
-        }
-
-        /// <summary>
-        /// Forgets a project's watch baselines (task 92eeeb47, pipeline Run 1), so the next check is a
-        /// baseline-only check again. Called when watching is turned back on or the repository URL
-        /// changes: a baseline left from before covers a gap nobody watched, and would turn everything
-        /// created in it into cards. Claims are kept, so an item already reported is never re-reported.
-        /// </summary>
-        public void ResetGitHubWatchState(string projectId)
-        {
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand("DELETE FROM github_watch_state WHERE project_id = @p", _connection);
-                command.Parameters.AddWithValue("@p", projectId);
-                command.ExecuteNonQuery();
-            }
-        }
-
-        /// <summary>
-        /// Releases a claim whose card could not be made, so the next check offers the item again
-        /// (pipeline Run 1). Only an unlinked claim is released.
-        /// </summary>
-        public void ReleaseGitHubItemClaim(string projectId, string repo, int number)
-        {
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "DELETE FROM github_watch_seen WHERE project_id = @p AND repo = @r AND number = @n AND task_id IS NULL", _connection);
-                command.Parameters.AddWithValue("@p", projectId);
-                command.Parameters.AddWithValue("@r", repo);
-                command.Parameters.AddWithValue("@n", number);
-                command.ExecuteNonQuery();
-            }
-        }
-
-        /// <summary>
-        /// Records a check. <paramref name="baseline"/> is the newest number now accounted for, or
-        /// null when this check learned nothing (it failed): a null never creates or replaces one, so
-        /// a failed FIRST check leaves the repo un-baselined and the next good check is still a
-        /// baseline-only check (pipeline Run 1). A baseline only ever rises. The outcome (null error =
-        /// it worked) is kept for the form; <c>last_success_at</c> moves only on success, or when
-        /// <paramref name="fetched"/> says GitHub answered and only a card failed: the interval then
-        /// keeps its pace and the card is tried at the next check, instead of every retry delay
-        /// (pipeline Run 2).
-        /// </summary>
-        public void RecordGitHubWatchCheck(string projectId, string repo, int? baseline, string error, bool fetched = false)
-        {
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(@"
-                    INSERT INTO github_watch_state (project_id, repo, baseline_number, last_checked_at, last_success_at, last_error)
-                    VALUES (@p, @r, @b, @at, CASE WHEN @err IS NULL OR @fetched = 1 THEN @at END, @err)
-                    ON CONFLICT(project_id, repo) DO UPDATE SET
-                        baseline_number = CASE
-                            WHEN excluded.baseline_number IS NULL THEN github_watch_state.baseline_number
-                            WHEN github_watch_state.baseline_number IS NULL THEN excluded.baseline_number
-                            ELSE MAX(github_watch_state.baseline_number, excluded.baseline_number) END,
-                        last_checked_at = excluded.last_checked_at,
-                        last_success_at = COALESCE(excluded.last_success_at, github_watch_state.last_success_at),
-                        last_error = excluded.last_error", _connection);
-                command.Parameters.AddWithValue("@p", projectId);
-                command.Parameters.AddWithValue("@r", repo);
-                command.Parameters.AddWithValue("@b", baseline.HasValue ? (object)baseline.Value : DBNull.Value);
-                command.Parameters.AddWithValue("@at", DateTime.UtcNow);
-                command.Parameters.AddWithValue("@err", (object)error ?? DBNull.Value);
-                command.Parameters.AddWithValue("@fetched", fetched ? 1 : 0);
-                command.ExecuteNonQuery();
-            }
-        }
-
-        /// <summary>
-        /// Claims an issue/PR for reporting: true the first time, false if it was claimed before. The
-        /// one place that decides "new", so overlapping checks cannot both report one item.
-        /// </summary>
-        public bool TryClaimGitHubItem(string projectId, string repo, int number, bool isPullRequest)
-        {
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(@"
-                    INSERT OR IGNORE INTO github_watch_seen (project_id, repo, number, is_pr, seen_at)
-                    VALUES (@p, @r, @n, @pr, @at)", _connection);
-                command.Parameters.AddWithValue("@p", projectId);
-                command.Parameters.AddWithValue("@r", repo);
-                command.Parameters.AddWithValue("@n", number);
-                command.Parameters.AddWithValue("@pr", isPullRequest ? 1 : 0);
-                command.Parameters.AddWithValue("@at", DateTime.UtcNow);
-                return command.ExecuteNonQuery() > 0;
-            }
-        }
-
-        /// <summary>Links a claimed issue/PR to the board card made for it.</summary>
-        public void SetGitHubItemTask(string projectId, string repo, int number, string taskId)
-        {
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "UPDATE github_watch_seen SET task_id = @t WHERE project_id = @p AND repo = @r AND number = @n", _connection);
-                command.Parameters.AddWithValue("@t", taskId);
-                command.Parameters.AddWithValue("@p", projectId);
-                command.Parameters.AddWithValue("@r", repo);
-                command.Parameters.AddWithValue("@n", number);
-                command.ExecuteNonQuery();
-            }
-        }
-
-        /// <summary>
-        /// Sets a project's launch mode (task ec2ed636): ask / new / continue. The only writer of
-        /// <c>launch_mode</c>; the SaveRichProject UPSERT does not name the column, so a
-        /// project.json re-save can never reset it.
-        /// <para>Ask is written as the string "ask", not NULL. Both read as Ask today, but an
-        /// explicit "ask" records that the user CHOSE it, so a future change of the default for
-        /// unset (NULL) projects cannot silently override that choice.</para>
-        /// </summary>
-        /// <returns>True if a row was updated, false if the project was not found.</returns>
-        public bool SetLaunchMode(string projectId, MultiTerminal.Models.ProjectLaunchMode mode)
-        {
-            if (string.IsNullOrWhiteSpace(projectId))
-                return false;
-
-            lock (_dbLock)
-            {
-                using var command = new SQLiteCommand(
-                    "UPDATE projects SET launch_mode = @launchMode, updated_at = @updatedAt WHERE id = @id",
-                    _connection);
-                command.Parameters.AddWithValue("@launchMode", MultiTerminal.Models.Project.LaunchModeToStorage(mode));
-                command.Parameters.AddWithValue("@updatedAt", DateTime.UtcNow);
-                command.Parameters.AddWithValue("@id", projectId);
-
-                return command.ExecuteNonQuery() > 0;
-            }
-        }
-
         private MultiTerminal.Models.Project ReadRichProject(SQLiteDataReader reader)
         {
             return new MultiTerminal.Models.Project
@@ -1469,23 +860,14 @@ namespace MultiTerminal.Services
                     reader.IsDBNull(24) ? null : reader.GetString(24)),
                 SourceControlAccountId = reader.IsDBNull(25) ? null : reader.GetString(25),
                 Status = MultiTerminal.Models.Project.NormalizeStatus(
-                    reader.IsDBNull(26) ? null : reader.GetString(26)),
-                QuietStart = reader.IsDBNull(27) ? (bool?)null : reader.GetInt32(27) == 1,
-                ClaudeProfile = reader.IsDBNull(28) ? null : reader.GetString(28),
-                LaunchMode = MultiTerminal.Models.Project.ParseLaunchMode(
-                    reader.IsDBNull(29) ? null : reader.GetString(29)),
-                GitHubWatchMode = MultiTerminal.Models.GitHubWatchSettings.ParseMode(
-                    reader.IsDBNull(30) ? null : reader.GetString(30)),
-                GitHubCheckOnStart = !reader.IsDBNull(31) && reader.GetInt32(31) == 1,
-                GitHubCheckInterval = MultiTerminal.Models.GitHubWatchSettings.ParseInterval(
-                    reader.IsDBNull(32) ? null : reader.GetString(32))
+                    reader.IsDBNull(26) ? null : reader.GetString(26))
             };
         }
 
         /// <summary>
         /// Get all team member profiles that have is_team_lead = 1.
         /// Returns a list of lightweight profile summaries (id, displayName, avatarUrl)
-        /// for populating a team lead dropdown.
+        /// for populating the team lead dropdown in the Project Panel.
         /// ProjectDatabase shares the same multiterminal.db file as TaskDatabase, so it can
         /// query team_member_profiles directly.
         /// </summary>

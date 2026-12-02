@@ -31,7 +31,7 @@ namespace MultiTerminal.Controls
     ///   <item><description><c>NotARepo</c> — empty-state inviting <c>git init</c>.</description></item>
     /// </list>
     /// </summary>
-    public class HudGitRenderer : UserControl, IZoomableTab
+    public class HudGitRenderer : UserControl
     {
         private WebView2 _webView;
         private bool _isInitialized;
@@ -1307,9 +1307,6 @@ namespace MultiTerminal.Controls
         /// working-tree dirty poll to catch edits that don't touch <c>.git/</c>
         /// (which the <see cref="GitRepoWatcher"/> can't see). Fire-and-forget;
         /// safe to call from any thread.
-        /// <para><paramref name="worktreeListMaxAge"/> (task 47d8473b): the poll passes its own
-        /// age so it shares the repository's worktree list instead of computing a fresh one on
-        /// every tick; omitted, the list is fresh.</para>
         /// </summary>
         public void RequestRefresh(TimeSpan? worktreeListMaxAge = null)
         {

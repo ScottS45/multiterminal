@@ -104,3 +104,7 @@ docs/presence/secrets.yaml
 
 # Scratch CLI changelog research notes (underscore prefix convention; tracked cc-changelog-*.md are kept)
 CLI Research/_changelog_*.md
+
+# Personal profile backups and project-specific manifests; public starter pack is separate.
+/profile-exports/
+/team-profiles/*.json

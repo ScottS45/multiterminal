@@ -37,6 +37,9 @@ namespace MultiTerminal
         [STAThread]
         static void Main()
         {
+            UnhandledExceptionLogger.Install();
+            if (CodexEdition.TryRunCommand()) return;
+            CodexEdition.Initialize();
             // Check Windows version for ConPTY support using RtlGetVersion (accurate on all Windows versions)
             var osInfo = new OSVERSIONINFOEX { dwOSVersionInfoSize = Marshal.SizeOf(typeof(OSVERSIONINFOEX)) };
             RtlGetVersion(ref osInfo);
@@ -62,14 +65,15 @@ namespace MultiTerminal
             var singleInstance = SingleInstanceGuard.Acquire();
             if (!singleInstance.IsPrimary)
             {
-                SingleInstanceGuard.ActivateExistingInstance();
                 singleInstance.Dispose();
                 MessageBox.Show(
                     "MultiTerminal is already running in this session.\n\n" +
-                    "Switch to the existing window — this launch will now close.",
+                    "Click OK to restore the existing MultiTerminal window.",
                     "MultiTerminal",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
+                // Opening the notice after activation would take focus back from the running window.
+                SingleInstanceGuard.ActivateExistingInstance();
                 return;
             }
 
@@ -97,7 +101,8 @@ namespace MultiTerminal
             // the old sibling layout to the new child-of-repo layout. Idempotent
             // and self-recovering — failures (e.g. locked directories) are
             // retried on the next startup. See WorktreeLayoutMigrationService.
-            WorktreeLayoutMigrationService.RunIfNeeded();
+            if (SettingsService.Default.GetWorktreeMigrationEnabled())
+                WorktreeLayoutMigrationService.RunIfNeeded();
 
             // Show splash screen immediately
             // CA2000: SplashScreen lifetime spans async init; disposed in TryShowMainForm after gates close.

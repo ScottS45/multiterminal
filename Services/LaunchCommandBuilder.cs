@@ -1,7 +1,7 @@
-using System;
-using System.Collections.Generic;
+﻿using System;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 
 namespace MultiTerminal.Services
 {
@@ -13,49 +13,17 @@ namespace MultiTerminal.Services
     /// </summary>
     public static class LaunchCommandBuilder
     {
+        // Cache the MT source path after first discovery so we don't walk the filesystem every time.
+        private static string _cachedMtSourcePath = null;
+
         /// <summary>
         /// Builds the Claude Code launch command for the given project.
         /// </summary>
         /// <param name="project">Project to launch Claude Code for. May be null (launches in user profile dir).</param>
-        /// <param name="workingDirectory">
-        /// The directory the terminal will actually run in, when the caller knows it and it is
-        /// not derivable from <paramref name="project"/> — an API-driven spawn, for instance,
-        /// which receives its cwd in the request and may have no project at all. Null means
-        /// "resolve from the project as before". This is not a convenience: the flags are
-        /// cwd-dependent. <see cref="BuildFlags"/> reads the cwd's
-        /// <c>.claude/settings.local.json</c> to merge the project's hooks/deny rules before it
-        /// decides whether dropping the LOCAL settings source is safe, so computing them against
-        /// the project-resolved default instead of the real cwd would launch under
-        /// <c>--dangerously-skip-permissions</c> with that project's local hooks/deny silently
-        /// stripped (task 77d1182f).
-        /// </param>
-        /// <param name="resumeSessionId">
-        /// Claude Code session id to resume (<c>--resume &lt;id&gt;</c>), or null/whitespace for a fresh
-        /// session. Must be a GUID; anything else throws <see cref="ArgumentException"/> (task ec2ed636).
-        /// </param>
         /// <returns>LaunchCommand with WorkingDirectory and AutoRunCommand ready for ConPtyTerminal.Start().</returns>
-        public static LaunchCommand BuildClaudeCommand(Models.Project project, string workingDirectory = null, string resumeSessionId = null)
+        public static LaunchCommand BuildClaudeCommand(Models.Project project)
         {
-            // Validate first: a bad id must fail before BuildFlags writes the settings file.
-            string resumeId = NormalizeResumeSessionId(resumeSessionId);
-
-            string workingDir = workingDirectory ?? ResolveWorkingDirectory(project);
-
-            // Build the claude CLI flags (just --mcp-config now — plugin handles hooks, CLAUDE.md, agents, skills)
-            string flags = BuildFlags(workingDir);
-
-            // --resume goes after the flags so the command still starts with the bare `claude` token,
-            // which ConPtyTerminal.ApplySessionName needs to splice `-n '<name>'` in after.
-            string resumeFlag = resumeId == null ? string.Empty : $" --resume {resumeId}";
-
-            string autoRunCommand = $"claude{flags}{resumeFlag} --dangerously-skip-permissions; exit";
-
-            return new LaunchCommand
-            {
-                WorkingDirectory = workingDir,
-                AutoRunCommand = autoRunCommand,
-                ProjectId = project?.Id
-            };
+            return BuildManagedCommand(project, Models.TerminalKind.ClaudeCode, "claude");
         }
 
         /// <summary>
@@ -77,131 +45,32 @@ namespace MultiTerminal.Services
         /// surfacing an error to the user.
         /// </summary>
         /// <param name="project">Project to launch Codex for. May be null (launches in user profile dir).</param>
-        /// <param name="workingDirectory">
-        /// Explicit cwd, or null to resolve from <paramref name="project"/>. Same contract as
-        /// <see cref="BuildClaudeCommand"/>: the scaffolding side effects below (AGENTS.md,
-        /// config.toml) are keyed on the directory the terminal actually runs in, and
-        /// <see cref="IsDistinctProjectRoot"/> still guards them when that directory is not a
-        /// project root.
-        /// </param>
-        public static LaunchCommand BuildCodexCommand(Models.Project project, string workingDirectory = null)
+        public static LaunchCommand BuildCodexCommand(Models.Project project)
         {
-            string workingDir = workingDirectory ?? ResolveWorkingDirectory(project);
-            bool workingDirIsProject = IsDistinctProjectRoot(project, workingDir);
+            string binary = SettingsService.Default?.GetCodexBinaryPath();
+            return BuildManagedCommand(project, Models.TerminalKind.Codex,
+                string.IsNullOrWhiteSpace(binary) ? "codex" : binary);
+        }
 
-            // --- Preflight: clean stale Codex broker state ------------------------
-            // The Codex companion's getCodexAuthStatus uses reuseExistingBroker:true
-            // (lib/app-server.mjs:336-338) which reads the cached broker.json
-            // endpoint without verifying the named pipe is alive. After a machine
-            // reboot or MT host restart the cached endpoint is stale, and every
-            // subsequent codex invocation reports loggedIn:false even though
-            // auth.json is fine. We can't patch the third-party plugin, so probe +
-            // clean the state ourselves before the launch. Synchronous and bounded
-            // (~200ms per stale candidate) — acceptable on the launch path which
-            // already takes seconds for cold start. Wrapped in try/catch: a
-            // preflight error must never block a launch.
-            try
-            {
-                CodexBrokerHealthService.EnsureFreshBrokerState(workingDir);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[LaunchCommandBuilder] Codex broker preflight failed: {ex.Message}");
-            }
+        private static LaunchCommand BuildManagedCommand(Models.Project project, Models.TerminalKind kind, string binary)
+        {
+            string workingDir = ResolveWorkingDirectory(project);
+            bool isCodex = kind == Models.TerminalKind.Codex;
+            string provider = isCodex ? "Codex" : "Claude Code";
+            if (isCodex && !IsDistinctProjectRoot(project, workingDir))
+                return new LaunchCommand { WorkingDirectory = workingDir, AiProvider = provider,
+                    BootstrapError = "Choose a registered project before starting Codex." };
 
-            // --- Critical step 1: MCP registration --------------------------------
-            // Without this, Codex launches but cannot call register_terminal,
-            // send_message, or any team tool. That's a non-functional terminal —
-            // refuse to launch rather than leave the user confused.
-            string mcpError;
-            try
-            {
-                string written = CodexConfigService.EnsureMcpRegistration();
-                mcpError = written == null
-                    ? "MCP server list not found (expected in ~/.claude.json or %APPDATA%\\multiterminal\\.mcp.json)"
-                    : null;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[LaunchCommandBuilder] Codex MCP config refresh failed: {ex.Message}");
-                mcpError = "Writing ~/.codex/config.toml failed: " + ex.Message;
-            }
-
-            // --- Best-effort step: AGENTS.md --------------------------------------
-            // Non-critical: Codex works without it (just loses project context).
-            // Skip entirely when workingDir is the home-dir fallback — we don't
-            // want to plant an AGENTS.md in %USERPROFILE% that subsequent launches
-            // of unrelated projects would inherit.
-            if (workingDirIsProject)
-            {
-                try
-                {
-                    CodexAgentsService.EnsureAgentsMd(workingDir, project?.Name);
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"[LaunchCommandBuilder] AGENTS.md ensure failed: {ex.Message}");
-                }
-            }
-
-            // --- Critical step 2: startup prompt + launcher script ---------------
-            // Without the launcher script we fall back to running bare `codex`
-            // with no briefing. That's the exact silent-failure mode the adversary
-            // flagged — Codex has a prompt telling it to register as a team
-            // member, without that prompt it never calls register_terminal.
-            //
-            // Validate BOTH files: codex-launch.ps1 AND startup-prompt.md. The
-            // launcher script's own internal fallback runs bare `codex` when the
-            // prompt is missing/unreadable, so checking only the script would
-            // still admit the "plausible-looking terminal with no briefing" case.
-            string launchScriptPath = null;
-            string scriptError = null;
-            try
-            {
-                CodexPromptService.EnsureStartupFiles();
-                launchScriptPath = CodexPromptService.GetLaunchScriptPath();
-                string promptPath = CodexPromptService.GetStartupPromptPath();
-                if (string.IsNullOrEmpty(launchScriptPath) || !File.Exists(launchScriptPath))
-                    scriptError = "Codex launcher script not available at " + (launchScriptPath ?? "<null>");
-                else if (string.IsNullOrEmpty(promptPath) || !File.Exists(promptPath))
-                    scriptError = "Codex startup prompt not available at " + (promptPath ?? "<null>");
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[LaunchCommandBuilder] Codex startup-files write failed: {ex.Message}");
-                scriptError = "Writing Codex startup files failed: " + ex.Message;
-            }
-
-            // Aggregate bootstrap errors. If either critical step failed, refuse
-            // to launch and let the caller surface the reason.
-            string combinedError = CombineErrors(mcpError, scriptError);
-            if (combinedError != null)
-            {
-                return new LaunchCommand
-                {
-                    WorkingDirectory = workingDir,
-                    AutoRunCommand = null,
-                    ProjectId = project?.Id,
-                    BootstrapError = combinedError
-                };
-            }
-
-            // Codex binary: user-configured path if set, otherwise PATH lookup.
-            string codexBinary = SettingsService.Default?.GetCodexBinaryPath();
-            if (string.IsNullOrWhiteSpace(codexBinary))
-                codexBinary = "codex";
-
-            string safeScript = EscapeSingleQuotes(launchScriptPath);
-            string safeBinary = EscapeSingleQuotes(codexBinary);
-            // Pass the codex binary path into the launcher via env var so the
-            // script can honor the user's custom path without duplicating logic.
-            string autoRunCommand = $"$env:MULTITERMINAL_CODEX_BIN = '{safeBinary}'; & '{safeScript}'; exit";
-
+            CodexPromptService.EnsureStartupFiles();
+            string launchScriptPath = CodexPromptService.GetLaunchScriptPath();
+            string binaryVariable = isCodex ? "MULTITERMINAL_CODEX_BIN" : "MULTITERMINAL_CLAUDE_BIN";
+            string storedKind = Models.TerminalKindHelper.ToStorageString(kind);
             return new LaunchCommand
             {
                 WorkingDirectory = workingDir,
-                AutoRunCommand = autoRunCommand,
-                ProjectId = project?.Id
+                ProjectId = project?.Id,
+                AiProvider = provider,
+                AutoRunCommand = $"$env:{binaryVariable} = '{EscapeSingleQuotes(binary)}'; try {{ & '{EscapeSingleQuotes(launchScriptPath)}' -Provider '{storedKind}'; $launchExitCode = $LASTEXITCODE }} catch {{ Write-Error $_ -ErrorAction Continue; $launchExitCode = 1 }}; if ($launchExitCode -ne 0) {{ Write-Host ('{provider} launch failed (exit ' + $launchExitCode + ').'); [void](Read-Host 'Press Enter to return to the dashboard') }}; exit $launchExitCode"
             };
         }
 
@@ -278,45 +147,16 @@ namespace MultiTerminal.Services
         /// card split button) should use this instead of calling the per-kind
         /// builder directly.
         /// </summary>
-        public static LaunchCommand BuildCommand(Models.TerminalKind kind, Models.Project project, string workingDirectory = null, string resumeSessionId = null)
+        public static LaunchCommand BuildCommand(Models.TerminalKind kind, Models.Project project)
         {
-            // workingDirectory: explicit cwd for callers that know it (API-driven spawn); null
-            // resolves from the project. See BuildClaudeCommand for why this is load-bearing.
             switch (kind)
             {
                 case Models.TerminalKind.Codex:
-                    // Codex resume is out of scope. Refuse rather than drop the id: a silently fresh
-                    // session looks like a resumed one until the conversation is missing. Checked
-                    // before BuildCodexCommand so its config/broker side effects never run.
-                    if (!string.IsNullOrWhiteSpace(resumeSessionId))
-                        throw new ArgumentException("Resuming a session is not supported for Codex terminals.", nameof(resumeSessionId));
-                    return BuildCodexCommand(project, workingDirectory);
+                    return BuildCodexCommand(project);
                 case Models.TerminalKind.ClaudeCode:
                 default:
-                    return BuildClaudeCommand(project, workingDirectory, resumeSessionId);
+                    return BuildClaudeCommand(project);
             }
-        }
-
-        /// <summary>
-        /// Validates a resume session id and returns it in canonical lowercase "D" form
-        /// (<c>xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</c>), or null when none was given (null/whitespace).
-        /// Uppercase hex is accepted and lowercased; braced, parenthesised and hyphenless forms are rejected.
-        /// <para>WHY A GUID AND NOT JUST QUOTED. The id is spliced unquoted into a PowerShell command line,
-        /// and every caller is MT code holding an id it read from Claude Code — so a non-GUID is a bug, and
-        /// throwing surfaces it where launching fresh would hide it. The canonical re-format means only
-        /// hex and hyphens ever reach the shell.</para>
-        /// <para>WHY NOT <c>--continue</c>. It picks the newest session in the cwd, which may be live in
-        /// another pane, and cannot reach a session recorded under a worktree's directory.</para>
-        /// </summary>
-        internal static string NormalizeResumeSessionId(string resumeSessionId)
-        {
-            if (string.IsNullOrWhiteSpace(resumeSessionId))
-                return null;
-
-            if (!Guid.TryParseExact(resumeSessionId, "D", out Guid id))
-                throw new ArgumentException($"Resume session id is not a GUID: '{resumeSessionId}'.", nameof(resumeSessionId));
-
-            return id.ToString("D"); // Guid.ToString is always lowercase.
         }
 
         /// <summary>
@@ -345,9 +185,14 @@ namespace MultiTerminal.Services
                 flags += $" --mcp-config '{safeMcpPath}'";
             }
 
-            // No channel authorization flag (ticket 0ff1b520, item 16). MT delivers into sessions
-            // through Claude Code's native cross-session messaging, so there is no channel server to
-            // authorize, and the flag's startup warning dialog no longer needs auto-accepting.
+            // --dangerously-load-development-channels: Authorize the plugin's channel server.
+            // Plugins loaded via --plugin-dir get the sentinel marketplace "inline" (not the
+            // actual marketplace directory name). Claude Code sets source to "name@inline".
+            if (pluginDir != null && Directory.Exists(Path.Combine(pluginDir, "server")))
+            {
+                string pluginName = Path.GetFileName(pluginDir);
+                flags += $" --dangerously-load-development-channels plugin:{pluginName}@inline";
+            }
 
             // Force MT's own statusline.js as the statusLine command. A project that
             // overrides statusLine in its .claude/settings.local.json (e.g. ClarionAssistant's
@@ -374,79 +219,22 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Builds the <c>--setting-sources</c> flag from a comma-separated source list.
-        /// <para>Emits ONE flag with the list single-quoted (<c>--setting-sources 'user,project'</c>).
-        /// The flag is last-wins: repeating it (<c>--setting-sources user --setting-sources project</c>)
-        /// keeps only <c>project</c>, so user settings and user plugins are silently ignored (GH #52).
-        /// The quotes are needed because the pane runs the command through <c>pwsh -Command</c>, where an
-        /// unquoted <c>user,project</c> is an array that reaches claude as <c>user project</c> and fails
-        /// with <c>Invalid setting source: user project</c>. Returns a leading-space-prefixed string
-        /// ready to append.</para>
+        /// Builds the <c>--setting-sources</c> flags from a comma-separated source list.
+        /// <para><b>Why not just pass the comma string?</b> Claude Code 2.1.168 has a regression:
+        /// although <c>--help</c> documents <c>--setting-sources</c> as a "comma-separated list",
+        /// the multi-value comma form is mis-parsed — the comma is collapsed to a space and the
+        /// whole token is validated as one source, so <c>--setting-sources user,project</c> fails
+        /// with <c>Invalid setting source: user project</c>. Single values still parse, and
+        /// REPEATING the flag once per source works. So we emit one <c>--setting-sources</c> per
+        /// source (e.g. <c>--setting-sources user --setting-sources project</c>) regardless of how
+        /// many sources are requested. Returns a leading-space-prefixed string ready to append.</para>
         /// </summary>
-        public static string BuildSettingSourcesFlags(string commaSeparatedSources)
-        {
-            if (string.IsNullOrWhiteSpace(commaSeparatedSources)) return string.Empty;
-            var sources = commaSeparatedSources
-                .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(s => s.Trim())
-                .Where(s => s.Length > 0)
-                .ToArray();
-            return sources.Length == 0 ? string.Empty : $" --setting-sources '{string.Join(",", sources)}'";
-        }
-
-        /// <summary>
-        /// The value MT asks its terminals to use for Claude Code's <c>crossSessionInbound</c>
-        /// setting (ticket 0ff1b520, item 2). See <see cref="ApplyCrossSessionInbound"/>.
-        /// </summary>
-        public const string CrossSessionInboundValue = "accept";
-
-        /// <summary>
-        /// Sets <c>crossSessionInbound</c> in MT's emitted launch settings — but ONLY when nothing
-        /// already specifies one (ticket 0ff1b520, item 2).
-        /// </summary>
-        /// <remarks>
-        /// <para><b>Why set it at all.</b> Left unset, Claude Code decides per message from the two
-        /// sessions' permission modes: a session that bypasses prompts HOLDS an inbound message
-        /// unless the sender attests the same class. Every MT terminal launches with bypass today,
-        /// so they match and messages auto-deliver — but that is an accident of uniform
-        /// configuration, not a guarantee. <c>AgentProcess.SpawnAsync</c> already takes a
-        /// <c>permissionMode</c> parameter that no caller overrides, and
-        /// <c>SettingsService.GetClaudeCommands</c> offers non-bypass presets behind a
-        /// <c>GetDefaultClaudeCommand()</c> with no callers. The moment either is wired up, traffic
-        /// between a prompting terminal and a bypass terminal is held in ONE direction, silently,
-        /// and the symptom reads as "nobody messaged me" — the worst shape a messaging bug can take.
-        /// </para>
-        /// <para><b>Why only when absent — and this is the load-bearing half.</b> The caller DROPS
-        /// Claude Code's LOCAL source and re-supplies that file's keys here, at <c>--settings</c>
-        /// precedence. So if a project's <c>settings.local.json</c> deliberately set
-        /// <c>crossSessionInbound</c> to <c>"hold"</c>, overwriting it with <c>"accept"</c> would not
-        /// be MT expressing a preference — it would be MT LAUNDERING a repository's tightening
-        /// through a higher precedence level than the repository could reach. The CLI is explicit
-        /// that a repo may only tighten and that a user's own "accept" cannot override a repo
-        /// tightening; re-supplying its keys must not become a way around that. Same fail-closed
-        /// instinct as <c>CanDropLocal</c>: never remove a safety choice while carrying it forward.
-        /// </para>
-        /// <para><b>What this does NOT guarantee.</b> "accept" here is best-effort. Managed settings
-        /// outrank it outright, and a repository's own tightening still wins — so a message can
-        /// still be held despite this. The setting removes the silent-hold case MT actually causes
-        /// (its own uniform-bypass assumption); it does not make delivery certain.</para>
-        /// <para><b>Naming debt, recorded rather than fixed here:</b> this key rides in the file
-        /// <see cref="BuildForcedStatuslineFlag"/> writes, whose name now understates what it emits.
-        /// Renaming is mechanical but touches OracleService and the launch tests, so it is left to
-        /// its own change rather than widened into this one.</para>
-        /// </remarks>
-        public static void ApplyCrossSessionInbound(System.Text.Json.Nodes.JsonObject settings)
-        {
-            if (settings == null) return;
-
-            // The laundering guard. Demonstrated 2026-09-21: removing this line reddens
-            // LaunchSettingsMergeTests.A_projects_own_hold_survives_into_the_emitted_settings along
-            // with the never-overwritten facts — i.e. a project's deliberate "hold" would be carried
-            // across the precedence boundary and dropped on the way.
-            if (settings.ContainsKey("crossSessionInbound")) return;
-
-            settings["crossSessionInbound"] = CrossSessionInboundValue;
-        }
+        public static string BuildSettingSourcesFlags(string commaSeparatedSources) =>
+            string.IsNullOrWhiteSpace(commaSeparatedSources)
+                ? string.Empty
+                : string.Concat(commaSeparatedSources
+                    .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Select(s => $" --setting-sources {s.Trim()}"));
 
         /// <summary>
         /// Builds the <c>--settings &lt;file&gt;</c> flag that points Claude Code at
@@ -478,7 +266,7 @@ namespace MultiTerminal.Services
         /// dir. Lives in a per-user-private dir (LocalApplicationData), not the world-shared
         /// temp root, and is swapped in atomically (write temp + rename) so a concurrently
         /// spawning terminal's <c>claude --settings</c> read never sees a truncated file. Shared
-        /// by <c>BuildFlags</c> (docked and spawned
+        /// by <c>TerminalSpawner.SpawnTerminal</c> (spawned teammates), <c>BuildFlags</c> (docked
         /// terminals), and <c>OracleService</c>.</para>
         /// </summary>
         public static (string Flag, bool CanDropLocal) BuildForcedStatuslineFlag(string workingDirectory = null)
@@ -572,12 +360,11 @@ namespace MultiTerminal.Services
                 }
                 merged ??= new System.Text.Json.Nodes.JsonObject();
                 merged["statusLine"] = statusLineNode;
-                ApplyCrossSessionInbound(merged);
                 string json = merged.ToJsonString();
 
                 // Per-user-private dir, not the shared temp root.
                 string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    global::MultiTerminal.Services.CodexEdition.LocalRoot,
                     "MultiTerminal");
                 Directory.CreateDirectory(dir);
                 // The merged content is now PER-PROJECT (it carries that project's local settings),
@@ -619,152 +406,27 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// The HKCU key the installer writes the shared plugin location under (ticket c8ee0eec, GitHub #23).
+        /// Returns the path to the MultiTerminal plugin directory if it exists.
+        /// Location: ~/.claude/plugins/marketplaces/multiterminal-marketplace/plugins/multiterminal
         /// </summary>
-        internal const string InstallerRegistryKey = @"Software\MultiTerminal";
-
-        /// <summary>
-        /// REG_SZ under <see cref="InstallerRegistryKey"/>: the shared MARKETPLACE ROOT the installer put the
-        /// plugin in (the folder equivalent to <c>~\.claude\plugins\marketplaces\multiterminal-marketplace</c>).
-        /// Absent or empty means the user chose the default-profile location.
-        /// </summary>
-        internal const string PluginMarketplacePathValueName = "PluginMarketplacePath";
-
-        /// <summary>
-        /// Returns the first MultiTerminal plugin directory that exists, in the order of
-        /// <see cref="ExpectedMtPluginPaths"/>, or null when none does.
-        /// </summary>
-        public static string GetMtPluginPath() =>
-            ResolveMtPluginPath(ExpectedMtPluginPaths, Directory.Exists);
-
-        /// <summary>
-        /// Every place <see cref="GetMtPluginPath"/> looks, in lookup order, whether or not anything is
-        /// there. <see cref="ClaudeIntegrationCheck"/> names all of them in its startup warning.
-        /// </summary>
-        internal static IReadOnlyList<string> ExpectedMtPluginPaths =>
-            MtPluginPathCandidates(
-                ReadInstallerPluginMarketplacePath(),
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-
-        /// <summary>
-        /// Pure: the plugin-directory candidates, in lookup order.
-        /// <list type="number">
-        /// <item>The installer's shared location, <c>&lt;PluginMarketplacePath&gt;\plugins\multiterminal</c>,
-        /// only when the registry value is a usable absolute path. Anything else (null, blank, relative,
-        /// malformed) is ignored, so the lookup falls through to the default rather than throwing or
-        /// resolving against MT's current directory.</item>
-        /// <item>The default profile's marketplace checkout under <paramref name="userProfile"/>.
-        /// CLAUDE_CONFIG_DIR is deliberately NOT honoured, and neither is a pane's Claude profile
-        /// (ticket c8ee0eec): the plugin is installed once, at the installer's shared location or in
-        /// <c>%USERPROFILE%\.claude</c>, and handed to every terminal with <c>--plugin-dir</c>
-        /// whichever profile that terminal runs under.</item>
-        /// </list>
-        /// The default profile's plugin CACHE (<c>~\.claude\plugins\cache\...</c>) is deliberately not a
-        /// candidate: Claude Code copies it once at <c>/plugin install</c> time and MultiTerminal's updater
-        /// never refreshes it, so it can be months stale, and finding it would also silence the
-        /// missing-plugin warning while launching agents with an outdated plugin.
-        /// </summary>
-        internal static IReadOnlyList<string> MtPluginPathCandidates(string registryMarketplacePath, string userProfile)
+        public static string GetMtPluginPath()
         {
-            var candidates = new List<string>(2);
-
-            string shared = SharedPluginDirFromRegistryValue(registryMarketplacePath);
-            if (shared != null)
-                candidates.Add(shared);
-
-            if (!string.IsNullOrWhiteSpace(userProfile))
-            {
-                candidates.Add(Path.Combine(userProfile, ".claude", "plugins",
-                    "marketplaces", "multiterminal-marketplace", "plugins", "multiterminal"));
-            }
-
-            return candidates;
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string pluginDir = Path.Combine(userProfile, ".claude", "plugins", "marketplaces",
+                "multiterminal-marketplace", "plugins", "multiterminal");
+            return Directory.Exists(pluginDir) ? pluginDir : null;
         }
 
         /// <summary>
-        /// Pure: the first candidate <paramref name="directoryExists"/> accepts, or null. A probe that
-        /// throws counts as "not there" for that candidate only.
-        /// </summary>
-        internal static string ResolveMtPluginPath(IEnumerable<string> candidates, Func<string, bool> directoryExists)
-        {
-            foreach (string candidate in candidates)
-            {
-                try
-                {
-                    if (directoryExists(candidate))
-                        return candidate;
-                }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
-                {
-                    // Unreadable candidate: try the next one.
-                }
-            }
-
-            return null;
-        }
-
-        /// <summary>
-        /// <c>&lt;value&gt;\plugins\multiterminal</c> when <paramref name="registryMarketplacePath"/> is a
-        /// fully qualified path; otherwise null.
-        /// </summary>
-        private static string SharedPluginDirFromRegistryValue(string registryMarketplacePath)
-        {
-            if (string.IsNullOrWhiteSpace(registryMarketplacePath))
-                return null;
-
-            string root = registryMarketplacePath.Trim().Trim('"');
-            try
-            {
-                if (!Path.IsPathFullyQualified(root))
-                    return null;
-                return Path.Combine(root, "plugins", "multiterminal");
-            }
-            catch (ArgumentException)
-            {
-                return null; // Illegal characters: treat as absent.
-            }
-        }
-
-        /// <summary>
-        /// HKCU\Software\MultiTerminal\PluginMarketplacePath, or null when absent, not a string, or
-        /// unreadable. Never throws: a broken registry must not stop a terminal launching.
-        /// </summary>
-        private static string ReadInstallerPluginMarketplacePath()
-        {
-            try
-            {
-                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(InstallerRegistryKey);
-                return key?.GetValue(PluginMarketplacePathValueName) as string;
-            }
-            catch (Exception ex) when (ex is System.Security.SecurityException || ex is IOException || ex is UnauthorizedAccessException)
-            {
-                return null;
-            }
-        }
-
-        /// <summary>
-        /// Returns the path to the centralized MCP config file, healing it first if it has gone
-        /// missing or broken since startup (a working file is left alone). Null only when it cannot be
-        /// created — and then every launch runs without the core MCP servers, which is the silent
-        /// failure GitHub #8 reported.
+        /// Returns the path to the centralized MCP config file if it exists.
         /// Location: %APPDATA%\multiterminal\.mcp.json
         /// </summary>
         public static string GetMcpConfigPath()
         {
-            Action<string> log = _log == null ? null : msg => _log.Info("LaunchCommandBuilder", msg);
-            return CentralMcpConfig.PathForLaunch(
-                CentralMcpConfig.DefaultPath,
-                () => CentralMcpConfig.EnsureDefault(log),
-                log);
+            string appData = global::MultiTerminal.Services.CodexEdition.RoamingRoot;
+            string mcpConfig = Path.Combine(appData, "multiterminal", ".mcp.json");
+            return File.Exists(mcpConfig) ? mcpConfig : null;
         }
-
-        private static DebugLogService _log;
-
-        /// <summary>
-        /// Wires the shared <see cref="DebugLogService"/> sink for the launch-time .mcp.json heal. Called
-        /// once by MainForm. Unwired (or in unit tests), heal outcomes are simply not logged.
-        /// </summary>
-        public static void SetLogger(DebugLogService logger) => _log = logger;
 
         /// <summary>
         /// Resolves the working directory for Claude Code to start in.
@@ -796,19 +458,50 @@ namespace MultiTerminal.Services
         /// <c>MainForm.OnProjectLaunchRequested</c> (~line 5135). Keeps the builder
         /// and the UI in sync about what counts as a launchable project root.
         /// </summary>
-        /// <remarks>
-        /// Internal (not private) since task 77d1182f: <c>MainForm.OnSpawnRequested</c> applies the
-        /// same rule to an API-supplied cwd before anything is created, because passing an explicit
-        /// <c>workingDirectory</c> to the builders bypasses <c>ResolveWorkingDirectory</c>'s own check.
-        /// One rule, one helper — a spawn must not accept a directory a project launch would refuse.
-        /// </remarks>
-        internal static bool IsUsableProjectPath(string path)
+        private static bool IsUsableProjectPath(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return false;
             if (!Path.IsPathRooted(path)) return false;
             if (path.StartsWith("\\\\", StringComparison.Ordinal)) return false; // UNC share
             if (!Directory.Exists(path)) return false;
             return true;
+        }
+
+        /// <summary>
+        /// Finds the MT source directory by walking up from the assembly location
+        /// until a directory containing .claude/CLAUDE.md is found.
+        /// Used by TerminalSpawner to locate multiterminal-rules.md.
+        /// Caches the result after first successful discovery.
+        /// </summary>
+        public static string GetMtSourcePath()
+        {
+            if (_cachedMtSourcePath != null)
+                return _cachedMtSourcePath;
+
+            try
+            {
+                string assemblyPath = Assembly.GetExecutingAssembly().Location;
+                string dir = Path.GetDirectoryName(assemblyPath);
+
+                // Walk up the directory tree (max 6 levels to avoid infinite loops)
+                for (int i = 0; i < 6 && !string.IsNullOrEmpty(dir); i++)
+                {
+                    string marker = Path.Combine(dir, ".claude", "CLAUDE.md");
+                    if (File.Exists(marker))
+                    {
+                        _cachedMtSourcePath = dir;
+                        return dir;
+                    }
+
+                    dir = Path.GetDirectoryName(dir);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[LaunchCommandBuilder] Failed to locate MT source path: {ex.Message}");
+            }
+
+            return null;
         }
 
         /// <summary>
@@ -846,6 +539,9 @@ namespace MultiTerminal.Services
     /// </summary>
     public class LaunchCommand
     {
+        /// <summary>The AI client selected by the effective launch profile, independent of model telemetry.</summary>
+        public string AiProvider { get; set; }
+
         /// <summary>
         /// The directory Claude Code should be launched from (project source or user profile).
         /// </summary>

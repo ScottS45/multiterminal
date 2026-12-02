@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Windows.Forms;
+using MultiTerminal.Terminal;
 
 namespace MultiTerminal.Dialogs
 {
@@ -21,9 +22,14 @@ namespace MultiTerminal.Dialogs
         /// </summary>
         public string NewName => _textBox.Text.Trim();
 
-        public RenameTabDialog(string currentName)
+        public RenameTabDialog(string currentName) : this(currentName, TerminalTheme.Light) { }
+
+        internal RenameTabDialog(string currentName, TerminalTheme theme, string title = "Rename Tab",
+            string prompt = "Enter new tab name:", int maxLength = 32767)
         {
-            Text = "Rename Tab";
+            BackColor = theme.ToolbarBackground;
+            ForeColor = theme.ToolbarForeground;
+            Text = title;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
             Size = new Size(350, 130);
@@ -33,7 +39,7 @@ namespace MultiTerminal.Dialogs
 
             var label = new Label
             {
-                Text = "Enter new tab name:",
+                Text = prompt,
                 Location = new Point(12, 15),
                 AutoSize = true
             };
@@ -42,6 +48,9 @@ namespace MultiTerminal.Dialogs
             _textBox = new TextBox
             {
                 Text = currentName,
+                MaxLength = maxLength,
+                BackColor = theme.Background,
+                ForeColor = theme.Foreground,
                 Location = new Point(12, 35),
                 Size = new Size(310, 23),
                 SelectionStart = 0,
@@ -52,6 +61,9 @@ namespace MultiTerminal.Dialogs
             _okButton = new Button
             {
                 Text = "OK",
+                BackColor = theme.Background,
+                ForeColor = theme.Foreground,
+                FlatStyle = FlatStyle.Flat,
                 DialogResult = DialogResult.OK,
                 Location = new Point(166, 65),
                 Size = new Size(75, 23)
@@ -61,6 +73,9 @@ namespace MultiTerminal.Dialogs
             _cancelButton = new Button
             {
                 Text = "Cancel",
+                BackColor = theme.Background,
+                ForeColor = theme.Foreground,
+                FlatStyle = FlatStyle.Flat,
                 DialogResult = DialogResult.Cancel,
                 Location = new Point(247, 65),
                 Size = new Size(75, 23)

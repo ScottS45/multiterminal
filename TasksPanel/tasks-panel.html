@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -172,6 +172,10 @@
             max-height: 100%;
         }
 
+        /* Side-docked boards stack stages; bottom-docked boards retain columns. */
+        body.side-docked .kanban-container { flex-direction: column; overflow-x: hidden; overflow-y: auto; }
+        body.side-docked .kanban-column { flex: 0 0 auto; min-width: 0; max-width: none; max-height: none; }
+
         .column-header {
             padding: 10px 12px;
             border-bottom: 1px solid var(--border-color);
@@ -202,10 +206,25 @@
         .column-header.suggestion { color: #F39C12; }
 
         .column-header-left {
+            flex: 1;
+            min-width: 0;
             display: flex;
             align-items: center;
             gap: 8px;
+            border: 0;
+            padding: 0;
+            background: none;
+            color: inherit;
+            font: inherit;
+            text-align: start;
+            cursor: pointer;
         }
+
+        .column-header-left:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+        .column-chevron { display: inline-block; line-height: 1; }
+        .column-header-left[aria-expanded="false"] .column-chevron { transform: rotate(-90deg); }
+        .column-collapsed .column-header { border-bottom: 0; }
+        body:not(.side-docked) .column-collapsed { align-self: flex-start; }
 
         .visibility-toggle {
             background: none;
@@ -272,13 +291,14 @@
             padding: 4px;
             font-size: 14px;
             line-height: 1;
-            /* Hidden until the field has text (task 28343a65). It used to fade in on hover or
-               focus even over an empty field, and stayed clickable at opacity 0. */
-            display: none;
+            opacity: 0;
+            transition: opacity 0.2s;
         }
 
+        .search-container:hover .search-clear,
+        .search-input:focus + .search-clear,
         .search-clear.visible {
-            display: block;
+            opacity: 1;
         }
 
         .search-clear:hover {
@@ -357,6 +377,8 @@
             gap: 8px;
         }
 
+        .column-tasks[hidden] { display: none; }
+
         .task-card {
             background-color: var(--bubble-bg);
             border-radius: 6px;
@@ -373,16 +395,6 @@
         .task-card.in-progress { border-left-color: #4A90D9; }
         .task-card.done { border-left-color: #4CAF50; }
         .task-card.suggestion { border-left-color: #F39C12; }
-
-        /* Selected card (task f5744489) — the card currently driving the HUD below.
-           Deliberately an outline + lift rather than a background or left-border change: the
-           left border already encodes STATUS and the background encodes drag state, so reusing
-           either would make "selected" ambiguous with something else. */
-        .task-card.selected {
-            outline: 2px solid #4A90D9;
-            outline-offset: -1px;
-            box-shadow: 0 2px 10px rgba(74, 144, 217, 0.35);
-        }
 
         .task-title {
             font-weight: 500;
@@ -752,6 +764,9 @@
             gap: 4px;
         }
 
+        .task-proposals { flex-wrap: wrap; }
+        .task-proposals .task-btn { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+
         .task-btn {
             background-color: rgba(255, 255, 255, 0.1);
             border: none;
@@ -884,12 +899,6 @@
         .task-icon-btn.review-btn:hover svg {
             fill: #9C27B0;
         }
-        /* Lifecycle-board glyph. Took over from the card title, which now selects instead
-           of navigating (task f5744489). The .plan-btn rule that sat here went with the Plan
-           glyph itself. */
-        .task-icon-btn.lifecycle-btn:hover svg {
-            fill: #8FB0D6;
-        }
 
         /* Status popup */
         .status-popup {
@@ -988,88 +997,6 @@
         @keyframes fadeOut {
             from { opacity: 0.5; }
             to { opacity: 0; }
-        }
-
-        /* Assign dropdown */
-        .assign-dropdown {
-            display: none;
-            position: absolute;
-            background-color: #2d2d2d;
-            border: 1px solid var(--border-color);
-            border-radius: 6px;
-            padding: 4px 0;
-            min-width: 160px;
-            z-index: 200;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-        }
-
-        .assign-dropdown.open {
-            display: block;
-        }
-
-        .assign-dropdown-header {
-            padding: 6px 12px;
-            font-size: 10px;
-            color: var(--timestamp-color);
-            border-bottom: 1px solid var(--border-color);
-            margin-bottom: 4px;
-        }
-
-        .assign-dropdown-item {
-            padding: 8px 12px;
-            cursor: pointer;
-            font-size: 12px;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            transition: background-color 0.15s;
-        }
-
-        .assign-dropdown-item:hover {
-            background-color: rgba(255, 255, 255, 0.1);
-        }
-
-        .assign-dropdown-item .status-dot {
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-        }
-
-        .assign-dropdown-item .status-dot.idle { background-color: #4CAF50; }
-        .assign-dropdown-item .status-dot.working { background-color: #F39C12; }
-        .assign-dropdown-item .status-dot.blocked { background-color: #E74C3C; }
-        .assign-dropdown-item .status-dot.unknown { background-color: #808080; }
-
-        .assign-dropdown-group-label {
-            padding: 6px 12px 2px;
-            font-size: 10px;
-            font-weight: 600;
-            color: var(--timestamp-color);
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-        }
-
-        .assign-dropdown-divider {
-            height: 1px;
-            background-color: var(--border-color);
-            margin: 4px 0;
-        }
-
-        .assign-dropdown-item.unassign {
-            color: var(--timestamp-color);
-            font-style: italic;
-        }
-
-        .assign-dropdown-empty {
-            padding: 12px;
-            text-align: center;
-            color: var(--timestamp-color);
-            font-size: 11px;
-        }
-
-        body.light .assign-dropdown {
-            background-color: #ffffff;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
         }
 
         /* Toast notification */
@@ -1241,11 +1168,14 @@
             background-color: rgba(74, 144, 217, 0.15);
         }
     </style>
+    <link rel="stylesheet" href="task-workflow.css">
 </head>
 <body>
     <div class="header">
         <div class="header-left">
             <h1>Tasks</h1>
+            <button type="button" class="task-btn" id="taskPanelCollapse" aria-controls="kanbanContainer" hidden>Collapse Tasks</button>
+            <button class="task-btn claim" onclick="openTaskComposer('todo')">+ New task</button>
             <div class="project-selector">
                 <button class="project-selector-btn" id="projectSelectorBtn" onclick="toggleProjectDropdown(event)">
                     <span id="selectedProjectName">All Projects</span>
@@ -1260,7 +1190,7 @@
             </div>
             <div class="search-container">
                 <input type="text" class="search-input" id="taskSearchInput" placeholder="Search tasks..." oninput="handleSearchInput()">
-                <button type="button" class="search-clear" id="searchClearBtn" tabindex="-1" onmousedown="event.preventDefault()" onclick="clearSearch()" title="Clear search" aria-label="Clear search">&#x2715;</button>
+                <button class="search-clear" id="searchClearBtn" onclick="clearSearch()" title="Clear search">&#x2715;</button>
             </div>
         </div>
         <div class="hidden-columns-indicator" id="hiddenColumnsIndicator" onclick="toggleDropdown(event)">
@@ -1273,10 +1203,11 @@
     <div class="kanban-container" id="kanbanContainer">
         <div class="kanban-column" data-column="suggestion" id="columnSuggestion">
             <div class="column-header suggestion">
-                <div class="column-header-left">
+                <button type="button" class="column-header-left" data-column-collapse="suggestion" aria-expanded="true" aria-controls="suggestionTasks">
+                    <span class="column-chevron" aria-hidden="true">&#9662;</span>
                     <span>Suggestions</span>
                     <span class="count" id="suggestionCount">0</span>
-                </div>
+                </button>
                 <button class="add-task-btn" onclick="showInlineAddForm('suggestion')" title="Add suggestion">
                     <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
                 </button>
@@ -1290,10 +1221,11 @@
         </div>
         <div class="kanban-column" data-column="todo" id="columnTodo">
             <div class="column-header todo">
-                <div class="column-header-left">
+                <button type="button" class="column-header-left" data-column-collapse="todo" aria-expanded="true" aria-controls="todoTasks">
+                    <span class="column-chevron" aria-hidden="true">&#9662;</span>
                     <span>To Do</span>
                     <span class="count" id="todoCount">0</span>
-                </div>
+                </button>
                 <button class="add-task-btn" onclick="showInlineAddForm('todo')" title="Add task">
                     <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
                 </button>
@@ -1307,10 +1239,11 @@
         </div>
         <div class="kanban-column" data-column="in_progress" id="columnInProgress">
             <div class="column-header in-progress">
-                <div class="column-header-left">
+                <button type="button" class="column-header-left" data-column-collapse="in_progress" aria-expanded="true" aria-controls="inProgressTasks">
+                    <span class="column-chevron" aria-hidden="true">&#9662;</span>
                     <span>In Progress</span>
                     <span class="count" id="inProgressCount">0</span>
-                </div>
+                </button>
                 <button class="add-task-btn" onclick="showInlineAddForm('in_progress')" title="Add task">
                     <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
                 </button>
@@ -1324,10 +1257,11 @@
         </div>
         <div class="kanban-column" data-column="done" id="columnDone">
             <div class="column-header done">
-                <div class="column-header-left">
+                <button type="button" class="column-header-left" data-column-collapse="done" aria-expanded="true" aria-controls="doneTasks">
+                    <span class="column-chevron" aria-hidden="true">&#9662;</span>
                     <span>Done</span>
                     <span class="count" id="doneCount">0</span>
-                </div>
+                </button>
                 <button class="add-task-btn" onclick="showInlineAddForm('done')" title="Add task">
                     <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
                 </button>
@@ -1350,10 +1284,27 @@
         </div>
     </div>
 
-    <!-- Assign to Terminal Dropdown -->
-    <div class="assign-dropdown" id="assignDropdown">
-        <div class="assign-dropdown-header">Assign to Member</div>
-        <div id="assignDropdownItems"></div>
+    <div class="workflow-overlay" id="taskComposer" role="dialog" aria-modal="true" aria-labelledby="workflowCreateTitle">
+        <form class="workflow-dialog" onsubmit="submitTaskComposer(event)">
+            <h2 id="workflowCreateTitle">New task</h2>
+            <div class="workflow-help">Describe the result you want. Create the task now; run it when ready.</div>
+            <label for="workflowTitle">Title</label><input id="workflowTitle" required maxlength="300" placeholder="For example: Review capacity by resource and process">
+            <label for="workflowDescription">Description and acceptance criteria</label><textarea id="workflowDescription" placeholder="What should change? What must remain unchanged? How will we verify it?"></textarea>
+            <label for="workflowProject">Project</label><select id="workflowProject"></select>
+            <label>Assigned profile</label><div class="workflow-profile-summary" id="workflowSelectedProfile"></div>
+            <button class="workflow-button" type="button" onclick="openProfilePicker('compose')">Choose profile…</button>
+            <div class="workflow-error" id="workflowCreateError" role="alert"></div>
+            <div class="workflow-actions"><button class="workflow-button" type="button" onclick="closeTaskComposer()">Cancel</button><button class="workflow-button primary" id="workflowCreateSubmit" type="submit">Create task</button></div>
+        </form>
+    </div>
+    <div class="workflow-overlay" id="profilePicker" role="dialog" aria-modal="true" aria-labelledby="profilePickerTitle">
+        <div class="workflow-dialog">
+            <h2 id="profilePickerTitle">Choose a profile</h2><div class="workflow-help" id="profilePickerHelp"></div>
+            <label for="profileSearch">Find by name, role, technology or interest</label><input id="profileSearch" type="search" placeholder="Clarion, MS SQL, PHP, F150…" oninput="renderProfileChoices()">
+            <div class="profile-choice-list" id="profileChoices"></div>
+            <div id="profileClientRow"><label for="profileClient">AI client for this session</label><select id="profileClient"><option value="codex">Codex</option><option value="claude-code">Claude Code</option></select></div>
+            <div class="workflow-actions"><button class="workflow-button" id="profileUnassign" type="button" onclick="confirmProfileChoice(true)">Unassign</button><button class="workflow-button" type="button" onclick="closeProfilePicker()">Cancel</button><button class="workflow-button primary" id="profileChoose" type="button" onclick="confirmProfileChoice()">Assign profile</button></div>
+        </div>
     </div>
 
     <!-- Toast Notification -->
@@ -1373,6 +1324,7 @@
         const PROJECT_STORAGE_KEY = 'kanban-selected-project';
         const TERMINAL_STORAGE_KEY = 'kanban-selected-terminal';
         const VISIBILITY_STORAGE_KEY = 'kanban-column-visibility';
+        const COLLAPSE_STORAGE_KEY = 'kanban-column-collapse';
         const columnNames = {
             'suggestion': 'Suggestions',
             'todo': 'To Do',
@@ -1380,6 +1332,7 @@
             'done': 'Done'
         };
         let columnVisibility = loadColumnVisibility();
+        const collapsedColumns = loadCollapsedColumns();
 
         // DOM elements
         const suggestionTasks = document.getElementById('suggestionTasks');
@@ -1413,7 +1366,7 @@
         function handleStringMessage(data) {
             if (data.startsWith('theme:')) {
                 const theme = data.substring(6);
-                document.body.className = theme === 'light' ? 'light' : '';
+                document.body.classList.toggle('light', theme === 'light');
             } else if (data.startsWith('fontSize:')) {
                 const size = parseFloat(data.substring(9));
                 if (!isNaN(size)) {
@@ -1425,6 +1378,16 @@
         function handleObjectMessage(data) {
             console.log('[TasksPanel JS] handleObjectMessage:', data.type, data.tasks ? `(${data.tasks.length} tasks)` : '');
             switch (data.type) {
+                case 'dock_layout': {
+                    document.body.classList.toggle('side-docked', data.sideDocked);
+                    const button = document.getElementById('taskPanelCollapse');
+                    const collapsed = data.collapsed === true;
+                    button.hidden = typeof data.collapsed !== 'boolean';
+                    button.textContent = collapsed ? 'Expand Tasks' : 'Collapse Tasks';
+                    button.setAttribute('aria-expanded', String(!collapsed));
+                    button.onclick = () => sendToHost({ type: 'set_board_collapse', collapsed: !collapsed });
+                    break;
+                }
                 case 'task_update':
                     console.log('[TasksPanel JS] task_update received:', data.tasks?.length, 'tasks');
                     updateTasks(data.tasks);
@@ -1440,7 +1403,17 @@
                 case 'task_claimed':
                     showToast(`${data.claimedBy} claimed: ${data.taskTitle}`);
                     break;
+                case 'task_created':
+                    taskComposerCreated(data);
+                    if (searchQuery.trim()) clearSearch();
+                    else renderAllTasks();
+                    showToast('Created task: ' + data.title);
+                    break;
+                case 'task_assigned':
+                    showToast(data.profileId ? 'Assigned to ' + profileLabel(data.profileId) : 'Task unassigned');
+                    break;
                 case 'error':
+                    taskWorkflowError(data.message || 'Operation failed');
                     showToast(data.message || 'Operation failed', true);
                     break;
                 case 'projects':
@@ -1490,10 +1463,13 @@
             const input = document.getElementById('taskSearchInput');
             searchQuery = input.value;
 
-            // Show the clear button while the field has any text, spaces included: a field holding
-            // only spaces still has something to clear (task 28343a65).
+            // Show/hide clear button
             const clearBtn = document.getElementById('searchClearBtn');
-            clearBtn.classList.toggle('visible', input.value.length > 0);
+            if (searchQuery.trim()) {
+                clearBtn.classList.add('visible');
+            } else {
+                clearBtn.classList.remove('visible');
+            }
 
             // Re-render with filter applied
             renderAllTasks();
@@ -1510,10 +1486,6 @@
 
             // Re-render without filter
             renderAllTasks();
-
-            // Keep focus in the field (the button's mousedown is cancelled, so it normally never
-            // left; this covers a click that arrives some other way). Task 28343a65.
-            input.focus();
         }
 
         function renderAllTasks() {
@@ -1568,12 +1540,6 @@
             renderTaskColumn(todoTasks, todo, 'todo');
             renderTaskColumn(inProgressTasks, inProgress, 'in_progress');
             renderTaskColumn(doneTasks, done, 'done');
-
-            // Every path that rebuilds the cards ends here, which is why the reconcile hangs off
-            // this one call rather than off each column. It repaints the highlight and, if the
-            // selected card is no longer on the board at all, tells the host the selection is gone
-            // instead of leaving the HUD describing something invisible.
-            reconcileSelection();
         }
 
         function renderTaskColumn(container, columnTasks, status) {
@@ -1584,6 +1550,14 @@
 
             container.innerHTML = columnTasks.map(task => renderTaskCard(task, status)).join('');
         }
+
+        // Use native task lookup and project path validation for every proposal opened from a card.
+        document.addEventListener('click', event => {
+            const link = event.target.closest('[data-task-proposal]');
+            if (!link) return;
+            event.stopPropagation();
+            sendToHost({type:'open_task_artifact',taskId:link.closest('.task-card').dataset.taskId,target:link.dataset.taskProposal});
+        });
 
         function renderTaskCard(task, status) {
             const assigneeColor = task.assignee ? getTerminalColor(task.assignee) : '#808080';
@@ -1600,8 +1574,9 @@
             if (status === 'suggestion') {
                 actions = `<button class="task-btn claim" onclick="promoteTask('${task.id}')">To Do</button>`;
             } else if (status === 'todo') {
-                actions = `<button class="task-btn claim" onclick="claimTask('${task.id}')">Claim</button>`;
+                actions = `<button class="task-btn claim" onclick="openProfilePicker('run', '${task.id}')">Run task</button>`;
             }
+            actions = `<button class="task-btn" onclick="openProfilePicker('assign', '${task.id}')">Assign</button>` + actions;
 
             // Show priority badge only for non-normal priorities
             const priorityBadge = priority !== 'normal'
@@ -1619,39 +1594,22 @@
             const reviewIcon = (status === 'in_progress' && hasReports) ? `<button class="task-icon-btn review-btn" onclick="event.stopPropagation(); crOpenPopup('${task.id}')" title="Review code">
                 <svg viewBox="0 0 24 24"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg>
             </button>` : '';
-            // The Plan glyph was REMOVED here (task f5744489). It reached into a terminal's HUD and
-            // pinned it to this card. The plan now appears in the board's own HUD when the card is
-            // selected, so no glyph is needed and no terminal is borrowed.
-            //
-            // Its checklist gate went with it, deliberately: a card click is not gated, so the Plan
-            // tab's "no plan yet" empty state is now reachable and reads as an absent plan rather
-            // than a broken feature.
-
-            // Lifecycle board moved OFF the title and onto its own icon (task f5744489), because
-            // the title click now selects the card.
-            const lifecycleIcon = `<button class="task-icon-btn lifecycle-btn" onclick="event.stopPropagation(); openLifecycleBoard('${task.id}')" title="Open lifecycle board">
-                <svg viewBox="0 0 24 24"><path d="M3 5h18v2H3V5zm0 6h18v2H3v-2zm0 6h12v2H3v-2z"/></svg>
-            </button>`;
 
             return `
-                <div class="task-card ${statusClass}${task.id === selectedTaskId ? ' selected' : ''}" data-task-id="${task.id}" draggable="true" onclick="selectTask('${task.id}')" ondragstart="handleDragStart(event)" ondragend="handleDragEnd(event)">
+                <div class="task-card ${statusClass}" data-task-id="${task.id}" draggable="true" ondragstart="handleDragStart(event)" ondragend="handleDragEnd(event)">
                     <div class="task-card-header">
                         <div class="task-card-icons">
-                            <button class="task-icon-btn assign" onclick="event.stopPropagation(); openAssignDropdown(event, '${task.id}')" title="Assign to terminal">
-                                <svg viewBox="0 0 24 24"><path d="M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
-                            </button>
                             <button class="task-icon-btn delete" onclick="openDeletePopover(event, '${task.id}')" title="Delete task">
                                 <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
                             </button>
                             <button class="task-icon-btn helper" onclick="event.stopPropagation(); addHelperToTask('${task.id}')" title="Add helper">
                                 <svg viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
                             </button>
-                            ${lifecycleIcon}
                             ${doneIcon}
                             ${statusIcon}
                             ${reviewIcon}
                         </div>
-                        <div class="task-title" title="Select to show in the panel below (id: ${escapeHtml(task.id || '')})"><span class="task-id">[${escapeHtml((task.id || '').substring(0, 8))}]</span>${escapeHtml(task.title)}${priorityBadge}</div>
+                        <div class="task-title" onclick="event.stopPropagation(); openLifecycleBoard('${task.id}')" title="Open lifecycle board (id: ${escapeHtml(task.id || '')})"><span class="task-id">[${escapeHtml((task.id || '').substring(0, 8))}]</span>${escapeHtml(task.title)}${priorityBadge}</div>
                     </div>
                     ${task.Helpers && task.Helpers.length > 0 ? `
                         <div class="task-helpers">
@@ -1666,13 +1624,22 @@
                         <div class="task-stale-warning" data-stale-level="${task.StaleLevel}">
                             <span class="stale-icon">${task.StaleLevel === 2 ? '&#x26A0;' : '&#x1F4CB;'}</span>
                             <span class="stale-message">${task.StaleLevel === 2 ? 'URGENT: Paused ' + (task.DaysPaused || '') + ' days - close or re-prioritize?' : 'Paused ' + (task.DaysPaused || '') + ' days - still relevant?'}</span>
-                            <button class="stale-respond-btn" onclick="event.stopPropagation(); respondToStale('${task.id}')">Respond</button>
+                            <select id="stale-action-${task.id}" aria-label="Stale task action" onclick="event.stopPropagation()">
+                                <option value="still_relevant">Still relevant</option>
+                                <option value="reprioritize">Return to To Do</option>
+                                <option value="continue">Continue existing work</option>
+                                <option value="close">Close task</option>
+                            </select>
+                            <button class="stale-respond-btn" onclick="event.stopPropagation(); respondToStale('${task.id}')">Apply</button>
                         </div>
                     ` : ''}
+                    ${task.visualProposals?.length ? '<div class="task-actions task-proposals">'+task.visualProposals.map(link =>
+                        '<button type="button" class="task-btn" data-task-proposal="'+escapeHtml(link.target).replace(/"/g,'&quot;')+'">Preview '+escapeHtml(link.label)+'</button>'
+                    ).join('')+'</div>' : ''}
                     ${renderChecklist(task)}
                     <div class="task-meta">
                         <div class="task-assignee">
-                            ${task.assignee ? `<span class="badge" style="background-color: ${assigneeColor}"></span><span>${escapeHtml(task.assignee)}</span>` : '<span>Unassigned</span>'}
+                            ${task.assignee ? `<span class="badge" style="background-color: ${assigneeColor}"></span><span>${escapeHtml(profileLabel(task.assignee))}</span>` : '<span>Unassigned</span>'}
                             ${task.SubStatus ? `<span class="substatus-badge ${escapeHtml(task.SubStatus)}">${escapeHtml(task.SubStatus)}</span>` : ''}
                         </div>
                         <div class="task-actions">
@@ -1683,22 +1650,14 @@
             `;
         }
 
-        // Single parse point for a card's checklist. Malformed JSON yields [] rather than
-        // throwing, so one bad row can never take the whole board render down with it.
-        function parseChecklist(task) {
-            try {
-                return task.ChecklistJson ? JSON.parse(task.ChecklistJson) : [];
-            } catch (e) {
-                return [];
-            }
-        }
-
-        // hasChecklist() was removed with the Plan glyph it gated (task f5744489). Nothing on the
-        // card is conditional on having a checklist any more — selecting a plan-less ticket is a
-        // legitimate thing to do, and the Plan tab says so itself.
-
         function renderChecklist(task) {
-            const checklist = parseChecklist(task);
+            // Parse checklist from JSON
+            let checklist = [];
+            try {
+                checklist = task.ChecklistJson ? JSON.parse(task.ChecklistJson) : [];
+            } catch (e) {
+                checklist = [];
+            }
 
             if (checklist.length === 0) {
                 return '';
@@ -1871,13 +1830,6 @@
             });
         }
 
-        function claimTask(taskId) {
-            sendToHost({
-                type: 'claim_task',
-                taskId: taskId
-            });
-        }
-
         function completeTask(taskId) {
             sendToHost({
                 type: 'complete_task',
@@ -1920,21 +1872,16 @@
 
         // Stale task management
         function respondToStale(taskId) {
-            const response = prompt('Respond to stale task:\n1. "still_relevant" - Keep paused\n2. "will_close" - Will close soon\n3. "reprioritize" - Move back to todo\n\nEnter your response:');
-            if (!response || !response.trim()) return;
-
-            const validResponses = ['still_relevant', 'will_close', 'reprioritize'];
-            const cleanResponse = response.trim().toLowerCase();
-
-            if (!validResponses.includes(cleanResponse)) {
-                alert('Invalid response. Please use: still_relevant, will_close, or reprioritize');
-                return;
-            }
-
+            const task = tasks.find(item => item.id === taskId);
+            const response = document.getElementById('stale-action-' + taskId)?.value;
+            if (!task || !response) return;
             sendToHost({
                 type: 'respond_to_stale',
                 taskId: taskId,
-                response: cleanResponse
+                response,
+                projectId: task.projectId,
+                assignee: task.assignee,
+                updatedAt: task.updatedAt
             });
         }
 
@@ -2009,120 +1956,8 @@
         }
 
         // Inline Add Task form
-        function showInlineAddForm(status) {
-            // Hide any existing inline forms first
-            hideAllInlineAddForms();
-
-            // Map status to column tasks container
-            var columnMap = {
-                'suggestion': 'suggestionTasks',
-                'todo': 'todoTasks',
-                'in_progress': 'inProgressTasks',
-                'done': 'doneTasks'
-            };
-            var containerId = columnMap[status];
-            if (!containerId) return;
-
-            var container = document.getElementById(containerId);
-            if (!container) return;
-
-            // Create inline form element
-            var form = document.createElement('div');
-            form.className = 'inline-add-form';
-            form.innerHTML = '<input type="text" placeholder="Task title... (Enter to add, Esc to cancel)" data-status="' + status + '">' +
-                '<div class="hint">Enter = add, Esc = cancel</div>';
-
-            // Insert at top of column
-            container.insertBefore(form, container.firstChild);
-
-            var input = form.querySelector('input');
-            input.focus();
-
-            input.addEventListener('keydown', function(e) {
-                if (e.key === 'Enter') {
-                    var title = input.value.trim();
-                    if (title) {
-                        sendToHost({
-                            type: 'create_task',
-                            title: title,
-                            description: '',
-                            status: status,
-                            priority: 'normal',
-                            projectId: selectedProjectId || '',
-                            checklistJson: '[]',
-                            implementationChecklistJson: '[]',
-                            createdBy: 'User',
-                            assignee: '',
-                            helpers: '[]'
-                        });
-                    }
-                    form.remove();
-                    e.preventDefault();
-                } else if (e.key === 'Escape') {
-                    form.remove();
-                    e.preventDefault();
-                }
-            });
-
-            input.addEventListener('blur', function() {
-                setTimeout(function() { if (form.parentNode) form.remove(); }, 150);
-            });
-        }
-
-        function hideAllInlineAddForms() {
-            document.querySelectorAll('.inline-add-form').forEach(function(f) { f.remove(); });
-        }
-
         function openLifecycleBoard(taskId) {
             sendToHost({ type: 'open_lifecycle_board', taskId: taskId });
-        }
-
-        // ---- Card selection (task f5744489) --------------------------------------------------
-        // Clicking a card SELECTS it and drives the board's own HUD. It deliberately opens no
-        // window: the lifecycle board is still reachable, but now from its own icon, because
-        // "what is going on with this ticket?" was too heavy a question to answer with a
-        // whole separate window.
-        let selectedTaskId = null;
-
-        function selectTask(taskId) {
-            if (!taskId) return;
-            // Clicking the already-selected card is a no-op rather than a toggle. Deselecting by
-            // re-clicking would make the HUD empty itself at the exact moment the user is reading
-            // it, and there is no visible affordance suggesting a second click does anything.
-            if (selectedTaskId === taskId) return;
-            selectedTaskId = taskId;
-            paintSelection();
-            sendToHost({ type: 'card_selected', taskId: taskId });
-        }
-
-        // Applies the selected class from the single source of truth. Called after every render,
-        // because renderTasks() rebuilds the card DOM and would otherwise drop the highlight while
-        // the HUD carried on showing the card — the view and the panel disagreeing about what is
-        // selected is worse than showing nothing.
-        function paintSelection() {
-            document.querySelectorAll('.task-card').forEach(function (el) {
-                el.classList.toggle('selected', el.dataset.taskId === selectedTaskId);
-            });
-        }
-
-        // Called after a render when the selected card is no longer present — deleted, moved to a
-        // filtered-out column, or hidden by a project switch. The HUD must be told, or it goes on
-        // describing a ticket the user can no longer see anywhere on screen.
-        function reconcileSelection() {
-            if (!selectedTaskId) { paintSelection(); return; }
-            if (document.querySelector('.task-card[data-task-id="' + cssEscapeId(selectedTaskId) + '"]')) {
-                paintSelection();
-                return;
-            }
-            selectedTaskId = null;
-            paintSelection();
-            sendToHost({ type: 'card_selected', taskId: null });
-        }
-
-        // Task ids are server-generated hex, but this is interpolated into a selector, so it is
-        // escaped rather than trusted to stay that way.
-        function cssEscapeId(id) {
-            return (window.CSS && CSS.escape) ? CSS.escape(id) : String(id).replace(/["\\]/g, '\\$&');
         }
 
         // Status popup for pipeline results
@@ -2267,6 +2102,38 @@
                         column.classList.add('hidden');
                     }
                 }
+            });
+        }
+
+        function loadCollapsedColumns() {
+            try {
+                const stored = JSON.parse(localStorage.getItem(COLLAPSE_STORAGE_KEY));
+                if (Array.isArray(stored))
+                    return new Set(stored.filter(key => typeof key === 'string' && Object.hasOwn(columnNames, key)));
+            } catch (error) {
+                console.error('Failed to load collapsed task sections:', error);
+            }
+            return new Set();
+        }
+
+        function applyColumnCollapse(button) {
+            const key = button.dataset.columnCollapse;
+            const collapsed = collapsedColumns.has(key);
+            button.setAttribute('aria-expanded', String(!collapsed));
+            button.title = (collapsed ? 'Expand ' : 'Collapse ') + columnNames[key];
+            document.getElementById(button.getAttribute('aria-controls')).hidden = collapsed;
+            button.closest('.kanban-column').classList.toggle('column-collapsed', collapsed);
+        }
+
+        // A rolled-up column retains its heading and count, independently of the eye button.
+        for (const button of document.querySelectorAll('[data-column-collapse]')) {
+            applyColumnCollapse(button);
+            button.addEventListener('click', () => {
+                const key = button.dataset.columnCollapse;
+                if (!collapsedColumns.delete(key)) collapsedColumns.add(key);
+                applyColumnCollapse(button);
+                try { localStorage.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify([...collapsedColumns])); }
+                catch (error) { console.error('Failed to save collapsed task sections:', error); }
             });
         }
 
@@ -2761,116 +2628,6 @@
         });
 
         // Assign dropdown state
-        let currentAssignTaskId = null;
-
-        // Returns all unique member names grouped by online/offline status
-        function getAllMemberNames() {
-            const online = [];
-            const offline = [];
-            const seen = new Set();
-            members.forEach(m => {
-                if (!seen.has(m.name.toLowerCase())) {
-                    seen.add(m.name.toLowerCase());
-                    if (m.isOnline) online.push(m.name);
-                    else offline.push(m.name);
-                }
-            });
-            // Add any terminals not already in members
-            terminals.forEach(t => {
-                if (!seen.has(t.name.toLowerCase())) {
-                    seen.add(t.name.toLowerCase());
-                    online.push(t.name);
-                }
-            });
-            return { online, offline, all: online.concat(offline) };
-        }
-
-        function openAssignDropdown(event, taskId) {
-            event.stopPropagation();
-            currentAssignTaskId = taskId;
-
-            const dropdown = document.getElementById('assignDropdown');
-            const itemsContainer = document.getElementById('assignDropdownItems');
-            const button = event.currentTarget;
-            const rect = button.getBoundingClientRect();
-
-            const memberData = getAllMemberNames();
-
-            if (memberData.all.length === 0) {
-                itemsContainer.innerHTML = '<div class="assign-dropdown-empty">No team members available</div>';
-            } else {
-                let html = '';
-
-                // Unassign option
-                const task = tasks.find(t => t.id === taskId);
-                if (task && task.assignee) {
-                    html += `<div class="assign-dropdown-item unassign" onclick="assignToTerminal('')">
-                        <span>Unassign</span>
-                    </div>`;
-                    html += '<div class="assign-dropdown-divider"></div>';
-                }
-
-                // Online group
-                if (memberData.online.length > 0) {
-                    html += '<div class="assign-dropdown-group-label">Online</div>';
-                    html += memberData.online.map(name => `
-                        <div class="assign-dropdown-item" onclick="assignToTerminal('${escapeHtml(name)}')">
-                            <span class="status-dot idle"></span>
-                            <span>${escapeHtml(name)}</span>
-                        </div>
-                    `).join('');
-                }
-
-                // Offline group
-                if (memberData.offline.length > 0) {
-                    if (memberData.online.length > 0) {
-                        html += '<div class="assign-dropdown-divider"></div>';
-                    }
-                    html += '<div class="assign-dropdown-group-label">Offline</div>';
-                    html += memberData.offline.map(name => `
-                        <div class="assign-dropdown-item" onclick="assignToTerminal('${escapeHtml(name)}')">
-                            <span class="status-dot unknown"></span>
-                            <span>${escapeHtml(name)}</span>
-                        </div>
-                    `).join('');
-                }
-
-                itemsContainer.innerHTML = html;
-            }
-
-            // Position dropdown near the button
-            dropdown.style.top = (rect.bottom + 4) + 'px';
-            dropdown.style.left = Math.max(4, rect.left - 100) + 'px';
-            dropdown.classList.add('open');
-        }
-
-        function closeAssignDropdown() {
-            document.getElementById('assignDropdown').classList.remove('open');
-            currentAssignTaskId = null;
-        }
-
-        function assignToTerminal(terminalName) {
-            if (!currentAssignTaskId) return;
-
-            const task = tasks.find(t => t.id === currentAssignTaskId);
-            if (!task) {
-                closeAssignDropdown();
-                return;
-            }
-
-            // Send assignment request to C#
-            sendToHost({
-                type: 'assign_to_terminal',
-                taskId: currentAssignTaskId,
-                terminalName: terminalName,
-                taskTitle: task.title,
-                taskDescription: task.description || ''
-            });
-
-            closeAssignDropdown();
-            showToast(terminalName ? `Task assigned to ${terminalName}` : 'Task unassigned');
-        }
-
         function showToast(message, isError = false) {
             const toast = document.getElementById('toast');
             toast.textContent = message;
@@ -2880,13 +2637,6 @@
                 toast.classList.remove('show');
             }, isError ? 5000 : 3000);
         }
-
-        // Close assign dropdown when clicking outside
-        document.addEventListener('click', (e) => {
-            if (!e.target.closest('.assign-dropdown') && !e.target.closest('.task-icon-btn.assign')) {
-                closeAssignDropdown();
-            }
-        });
 
         // Signal ready and send initial project selection if saved
         console.log('[TasksPanel JS] Sending ready signal to host, selectedProjectId =', selectedProjectId);
@@ -2900,5 +2650,6 @@
             });
         }
     </script>
+    <script src="task-workflow.js"></script>
 </body>
 </html>

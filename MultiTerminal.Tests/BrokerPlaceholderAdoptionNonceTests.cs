@@ -1,6 +1,8 @@
 using System;
 using System.Data.SQLite;
 using System.IO;
+using System.Linq;
+using MultiTerminal.Conversation;
 using MultiTerminal.MCPServer.Services;
 using Xunit;
 
@@ -43,6 +45,116 @@ namespace MultiTerminal.Tests
             Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_DB", null);
             Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_MSGDB", null);
             GC.SuppressFinalize(this);
+        }
+
+        [Fact]
+        public void NativeLineageRefinesOnlyMatchingProvisionalDescendants()
+        {
+            using var broker = new MessageBroker();
+            var db = broker.TaskDb;
+            string id = Guid.NewGuid().ToString("D"), parent = Guid.NewGuid().ToString("D");
+            db.SaveNativeSessionIfAbsent(new MultiTerminal.Services.SessionLineageRecord { SessionId = id, ParentSessionId = parent, AgentName = "Unknown", SessionType = "codex-descendant" });
+            db.SaveNativeSessionIfAbsent(new MultiTerminal.Services.SessionLineageRecord { SessionId = id, ParentSessionId = Guid.NewGuid().ToString("D"), AgentName = "Wrong", SessionType = "codex-safety-review" });
+            Assert.Equal("codex-descendant", db.GetSessionById(id).SessionType);
+            db.SaveNativeSessionIfAbsent(new MultiTerminal.Services.SessionLineageRecord { SessionId = id, ParentSessionId = parent, AgentName = "Review", SessionType = "codex-safety-review" });
+            Assert.Equal("codex-safety-review", db.GetSessionById(id).SessionType);
+            db.SaveNativeSessionIfAbsent(new MultiTerminal.Services.SessionLineageRecord { SessionId = id, ParentSessionId = parent, AgentName = "Worker", SessionType = "codex-subagent" });
+            Assert.Equal("Review", db.GetSessionById(id).AgentName);
+        }
+
+        [Fact]
+        public void NativeConversationHistoryUsesStableThreadIdentityOnRepeatedIndexing()
+        {
+            using var broker = new MessageBroker();
+            string root = Path.Combine(Path.GetTempPath(), "mt_history_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var store = new ConversationStore(root, broker.TaskDb);
+                var session = new ConversationSession
+                {
+                    ThreadId = Guid.NewGuid().ToString("D"), Provider = "codex", ProfileId = "Morgan",
+                    TaskId = "task-fixture", WorkingDirectory = root
+                };
+                store.Save(session);
+                store.Save(session);
+                var native = broker.TaskDb.GetSessionById(session.ThreadId);
+                Assert.NotNull(native);
+                Assert.Equal("codex-conversation", native.SessionType);
+                Assert.Equal("Morgan", native.AgentName);
+                Assert.Equal("task-fixture", native.TaskId);
+                Assert.NotNull(broker.TaskDb.GetSessionById("conversation:" + session.Id));
+            }
+            finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+        }
+
+        [Fact]
+        public void ConcurrentRegistrationsRemainDistinctAndSurviveBrokerRestart()
+        {
+            using (var broker = new MessageBroker())
+            {
+                Assert.True(broker.CreateProfile("Morgan-2", "Named specialist", null, "Engineer", null, null, null).Success);
+                var results = new System.Collections.Concurrent.ConcurrentBag<(string Name, string Id)>();
+                System.Threading.Tasks.Parallel.For(0, 12, i =>
+                {
+                    var result = broker.RegisterTerminalUnique("Morgan", out var name, "doc-" + i, nonce: "nonce-" + i);
+                    Assert.True(result.Success);
+                    results.Add((name, result.TerminalId));
+                    var repeated = broker.RegisterTerminalUnique("Morgan", out var again, "doc-" + i, nonce: "nonce-" + i);
+                    Assert.Equal(name, again);
+                    Assert.Equal(result.TerminalId, repeated.TerminalId);
+                });
+                Assert.Equal(12, results.Select(result => result.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+                Assert.True(broker.GetProfile("Morgan-2").Success);
+                foreach (var result in results.Where(result => result.Name != "Morgan" && result.Name != "Morgan-2"))
+                    Assert.False(broker.GetProfile(result.Name).Success);
+            }
+            using var restarted = new MessageBroker();
+            Assert.True(restarted.GetProfile("Morgan-2").Success);
+            Assert.False(restarted.GetProfile("Morgan-3").Success);
+        }
+
+        [Fact]
+        public void RepeatedUniqueRegistrationReusesDocumentAndDoesNotCreateSuffixProfiles()
+        {
+            using var broker = new MessageBroker();
+            var first = broker.RegisterTerminalUnique("Morgan", out _, "doc-one", nonce: "nonce-one");
+            var second = broker.RegisterTerminalUnique("Morgan", out var secondary, "doc-two", nonce: "nonce-two");
+            Assert.True(first.Success);
+            Assert.True(second.Success);
+            Assert.Equal("Morgan-2", secondary);
+            for (int i = 0; i < 10; i++)
+            {
+                var again = broker.RegisterTerminalUnique("Morgan", out var name, "doc-two", nonce: "nonce-two");
+                Assert.True(again.Success);
+                Assert.Equal(second.TerminalId, again.TerminalId);
+                Assert.Equal(secondary, name);
+                broker.RegisterTerminal(secondary, "doc-two", nonce: "nonce-two");
+            }
+            Assert.False(broker.GetProfile(secondary).Success);
+            Assert.Equal(2, broker.GetAllConnectedTerminals().Count);
+        }
+
+        [Fact]
+        public void ConversationRegistrationIsRoutableWithoutCreatingAProfile()
+        {
+            using var broker = new MessageBroker();
+            var conversation = new ConversationSession();
+            string name = conversation.RegistrationName;
+            var first = broker.RegisterTerminalUnique(name, out var resolved, conversation.Id, requireExactName: true);
+            Assert.True(first.Success);
+            Assert.Equal(name, resolved);
+            Assert.Contains(broker.GetTerminals(), terminal => terminal.Name == name && terminal.DocId == conversation.Id);
+            Assert.False(broker.GetProfile(name).Success);
+
+            var duplicate = broker.RegisterTerminalUnique(name, out _, Guid.NewGuid().ToString("N"), requireExactName: true);
+            Assert.False(duplicate.Success);
+            Assert.Single(broker.GetAllConnectedTerminals(), terminal => terminal.Name.StartsWith(name, StringComparison.Ordinal));
+
+            broker.UnregisterTerminal(first.TerminalId);
+            var reopened = broker.RegisterTerminalUnique(name, out _, conversation.Id, requireExactName: true);
+            Assert.True(reopened.Success);
+            broker.UnregisterTerminal(reopened.TerminalId);
+            Assert.Null(broker.GetTerminal(name));
         }
 
         [Fact]

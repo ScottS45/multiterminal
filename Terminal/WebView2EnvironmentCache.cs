@@ -39,7 +39,7 @@ namespace MultiTerminal.Terminal
         {
             // Create a dedicated folder for WebView2 user data
             string userDataFolder = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                global::MultiTerminal.Services.CodexEdition.LocalRoot,
                 "MultiTerminal", "WebView2Data");
 
             try

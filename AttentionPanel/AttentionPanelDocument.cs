@@ -1,120 +1,83 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
-using MultiTerminal.MCPServer.Services;
+using MultiTerminal.Conversation;
 using WeifenLuo.WinFormsUI.Docking;
 
 namespace MultiTerminal.AttentionPanel
 {
-    /// <summary>
-    /// Dockable panel showing every open agent session, and which of them are blocked on the owner
-    /// (task 2289bb8a).
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// <b>A standalone dockable panel, deliberately NOT a HUD tab.</b> The rail's whole job is to
-    /// span every session at once; a HUD tab belongs to a single terminal (or to the board) and
-    /// could only ever show one. That choice also keeps it clear of the
-    /// <c>HudTabContainer.ApplyTheme</c> type-name chain — this panel themes through its own
-    /// <see cref="ApplyTheme"/>, like every other dockable panel.
-    /// </para>
-    /// <para>
-    /// Named "Attention", not "Sessions": <c>HudSessionsPanel</c> is a historical session TIMELINE,
-    /// a different feature that would otherwise collide on the word.
-    /// </para>
-    /// </remarks>
-    public class AttentionPanelDocument : DockContent
+    /// <summary>Cross-project view of existing conversation and native helper state.</summary>
+    internal sealed class AttentionPanelDocument : DockContent
     {
-        private AttentionPanelControl _control;
+        private readonly ListView _list = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false,
+            BackColor = Color.FromArgb(30, 30, 30), ForeColor = Color.White };
+        internal event Action<ConversationDocument, string> ActivateRequested;
 
-        /// <summary>Raised when the user clicks a card. Argument is the session id.</summary>
-        public event EventHandler<string> FocusSessionRequested;
-
-        /// <summary>Raised when the user clicks a ticket chip. Argument is the task id.</summary>
-        public event EventHandler<string> OpenTicketRequested;
-
-        /// <summary>Raised when the user changes the ordering preference ("attention" | "fixed" | "project").</summary>
-        public event EventHandler<string> OrderChanged;
-
-        /// <summary>Raised when the user picks an ambient (activity) treatment from the gear.</summary>
-        public event EventHandler<string> AmbientChanged;
-
-        /// <summary>Raised when the user picks an alarm treatment from the gear.</summary>
-        public event EventHandler<string> AlarmChanged;
-
-        /// <summary>Raised when the WebView2 zoom factor changes (Ctrl+wheel). Task d71bb221.</summary>
-        public event EventHandler<double> ZoomChanged;
-
-        /// <summary>Applies a saved zoom factor; held until the WebView2 is ready.</summary>
-        public void SetZoomFactor(double zoom) => _control?.SetZoomFactor(zoom);
-
-        /// <summary>Creates the dockable attention panel.</summary>
-        public AttentionPanelDocument()
+        internal AttentionPanelDocument()
         {
-            InitializeComponent();
-        }
-
-        private void InitializeComponent()
-        {
-            Text = "Attention";
-            TabText = "Attention";
-            DockAreas = DockAreas.DockLeft | DockAreas.DockRight | DockAreas.DockBottom |
-                        DockAreas.DockTop | DockAreas.Float | DockAreas.Document;
-            ShowHint = DockState.DockRight;
-            Icon = SystemIcons.Application;
-            CloseButtonVisible = true;
-
-            // Prevent disposal when closed so the toolbar toggle can reopen it, matching every
-            // other panel in the app.
+            Text = TabText = "Attention";
             HideOnClose = true;
-
-            _control = new AttentionPanelControl { Dock = DockStyle.Fill };
-            _control.FocusSessionRequested += (s, id) => FocusSessionRequested?.Invoke(this, id);
-            _control.OpenTicketRequested += (s, taskId) => OpenTicketRequested?.Invoke(this, taskId);
-            _control.OrderChanged += (s, order) => OrderChanged?.Invoke(this, order);
-            _control.AmbientChanged += (s, ambient) => AmbientChanged?.Invoke(this, ambient);
-            _control.AlarmChanged += (s, alarm) => AlarmChanged?.Invoke(this, alarm);
-            _control.ZoomChanged += (s, zoom) => ZoomChanged?.Invoke(this, zoom);
-
-            Controls.Add(_control);
+            DockAreas = DockAreas.DockLeft | DockAreas.DockRight | DockAreas.DockBottom | DockAreas.Float | DockAreas.Document;
+            _list.Columns.Add("Project / conversation", 220);
+            _list.Columns.Add("State", 160);
+            _list.Columns.Add("Model / effort", 190);
+            _list.Columns.Add("Task / assignment", 280);
+            _list.DoubleClick += (_, _) => ActivateSelected();
+            _list.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { ActivateSelected(); e.Handled = true; } };
+            Controls.Add(_list);
         }
 
-        /// <summary>Pushes the current card list to the view.</summary>
-        public void SetSessions(IEnumerable<object> sessions, object quota = null, IEnumerable<object> teams = null)
-            => _control?.SetSessions(sessions, quota, teams);
-
-        /// <summary>Applies the saved ordering preference.</summary>
-        public void SetOrder(string order) => _control?.SetOrder(order);
-
-        /// <summary>Applies the saved ambient (activity) treatment.</summary>
-        public void SetAmbient(string ambient) => _control?.SetAmbient(ambient);
-
-        /// <summary>Applies the saved alarm treatment.</summary>
-        public void SetAlarm(string alarm) => _control?.SetAlarm(alarm);
-
-        /// <summary>Tells the view which session has focus. Null clears the highlight.</summary>
-        public void SetFocusedSession(string sessionId) => _control?.SetFocusedSession(sessionId);
-
-        /// <summary>Applies the app theme to the panel.</summary>
-        public void ApplyTheme(bool isDark)
+        internal void UpdateConversations(IEnumerable<ConversationDocument> conversations)
         {
-            BackColor = isDark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(240, 240, 240);
-            _control?.ApplyTheme(isDark);
+            var selected = _list.SelectedItems.Count == 1 && _list.SelectedItems[0].Tag is ValueTuple<ConversationDocument, string> previous
+                ? previous : default;
+            var entries = conversations.Where(view => !view.IsDisposed)
+                .Select(view => (View: view, Rows: view.GetAttentionRows()))
+                .OrderBy(entry => entry.Rows.Min(row => row.Priority)).ToArray();
+            _list.BeginUpdate();
+            try
+            {
+                _list.Items.Clear();
+                _list.Groups.Clear();
+                foreach (var entry in entries)
+                {
+                    var lead = entry.Rows[0];
+                    var group = new ListViewGroup((lead.Project ?? "Project") + " — " + (lead.Name ?? "Conversation"));
+                    _list.Groups.Add(group);
+                    foreach (var row in entry.Rows.OrderBy(item => item.Priority).ThenBy(item => item.HelperId == null ? 0 : 1))
+                    {
+                        var item = new ListViewItem((row.HelperId == null ? "Lead: " : "    Helper: ") + (row.Name ?? "Unnamed"), group);
+                        item.SubItems.Add(row.Status ?? "Unknown");
+                        item.SubItems.Add(string.Join(" / ", new[] { row.Model, row.Effort }.Where(value => !string.IsNullOrWhiteSpace(value))));
+                        item.SubItems.Add(row.Assignment ?? "");
+                        item.Tag = (entry.View, row.HelperId);
+                        if (row.Priority == 0) { item.BackColor = Color.FromArgb(255, 238, 190); item.ForeColor = Color.Black; }
+                        _list.Items.Add(item);
+                        if (ReferenceEquals(selected.Item1, entry.View) && selected.Item2 == row.HelperId) item.Selected = true;
+                    }
+                }
+            }
+            finally { _list.EndUpdate(); }
         }
 
-        /// <inheritdoc/>
+        internal void ApplyTheme(bool dark)
+        {
+            _list.BackColor = dark ? Color.FromArgb(30, 30, 30) : SystemColors.Window;
+            _list.ForeColor = dark ? Color.White : SystemColors.WindowText;
+        }
+
+        private void ActivateSelected()
+        {
+            if (_list.SelectedItems.Count != 1 || _list.SelectedItems[0].Tag is not ValueTuple<ConversationDocument, string> target) return;
+            ActivateRequested?.Invoke(target.Item1, target.Item2);
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                _control?.Dispose();
-            }
-
+            if (disposing) _list.Dispose();
             base.Dispose(disposing);
         }
-
-        /// <inheritdoc/>
-        protected override string GetPersistString() => "AttentionPanel";
     }
 }

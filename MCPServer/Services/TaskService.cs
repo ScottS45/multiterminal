@@ -425,7 +425,7 @@ namespace MultiTerminal.MCPServer.Services
                         if (IsTerminalInCriticalSection(assignee))
                         {
                             // Queue the urgent task - it will activate when critical section ends
-                            if (!QueueTaskForTerminal(task, assignee, isLowPriority: false))
+                            if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, isLowPriority: false))
                             {
                                 return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                             }
@@ -452,7 +452,7 @@ namespace MultiTerminal.MCPServer.Services
                             // re-activate that task in the window after MakeTaskActive released the lock, and the
                             // stale re-pause would clobber it → zero active. ActivateExclusively is the SOLE
                             // make-active state-write authority; this is pure side-effect keyed off its result.
-                            var activation = MakeTaskActive(task, assignee, taskId);
+                            var activation = MakeTaskActive(task, assignee, taskId, allowReassign, expectedProjectId);
                             if (!activation.Ok)
                             {
                                 return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
@@ -464,7 +464,7 @@ namespace MultiTerminal.MCPServer.Services
 
                     case "low":
                         // Add to bottom of paused stack
-                        if (!QueueTaskForTerminal(task, assignee, isLowPriority: true))
+                        if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, isLowPriority: true))
                         {
                             return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                         }
@@ -485,7 +485,7 @@ namespace MultiTerminal.MCPServer.Services
                     case "normal":
                     default:
                         // Queue behind current task (doesn't interrupt)
-                        if (!QueueTaskForTerminal(task, assignee, isLowPriority: false))
+                        if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, isLowPriority: false))
                         {
                             return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                         }
@@ -508,7 +508,7 @@ namespace MultiTerminal.MCPServer.Services
             {
                 // No active task - make this task active regardless of priority. No prior active sibling to
                 // pause, so ActivateExclusively pauses nothing (empty set) and there is no pause side-effect.
-                if (!MakeTaskActive(task, assignee, taskId).Ok)
+                if (!MakeTaskActive(task, assignee, taskId, allowReassign, expectedProjectId).Ok)
                 {
                     return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                 }
@@ -591,12 +591,26 @@ namespace MultiTerminal.MCPServer.Services
         }
 
 
+        // Recheck under the existing per-task mutation lock. The initial ClaimTask snapshot
+        // can become stale while a different terminal claims or moves the same task.
+        private static void ValidateClaimOwnership(KanbanTask task, string assignee, bool allowReassign, string expectedProjectId)
+        {
+            if (task.Status == "done")
+                throw new InvalidOperationException("Completed tasks must be returned to To Do before claiming them.");
+            if (!string.IsNullOrEmpty(expectedProjectId)
+                && !string.Equals(task.ProjectId, expectedProjectId, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The task's project changed before the claim was persisted.");
+            if (!allowReassign && !string.IsNullOrEmpty(task.Assignee)
+                && !string.Equals(task.Assignee, assignee, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Another terminal claimed this task before the claim was persisted.");
+        }
+
         /// <summary>
         /// Queue a task for a terminal (add to paused stack without interrupting current work).
         /// </summary>
         /// <returns>true if the claim persisted; false (not found OR DB write failed) so ClaimTask aborts
         /// with Success=false. The core claim persist is FATAL (P5 pipeline A); summary is best-effort.</returns>
-        private bool QueueTaskForTerminal(KanbanTask task, string assignee, bool isLowPriority = false)
+        private bool QueueTaskForTerminal(KanbanTask task, string assignee, bool allowReassign, string expectedProjectId, bool isLowPriority = false)
         {
             // Core claim persist through the write path, no broadcast — the ClaimTask caller broadcasts
             // once after the whole claim. Low priority tasks get a past timestamp to sort to the bottom.
@@ -604,6 +618,7 @@ namespace MultiTerminal.MCPServer.Services
             {
                 if (MutateTaskInternal(task.Id, t =>
                 {
+                    ValidateClaimOwnership(t, assignee, allowReassign, expectedProjectId);
                     t.Assignee = assignee;
                     t.Status = "in_progress";
                     t.SubStatus = "queued";
@@ -707,7 +722,7 @@ namespace MultiTerminal.MCPServer.Services
         /// are the sibling(s) ActivateExclusively ACTUALLY paused (atomically, under the assignee lock) — the
         /// caller emits their pause summary/activity side-effects OFF this set, never by re-writing state
         /// (7c59c004 Codex class-close: an off-lock re-pause can clobber a concurrent serialized re-activation).</returns>
-        private (bool Ok, List<string> PausedIds, List<string> PausedTitles) MakeTaskActive(KanbanTask task, string assignee, string taskId)
+        private (bool Ok, List<string> PausedIds, List<string> PausedTitles) MakeTaskActive(KanbanTask task, string assignee, string taskId, bool allowReassign, string expectedProjectId)
         {
             List<string> pausedIds;
             List<string> pausedTitles;
@@ -722,6 +737,7 @@ namespace MultiTerminal.MCPServer.Services
             {
                 if (MutateTaskInternal(taskId, t =>
                 {
+                    ValidateClaimOwnership(t, assignee, allowReassign, expectedProjectId);
                     t.Assignee = assignee;
                     t.Status = "in_progress";
                 }) == null)
@@ -809,38 +825,12 @@ namespace MultiTerminal.MCPServer.Services
 
 
         /// <summary>
-        /// Build the "the merge never ran" outcome for an abort that happens UPSTREAM
-        /// of the merge attempt (task b88e7017, pipeline Run 1 debugger MEDIUM). Always
-        /// <c>NeedsAttention</c>: unlike a deferred prune, nothing is scheduled to come
-        /// back and finish these — the branch simply has not landed.
-        /// </summary>
-        private static TaskDoneMergeOutcome NoMergeRan(string taskId, string message)
-            => new TaskDoneMergeOutcome
-            {
-                Merged = false,
-                NeedsAttention = true,
-                BranchName = MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId),
-                Message = message + " The task branch has not landed in trunk.",
-            };
-
-        /// <summary>
-        /// Bound raw git/IO text before it rides back to the caller. Delegates to the
-        /// single shared sanitizer — this was briefly a second implementation that had
-        /// already drifted from MessageBroker's (200 vs 240 chars, different empty
-        /// behaviour) while both fed the same DTO field (pipeline Run 2, code-reviewer).
-        /// </summary>
-        private static string TrimForCaller(string text)
-        {
-            string sanitized = MultiTerminal.Services.WorktreeMergeService.SanitizeForCaller(text);
-            return string.IsNullOrEmpty(sanitized) ? "no detail" : sanitized;
-        }
-
-        /// <summary>
         /// Update the status of a task.
         /// Implements stack behavior: when a task is marked "done" and was active,
         /// auto-resume the most recently paused task for that assignee.
         /// </summary>
-        public UpdateTaskStatusResult UpdateTaskStatus(string taskId, string status, double? newSortOrder = null)
+        public UpdateTaskStatusResult UpdateTaskStatus(string taskId, string status, double? newSortOrder = null,
+            string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
@@ -867,6 +857,20 @@ namespace MultiTerminal.MCPServer.Services
             {
                 if (MutateTaskInternal(taskId, t =>
                 {
+                    if (expectedProjectId != null &&
+                        (!string.Equals(t.ProjectId, expectedProjectId, StringComparison.OrdinalIgnoreCase) ||
+                         !string.Equals(t.Assignee, expectedAssignee, StringComparison.OrdinalIgnoreCase) ||
+                         !expectedUpdatedAt.HasValue || t.UpdatedAt.ToUniversalTime() != expectedUpdatedAt.Value.ToUniversalTime()))
+                        throw new InvalidOperationException("Task ownership or state changed. Refresh before updating its status.");
+                    if (expectedProjectId != null && status == "done" && t.Status == "done")
+                        throw new InvalidOperationException("This task is already complete.");
+                    // A finished agent turn does not complete remaining checklist work.
+                    // Evaluate the persisted snapshot inside the ownership/revision lock.
+                    if (status == "done" && HasOutstandingChecklistWork(t))
+                        throw new InvalidOperationException("Task has unfinished checklist work.");
+                    previousStatus = t.Status;
+                    previousSubStatus = t.SubStatus;
+                    assignee = t.Assignee;
                     t.Status = status;
 
                     // Manual override: if user explicitly sets status while AutoStatus is on, disable
@@ -881,6 +885,10 @@ namespace MultiTerminal.MCPServer.Services
                     {
                         t.SubStatus = null;
                         t.PausedAt = null;
+                        if (t.StaleLevel > 0) t.StaleResponse = "closed";
+                        t.StaleLevel = 0;
+                        t.FlaggedStaleAt = null;
+                        t.StaleNotifiedAt = null;
                     }
 
                     // Clear assignee and SubStatus if moving back to todo or suggestion.
@@ -1038,11 +1046,6 @@ namespace MultiTerminal.MCPServer.Services
             // predicate isn't called when status != "done", so an inline out var
             // wouldn't be assigned on every path into the else.
             string doneSkipReason = null;
-            // Task b88e7017 — declared at method scope so it reaches the return below.
-            // Stays null whenever no merge was attempted (any non-done status, worktree
-            // mode off, an ineligible task), which is exactly what "no merge outcome to
-            // report" should look like to the caller.
-            TaskDoneMergeOutcome mergeOutcome = null;
             if (status == "done"
                 && _host.TryResolveWorktreeEligibility(task, out string doneProjPath, out _, out doneSkipReason))
             {
@@ -1104,12 +1107,6 @@ namespace MultiTerminal.MCPServer.Services
                             Content = $"Auto-commit failed for '{task.Title}'. Worktree NOT pruned — see debug log for details.",
                             RelatedId = taskId
                         });
-                        // Pipeline Run 1, debugger MEDIUM: this abort is UPSTREAM of the
-                        // prune, so control never reaches the blocks that set an outcome
-                        // and the caller got a bare "done" with the branch unmerged —
-                        // the same silence this ticket exists to remove, one step earlier.
-                        mergeOutcome = NoMergeRan(taskId,
-                            $"Auto-commit failed ({TrimForCaller(commitResult.Stderr)}), so the worktree was not pruned and the auto-merge did NOT run.");
                     }
                 }
                 catch (Exception ex)
@@ -1128,12 +1125,6 @@ namespace MultiTerminal.MCPServer.Services
                         Content = $"Auto-commit threw for '{task.Title}'. Worktree NOT pruned — see debug log for details.",
                         RelatedId = taskId
                     });
-                    // Same upstream-abort silence as the else above (pipeline Run 1,
-                    // debugger MEDIUM). Deliberately does NOT include ex.Message: the
-                    // comment above explains raw exception text leaks paths and git
-                    // details, and this string reaches the same clients.
-                    mergeOutcome = NoMergeRan(taskId,
-                        "Auto-commit threw, so the worktree was not pruned and the auto-merge did NOT run. See the debug log for details.");
                 }
 
                 // Phase 2 (helpers) + Phase 2.5 (integration) for per-agent isolation:
@@ -1157,13 +1148,6 @@ namespace MultiTerminal.MCPServer.Services
                     if (!proceedTeardown)
                     {
                         shouldPrune = false;
-                        // Third upstream abort (pipeline Run 1, debugger MEDIUM): a
-                        // helper commit failed or a helper merge conflicted, so teardown
-                        // halts and nothing is lost — but the caller must still be told
-                        // the branch did not land.
-                        mergeOutcome = NoMergeRan(taskId,
-                            "Helper-worktree commit/integration did not complete, so teardown was halted and the auto-merge did NOT run. "
-                            + "Every worktree and branch is left intact for manual resolution.");
                     }
                 }
 
@@ -1253,19 +1237,6 @@ namespace MultiTerminal.MCPServer.Services
                         });
                         // No prune attempt → don't auto-merge this pass either;
                         // janitor's retry will get there once the prune lands.
-                        //
-                        // Task b88e7017: report the postponement. "Merge did not happen
-                        // yet, something else will do it later" is indistinguishable
-                        // from "merge succeeded" if we say nothing, and the janitor's
-                        // retry can be minutes away.
-                        mergeOutcome = new TaskDoneMergeOutcome
-                        {
-                            Merged = false,
-                            NeedsAttention = false,
-                            BranchName = MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId),
-                            Message = "Worktree prune was deferred (the pre-prune broadcast did not complete in time), "
-                                + "so the auto-merge has NOT run yet. The janitor will retry the prune and then the merge on its next sweep."
-                        };
                     }
                     else
                     {
@@ -1287,13 +1258,6 @@ namespace MultiTerminal.MCPServer.Services
                                 Content = $"Worktree prune failed for '{task.Title}'. Auto-merge skipped — see debug log for details.",
                                 RelatedId = taskId
                             });
-                            // Task b88e7017: a failed prune means the merge never ran.
-                            // Via NoMergeRan like the other three sites — this was a
-                            // hand-rolled twin of it, and the only path interpolating
-                            // raw ex.Message into the caller-facing DTO (pipeline Run 2,
-                            // code-reviewer MINOR).
-                            mergeOutcome = NoMergeRan(taskId,
-                                $"Worktree prune failed ({TrimForCaller(ex.Message)}), so the auto-merge did NOT run.");
                         }
                     }
 
@@ -1342,9 +1306,7 @@ namespace MultiTerminal.MCPServer.Services
                         }
                     }
 
-                    // Task b88e7017: keep the outcome so the caller learns whether the
-                    // branch actually landed. Previously discarded here.
-                    mergeOutcome = _host.PerformPostPruneMergeAndFireReady(taskId, task, doneProjPath, worktreePathToPrune);
+                    _host.PerformPostPruneMergeAndFireReady(taskId, task, doneProjPath, worktreePathToPrune);
                 }
             }
             else if (status == "done"
@@ -1392,7 +1354,7 @@ namespace MultiTerminal.MCPServer.Services
                 }
             }
 
-            return new UpdateTaskStatusResult { Success = true, MergeOutcome = mergeOutcome };
+            return new UpdateTaskStatusResult { Success = true };
         }
 
 
@@ -1434,7 +1396,6 @@ namespace MultiTerminal.MCPServer.Services
             // already-correct column (its own transaction) and is therefore a best-effort refinement, not a
             // correctness requirement. UpdateTaskStatus swaps a NEW clone into the cache, so re-fetch `task`.
             bool statusChanging = !string.IsNullOrEmpty(newStatus) && task.Status != newStatus;
-            TaskDoneMergeOutcome movedMergeOutcome = null;
 
             try
             {
@@ -1443,13 +1404,6 @@ namespace MultiTerminal.MCPServer.Services
                     var statusResult = UpdateTaskStatus(taskId, newStatus, newSortOrder);
                     if (!statusResult.Success)
                         return statusResult;
-
-                    // Task b88e7017 (pipeline Run 1, debugger MEDIUM): carry the merge
-                    // outcome out of the nested call. This is the KANBAN DRAG-TO-DONE
-                    // path — the most common way a human marks a task done — and it
-                    // previously returned a fresh { Success = true }, discarding a
-                    // refused merge exactly as the MCP tool used to.
-                    movedMergeOutcome = statusResult.MergeOutcome;
 
                     if (!_tasks.TryGetValue(taskId, out task))
                         return new UpdateTaskStatusResult { Success = false, Error = $"Task not found: {taskId}" };
@@ -1462,12 +1416,7 @@ namespace MultiTerminal.MCPServer.Services
                     var reordered = MutateTaskInternal(taskId, t => t.SortOrder = newSortOrder,
                         _ => _taskDb.UpdateSortOrder(taskId, newSortOrder));
                     if (reordered == null)
-                        return new UpdateTaskStatusResult
-                        {
-                            Success = false,
-                            Error = $"Task not found: {taskId}",
-                            MergeOutcome = movedMergeOutcome, // durable by now — see the catch below
-                        };
+                        return new UpdateTaskStatusResult { Success = false, Error = $"Task not found: {taskId}" };
                     task = reordered;
                 }
 
@@ -1516,20 +1465,11 @@ namespace MultiTerminal.MCPServer.Services
             catch (Exception ex)
             {
                 _host.LogError($"ReorderTask: failed to persist reorder for {taskId}: {ex.Message}");
-                // MergeOutcome rides along even on failure (task b88e7017, pipeline
-                // Run 2 debugger LOW): by this point the status change AND any merge
-                // refusal are already durable, so returning only the persistence error
-                // would make a real refusal vanish behind "failed to persist reorder".
-                return new UpdateTaskStatusResult
-                {
-                    Success = false,
-                    Error = $"Failed to persist reorder: {ex.Message}",
-                    MergeOutcome = movedMergeOutcome,
-                };
+                return new UpdateTaskStatusResult { Success = false, Error = $"Failed to persist reorder: {ex.Message}" };
             }
 
             BroadcastTaskUpdate();
-            return new UpdateTaskStatusResult { Success = true, MergeOutcome = movedMergeOutcome };
+            return new UpdateTaskStatusResult { Success = true };
         }
 
 
@@ -1637,42 +1577,8 @@ namespace MultiTerminal.MCPServer.Services
 
 
         /// <summary>
-        /// Replace a task's checklist from a caller-supplied array, MERGING each item over what is
-        /// already stored: a field the caller omits is kept, a field the caller states wins.
+        /// Update a task's checklist JSON.
         /// </summary>
-        /// <remarks>
-        /// <para><b>What this used to be, and why it changed (task 2da6d8d9).</b> This was
-        /// <c>t.ChecklistJson = checklistJson ?? "[]"</c> — a raw blind overwrite with no
-        /// deserialize, no sanitize and no stamp. Its schema documents only <c>item</c>,
-        /// <c>status</c> and <c>notes</c>, so an agent that rebuilt the array from what the schema
-        /// describes silently destroyed every field the schema omits: the gloss, the
-        /// <c>dependsOn</c> edges that define the plan graph, the notes history, the cycle count.
-        /// Worse than lost — a gloss stripped of its <c>source</c> normalizes back to
-        /// <c>authored</c> on read (<c>ChecklistItemGloss.NormalizeSource</c>), and
-        /// <see cref="SetChecklistItemGloss"/> then refuses to correct it FOREVER. The provenance
-        /// stamp task 5692f765 added was erasable by a documented tool, silently, with a success
-        /// response.</para>
-        /// <para><b>The rule.</b> Omission means "I am not saying anything about this field" and
-        /// preserves it. An explicit value wins, INCLUDING an explicit empty one, so clearing is
-        /// still possible — the caller just has to say so. Ordinary PATCH semantics, and the exact
-        /// inverse of the defect, where omission destroyed.</para>
-        /// <para><b>Identity is index + exact item text.</b> If the text at that index differs —
-        /// rename, insert, reorder — the item is treated as NEW and nothing is carried forward.
-        /// Matching the text elsewhere in the list was considered and REJECTED: duplicate item text
-        /// makes it ambiguous, and a wrong match attaches one step's rationale to another. Losing a
-        /// gloss is recoverable through <c>set_checklist_gloss</c>; mis-attributing one is silent
-        /// and wrong, and misattribution is the exact failure tasks a455e295, 5692f765 and 2da6d8d9
-        /// all exist to prevent. When identity is uncertain, carry nothing.</para>
-        /// <para><b>This does NOT make full-array writes safe, and must not be described as if it
-        /// does.</b> A caller that sends a complete STALE array still reverts everything in it,
-        /// because every value in that array was stated. That is why
-        /// <see cref="SetChecklistItemGloss"/> still exists and why the gloss backfill must still
-        /// use it — see the "why this exists rather than reusing UpdateTaskChecklist" note there,
-        /// and <c>TaskServiceTests.LostUpdate_IsExactlyWhatAFullArrayWriteDoes</c>, which performs
-        /// that stale write and asserts the damage. It stays green through this change, deliberately:
-        /// if it ever goes green-by-not-losing, this merge has overreached into explicit-wins
-        /// territory. The hole closed here is only "lossy for fields the schema never mentioned".</para>
-        /// </remarks>
         public UpdateTaskResult UpdateTaskChecklist(string taskId, string checklistJson)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
@@ -1751,11 +1657,6 @@ namespace MultiTerminal.MCPServer.Services
             }
 
             BroadcastTaskUpdate();
-
-            // Post-commit, outside the lock, best-effort. The checklist write is already durable;
-            // whether anyone explains it is a separate question this call must not be able to
-            // affect. See ITaskServiceHost.RequestGlossBackfill.
-            SafeRequestGlossBackfill(taskId, "checklist write");
 
             return new UpdateTaskResult { Success = true };
         }
@@ -1997,27 +1898,6 @@ namespace MultiTerminal.MCPServer.Services
             return stated.WithFreshWriteProvenance();
         }
 
-        /// <summary>
-        /// Stamps provenance on a gloss arriving through <see cref="AppendChecklistItems"/>, and
-        /// returns null for an absent or all-blank one.
-        /// </summary>
-        /// <remarks>
-        /// <para>A gloss with no explicit source becomes <c>generated</c>. The caller reaching this
-        /// tool over MCP at plan time is almost always an agent, so treating an unstamped write as
-        /// a person's words mislabels the common case — and mislabelling machine gloss as human is
-        /// the precise failure <c>ChecklistItemGloss.Source</c> was added (task a455e295) to
-        /// prevent. An explicit <c>authored</c> is preserved, so an agent relaying a person's own
-        /// words can still say so.</para>
-        /// <para>This mirrors the rule <c>SetChecklistItemGloss</c> and <c>UpdateTaskChecklist</c>
-        /// apply, deliberately rather than inventing a second convention: sibling tools that write
-        /// the same field must not disagree about what an agent's write means. All three now share
-        /// one implementation — <see cref="ChecklistItemGloss.WithFreshWriteProvenance"/> — because
-        /// task 2da6d8d9 made this the third site and a comment saying the copies "must not
-        /// disagree" is not an enforcement mechanism. The full rationale, including why the rule
-        /// does NOT belong in <c>NormalizeSource</c>, lives on that method.</para>
-        /// </remarks>
-        private static ChecklistItemGloss StampAppendedGlossProvenance(ChecklistItemGloss gloss)
-            => gloss?.WithFreshWriteProvenance();
 
         /// <summary>
         /// Append items to a task's existing checklist without replacing it.
@@ -2031,10 +1911,6 @@ namespace MultiTerminal.MCPServer.Services
         /// other checklist mutators) so it won't clobber a concurrent append/transition/assign, and it
         /// fails closed if persistence throws.
         /// </summary>
-        /// <remarks>
-        /// Gloss provenance is stamped by <see cref="StampAppendedGlossProvenance"/>, declared
-        /// immediately above.
-        /// </remarks>
         public UpdateTaskResult AppendChecklistItems(string taskId, string itemsJson)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
@@ -2065,20 +1941,6 @@ namespace MultiTerminal.MCPServer.Services
             // Server-side whitelist: rebuild each item from only the fields append is allowed to set.
             // A valid status is honored (defaults to "pending"); an invalid status is rejected up front
             // rather than silently corrupting the lifecycle board via RecalculateAutoStatus.
-            //
-            // DependsOn and Gloss ARE on the whitelist (task 60665c6c) — they are plan-authoring
-            // fields, exactly what append exists to set, and this is the tool agents are told to
-            // prefer over the deprecated full-array update_checklist. Omitting them meant a planning
-            // agent could write both, get "success", and have both silently discarded — leaving the
-            // graph showing appended work as unconstrained and unexplained. Lifecycle fields
-            // (Notes/AssignedTo/CycleCount) stay off the list: those belong to the workflow, not the plan.
-            //
-            // DependsOn indices are ABSOLUTE positions in the final checklist, not offsets within the
-            // appended batch. Appends land at the end and existing items keep their indices, so a
-            // reference to earlier work is stable; a reference to another appended item must account
-            // for the current length. Out-of-range values are not rejected here — ChecklistGraphBuilder
-            // drops them with a visible warning, which beats making a checklist unsaveable over a
-            // mis-numbered dependency.
             var sanitized = new List<ChecklistItem>(rawItems.Count);
             foreach (var raw in rawItems)
             {
@@ -2097,14 +1959,8 @@ namespace MultiTerminal.MCPServer.Services
                     Notes = new List<ChecklistItemNote>(),
                     AssignedTo = null,
                     CycleCount = 0,
-
-                    // Defensive copy so the caller's deserialized list can't alias cached state.
                     DependsOn = raw.DependsOn == null ? new List<int>() : new List<int>(raw.DependsOn),
-
-                    // An all-blank gloss is stored as absent, matching ChecklistItemGloss.HasContent —
-                    // "nobody wrote an explanation" and "someone wrote three empty strings" must not
-                    // render differently in the graph view.
-                    Gloss = StampAppendedGlossProvenance(raw.Gloss)
+                    Gloss = raw.Gloss?.WithFreshWriteProvenance()
                 });
             }
 
@@ -2138,171 +1994,7 @@ namespace MultiTerminal.MCPServer.Services
 
             BroadcastTaskUpdate();
 
-            // Post-commit, outside the lock, best-effort — see UpdateTaskChecklist above. Append is
-            // the RECOMMENDED way to build a checklist, so in practice this is the trigger that
-            // fires for most newly-planned work.
-            SafeRequestGlossBackfill(taskId, "checklist append");
-
             return new UpdateTaskResult { Success = true };
-        }
-
-
-        /// <summary>
-        /// Ask the host to consider a gloss backfill, and absorb anything it throws (task a455e295).
-        /// <para>The host interface documents that implementations must not throw, but a doc comment
-        /// is a convention and this sits on already-committed write paths. Wrapping it here makes
-        /// the guarantee structural instead: no host implementation, present or future, can turn a
-        /// missing explanation into a failed checklist edit. Same treatment the post-commit
-        /// RecordActivity sink gets (7c59c004).</para>
-        /// </summary>
-        private void SafeRequestGlossBackfill(string taskId, string reason)
-        {
-            try
-            {
-                _host.RequestGlossBackfill(taskId, reason);
-            }
-            catch (Exception ex)
-            {
-                _host.LogWarning($"Gloss backfill request threw for {taskId} ({reason}): {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// Write the plain-language gloss onto ONE checklist item, and nothing else (task a455e295).
-        /// <para><b>Why this exists rather than reusing <see cref="UpdateTaskChecklist"/>.</b> The
-        /// gloss backfill agent reads a checklist, thinks for minutes, then writes. A full-array
-        /// replace would carry that stale snapshot back over the live list, so any transition made
-        /// while the agent was thinking is silently reverted — a finished item drops back to
-        /// pending and its notes and cycle count are gone. <c>_checklistMutationLock</c> does NOT
-        /// prevent this: it serializes each individual call, not the agent's thinking time between
-        /// a read and a write. This is the same hazard <see cref="AppendChecklistItems"/> was built
-        /// to avoid ("risks dropping an existing item's status/notes when re-serializing a stale
-        /// snapshot"), and it is answered the same way — the caller passes an INDEX and a gloss,
-        /// never an array, so the only field a stale caller can write is the one nobody else
-        /// touches.</para>
-        /// <para>Server-authoritative: every other field on the item is re-read from the live
-        /// checklist inside the lock and left exactly as found. Status, notes, cycle count,
-        /// assignee, dependencies and the item text cannot be influenced by this call at all, so
-        /// it cannot forge audit history or bypass the transition state machine.</para>
-        /// <para>Refuses to overwrite a human-authored gloss. Generated prose fills a vacuum; it
-        /// never replaces a person's words. That refusal is reported as
-        /// <see cref="GlossWriteOutcome.SkippedAuthoredGlossPresent"/> with <c>Success = true</c>,
-        /// because it is a correct no-op rather than a failure — a caller that read it as failure
-        /// would retry forever against a task that is already right.</para>
-        /// </summary>
-        /// <param name="taskId">Task owning the checklist.</param>
-        /// <param name="itemIndex">Zero-based index, validated against the CURRENT checklist.</param>
-        /// <param name="gloss">The gloss to store. Stamped <c>generated</c> unless it explicitly says otherwise.</param>
-        public SetChecklistItemGlossResult SetChecklistItemGloss(string taskId, int itemIndex, ChecklistItemGloss gloss)
-        {
-            if (!_tasks.TryGetValue(taskId, out var task))
-            {
-                return new SetChecklistItemGlossResult { Success = false, Error = $"Task not found: {taskId}" };
-            }
-
-            if (task.IsQuickTask)
-            {
-                return new SetChecklistItemGlossResult { Success = false, Error = $"Cannot set gloss: task {taskId} is a quick-task (immutable; quick-tasks have no checklist)." };
-            }
-
-            if (gloss == null || !gloss.HasContent)
-            {
-                // An all-blank gloss is stored as absent everywhere else (see AppendChecklistItems),
-                // so accepting one here would let a caller "succeed" at erasing an explanation.
-                return new SetChecklistItemGlossResult { Success = false, Error = "Gloss must carry text in at least one of what/why/without." };
-            }
-
-            // Stamp and copy in one step, BEFORE the lock. The copy matters independently of the
-            // stamp: the caller keeps its own reference, and an object stored in the cache must not
-            // stay aliased to something they can mutate later.
-            //
-            // Defaulting to "generated" is the shared fresh-write rule — this method exists FOR the
-            // backfill agent, and the failure that matters is machine prose passing itself off as a
-            // person's, so an unstamped write is treated as machine-written rather than trusted as
-            // authored. Identical rule at the append and full-replace sites, one implementation.
-            var incoming = gloss.WithFreshWriteProvenance();
-
-            var outcome = GlossWriteOutcome.Written;
-            string itemName = null;
-            string rangeError = null;
-
-            // Range check and authored-gloss check both live INSIDE the mutate lambda, so they read
-            // the very clone that gets persisted. The cost is that a skipped or out-of-range call
-            // still performs one redundant SaveTask of unchanged content. That is deliberate:
-            // hoisting the checks out would mean validating a snapshot taken before
-            // MutateTaskInternal's per-task lock, which is only safe if every other checklist writer
-            // takes _checklistMutationLock — an assumption about code not in front of us. A wasted
-            // identical write is cheaper than a wrong one.
-
-            // Serialize against the other checklist mutators, then broadcast outside the lock.
-            // clone→persist→swap means a persist failure leaves the cached checklist untouched.
-            lock (_checklistMutationLock)
-            {
-                try
-                {
-                    if (MutateTaskInternal(taskId, t =>
-                    {
-                        var checklist = t.GetChecklist();
-
-                        // Validated against the CURRENT list, inside the lock. A checklist that
-                        // shrank while the agent was thinking must not silently redirect the write
-                        // onto whatever item slid into that index.
-                        if (itemIndex < 0 || itemIndex >= checklist.Count)
-                        {
-                            rangeError = $"Invalid item index: {itemIndex}. Checklist has {checklist.Count} items.";
-                            return;
-                        }
-
-                        var item = checklist[itemIndex];
-                        itemName = item.Item;
-
-                        // A human's words are never overwritten. A blank-but-present gloss counts
-                        // as absent, matching how HasContent is treated everywhere else.
-                        var existing = item.Gloss;
-                        if (existing != null && existing.HasContent && !existing.IsGenerated)
-                        {
-                            outcome = GlossWriteOutcome.SkippedAuthoredGlossPresent;
-                            return;
-                        }
-
-                        // The whole mutation. Everything else on this item — Status, Done, Notes,
-                        // CycleCount, AssignedTo, DependsOn, Item — is left exactly as read.
-                        item.Gloss = incoming;
-
-                        t.SetChecklist(checklist);
-
-                        // Deliberately NO RecalculateAutoStatus: a gloss is documentation, not
-                        // progress. Recalculating here would let writing an explanation move a
-                        // card on the lifecycle board.
-                    }) == null)
-                    {
-                        return new SetChecklistItemGlossResult { Success = false, Error = $"Task not found: {taskId}" };
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _host.LogError($"SetChecklistItemGloss: persist failed for {taskId}[{itemIndex}]: {ex.Message}");
-                    return new SetChecklistItemGlossResult { Success = false, Error = $"Failed to persist gloss: {ex.Message}" };
-                }
-            }
-
-            if (rangeError != null)
-            {
-                return new SetChecklistItemGlossResult { Success = false, Error = rangeError };
-            }
-
-            // Only a real write is worth a board refresh; a skip changed nothing to broadcast.
-            if (outcome == GlossWriteOutcome.Written)
-            {
-                BroadcastTaskUpdate();
-            }
-
-            return new SetChecklistItemGlossResult
-            {
-                Success = true,
-                Outcome = outcome,
-                ItemName = itemName,
-            };
         }
 
 
@@ -2333,6 +2025,15 @@ namespace MultiTerminal.MCPServer.Services
         /// - Any items in "coding" or "testing" → "in_progress"
         /// - All items in "done" → "done"
         /// </summary>
+        private static bool HasOutstandingChecklistWork(KanbanTask task)
+        {
+            var implementation = task.GetImplementationChecklist();
+            foreach (var item in implementation)
+                item.NormalizeFromLegacy();
+            return task.GetChecklist().Any(item => item.Status != "done") ||
+                   implementation.Any(item => item.Status != "done");
+        }
+
         private void RecalculateAutoStatus(KanbanTask task)
         {
             if (!task.AutoStatus) return;
@@ -2345,7 +2046,7 @@ namespace MultiTerminal.MCPServer.Services
             bool anyActive = checklist.Any(c => c.Status == "coding" || c.Status == "testing");
 
             string newStatus;
-            if (allDone)
+            if (allDone && !HasOutstandingChecklistWork(task))
                 newStatus = "done";
             else if (anyActive)
                 newStatus = "in_progress";
@@ -2470,7 +2171,7 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Update a task's assignee (without complex stack logic - simple assignment change).
         /// </summary>
-        public UpdateTaskResult UpdateTaskAssignee(string taskId, string assignee)
+        public UpdateTaskResult UpdateTaskAssignee(string taskId, string assignee, string expectedProjectId = null, DateTime? expectedUpdatedAt = null)
         {
             if (!_tasks.ContainsKey(taskId))
             {
@@ -2480,11 +2181,17 @@ namespace MultiTerminal.MCPServer.Services
             // Normalize empty string to null.
             string normalized = string.IsNullOrEmpty(assignee) ? null : assignee;
 
-            // Custom persist: assignee has a targeted column writer, so keep using it rather than a
-            // full-row upsert. The write path still applies clone→persist→swap coherency around it.
-            if (!TryMutateTask(taskId, t => t.Assignee = normalized, _ => _taskDb.UpdateTaskAssignee(taskId, normalized)))
+            // Keep the targeted column write; share its revision timestamp with the cache.
+            if (!TryMutateTask(taskId, t =>
             {
-                return new UpdateTaskResult { Success = false, Error = "Failed to persist assignee change" };
+                if (expectedProjectId != null && (t.ProjectId != expectedProjectId || t.Status != "todo" ||
+                    t.UpdatedAt.ToUniversalTime() != expectedUpdatedAt?.ToUniversalTime()))
+                    throw new InvalidOperationException("Task ownership or state changed. Refresh before assigning it.");
+                t.Assignee = normalized;
+                t.UpdatedAt = NextTaskRevision(t.UpdatedAt);
+            }, t => _taskDb.UpdateTaskAssignee(taskId, normalized, t.UpdatedAt)))
+            {
+                return new UpdateTaskResult { Success = false, Error = "Could not assign the task. Refresh its current status before retrying." };
             }
 
             return new UpdateTaskResult { Success = true };
@@ -2528,27 +2235,12 @@ namespace MultiTerminal.MCPServer.Services
                 item = checklist[itemIndex];
                 previousStatus = item.Status ?? "pending";
 
-                // Validate the transition.
-                //
-                // ⚠️ THIS TABLE EXISTS THREE TIMES (task dc813ddd). Here; in
-                // TaskLifecycleBoardForm.HandleMoveCard, which reimplements the whole transition
-                // rather than calling this method; and as VALID_TRANSITIONS in lifecycle-board.html.
-                // They agree today and ChecklistTransitionRuleCensusTests parses all three and asserts
-                // they still do — because nothing else can. Change one, change all three.
-                // Collapsing the duplication is ticket 12eb1e7c, deliberately NOT done here.
-                //
-                // "done" → "testing" is the REOPEN, and it is the whole point of this ticket. Before it,
-                // done was terminal for EVERYONE — not just for an agent that reached it early, but for
-                // the PM and the Owner too, so an ordinary misclick was as permanent as a deliberate
-                // bypass of the review gate. There was no route back from a status anyone set.
-                // This is a REVERSIBILITY fix, not an authorisation one: it does not change WHO may
-                // close the gate, only whether closing it can be undone.
+                // Validate the transition
                 var validTransitions = new Dictionary<string, string[]>
                 {
                     { "pending", new[] { "coding" } },
                     { "coding", new[] { "testing" } },
-                    { "testing", new[] { "coding", "done" } },
-                    { "done", new[] { "testing" } }
+                    { "testing", new[] { "coding", "done" } }
                 };
 
                 if (!validTransitions.ContainsKey(previousStatus) || !validTransitions[previousStatus].Contains(newStatus))
@@ -2560,16 +2252,8 @@ namespace MultiTerminal.MCPServer.Services
                     };
                 }
 
-                // Notes are mandatory for coding→testing, testing→coding, testing→done, and done→testing.
-                //
-                // The reopen is included deliberately (task dc813ddd). Reopening undoes a recorded pass,
-                // so it is the transition where a reason matters MOST — and because notes are appended
-                // rather than replaced, the requirement is what turns a reopen into an audit entry
-                // instead of a silent reversal. The note lands AFTER the pass it undoes, in order, with
-                // By and At, so the history reads "passed, then reopened because X" rather than losing
-                // the fact that a pass ever happened.
-                if ((previousStatus == "coding" || previousStatus == "testing" || previousStatus == "done")
-                    && string.IsNullOrWhiteSpace(notes))
+                // Notes are mandatory for coding→testing, testing→coding, testing→done
+                if ((previousStatus == "coding" || previousStatus == "testing") && string.IsNullOrWhiteSpace(notes))
                 {
                     return new UpdateChecklistItemResult
                     {
@@ -2850,7 +2534,8 @@ namespace MultiTerminal.MCPServer.Services
         /// Set a task as active, auto-pausing all other active tasks for the same assignee.
         /// Enforces the "only one active task" rule.
         /// </summary>
-        public SetTaskActiveResult SetTaskActive(string taskId, string updatedBy)
+        public SetTaskActiveResult SetTaskActive(string taskId, string updatedBy,
+            string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
@@ -2885,7 +2570,7 @@ namespace MultiTerminal.MCPServer.Services
             try
             {
                 (pausedIds, pausedTitles, oldTaskId, oldWorktreePath) =
-                    ActivateExclusively(taskId, assignee, actingAgent, pauseStamp);
+                    ActivateExclusively(taskId, assignee, actingAgent, pauseStamp, expectedProjectId, expectedAssignee, expectedUpdatedAt);
             }
             catch (Exception ex)
             {
@@ -3057,14 +2742,6 @@ namespace MultiTerminal.MCPServer.Services
                 _host.LogError($"TaskActiveChanged subscribers threw: {ex.Message}");
             }
 
-            // SECONDARY sweep for the gloss backfill (task a455e295). Deliberately not the primary
-            // trigger: the usual order is claim → in_progress → set_active → THEN plan, so at this
-            // moment the checklist is typically still empty and this call finds nothing to do. It
-            // earns its place on the pre-feature backlog — a task planned before the feature existed
-            // gets picked up the next time someone activates it. The checklist-write triggers are
-            // what catch new work.
-            SafeRequestGlossBackfill(taskId, "activation sweep");
-
             return new SetTaskActiveResult
             {
                 Success = true,
@@ -3157,6 +2834,7 @@ namespace MultiTerminal.MCPServer.Services
                 var inverseId = Guid.NewGuid().ToString("N").Substring(0, 8);
                 _taskDb.AddRelationship(inverseId, targetTaskId, sourceTaskId, inverseType, createdBy);
 
+                BroadcastTaskUpdate();
                 return new AddRelationshipResult { Success = true };
             }
             catch (Exception ex)
@@ -3175,6 +2853,7 @@ namespace MultiTerminal.MCPServer.Services
             try
             {
                 _taskDb.RemoveRelationshipsBetween(sourceTaskId, targetTaskId);
+                BroadcastTaskUpdate();
                 return new RemoveRelationshipResult { Success = true };
             }
             catch (Exception ex)
@@ -3557,7 +3236,8 @@ namespace MultiTerminal.MCPServer.Services
         /// side-effects — those stay the caller's post-commit, best-effort concern.
         /// </summary>
         private (List<string> PausedIds, List<string> PausedTitles, string OldTaskId, string OldWorktreePath)
-            ActivateExclusively(string taskId, string assignee, string actingAgent, DateTime pauseStamp)
+            ActivateExclusively(string taskId, string assignee, string actingAgent, DateTime pauseStamp,
+                string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null)
         {
             var pausedIds = new List<string>();
             var pausedTitles = new List<string>();
@@ -3590,6 +3270,16 @@ namespace MultiTerminal.MCPServer.Services
                 lockIds.AddRange(cachedSiblingIds);
                 WithTaskLocks(lockIds, () =>
                 {
+                    if (expectedProjectId != null &&
+                        (!_tasks.TryGetValue(taskId, out var expectedTask) ||
+                         !string.Equals(expectedTask.ProjectId, expectedProjectId, StringComparison.OrdinalIgnoreCase) ||
+                         !string.Equals(expectedTask.Assignee, expectedAssignee, StringComparison.OrdinalIgnoreCase) ||
+                         !expectedUpdatedAt.HasValue || expectedTask.UpdatedAt.ToUniversalTime() != expectedUpdatedAt.Value.ToUniversalTime() ||
+                         expectedTask.SubStatus != "paused" || expectedTask.StaleLevel <= 0))
+                        throw new InvalidOperationException("Task ownership or stale state changed. Refresh before continuing.");
+                    foreach (var id in lockIds)
+                        if (_tasks.TryGetValue(id, out var current) && pauseStamp <= current.UpdatedAt.ToUniversalTime())
+                            pauseStamp = current.UpdatedAt.ToUniversalTime().AddTicks(1);
                     // ONE transaction: pause EXACTLY the C#-discovered siblings (by id) + activate the target.
                     // Throws (rolled back) if the target is gone / not in_progress. Pausing by id removes the
                     // C#-vs-SQLite assignee-collation dependency; every returned id is a subset of
@@ -3601,6 +3291,11 @@ namespace MultiTerminal.MCPServer.Services
                         var activated = curTarget.Clone();
                         activated.SubStatus = "active";
                         activated.PausedAt = null;
+                        activated.UpdatedAt = pauseStamp;
+                        activated.StaleLevel = 0;
+                        activated.FlaggedStaleAt = null;
+                        activated.StaleNotifiedAt = null;
+                        activated.StaleResponse = null;
                         _tasks[taskId] = activated;
                     }
                     foreach (var pid in actuallyPaused)
@@ -3611,6 +3306,7 @@ namespace MultiTerminal.MCPServer.Services
                             var pausedClone = curSib.Clone();
                             pausedClone.SubStatus = "paused";
                             pausedClone.PausedAt = pauseStamp;
+                            pausedClone.UpdatedAt = pauseStamp;
                             _tasks[pid] = pausedClone;
                             pausedTitles.Add(pausedClone.Title);
                         }
@@ -3659,6 +3355,13 @@ namespace MultiTerminal.MCPServer.Services
         /// cache untouched (coherent-fail). The whole cycle runs under the task's per-task write lock
         /// (7c59c004) so concurrent same-task mutators serialize instead of losing each other's writes.
         /// </summary>
+        private static DateTime NextTaskRevision(DateTime previous)
+        {
+            var now = DateTime.UtcNow;
+            var old = previous.ToUniversalTime();
+            return now > old ? now : old.AddTicks(1);
+        }
+
         private KanbanTask MutateTaskInternal(string taskId, Action<KanbanTask> mutate, Action<KanbanTask> persist = null)
         {
             lock (TaskWriteLock(taskId))
@@ -3680,7 +3383,8 @@ namespace MultiTerminal.MCPServer.Services
                 }
                 else
                 {
-                    _taskDb.SaveTask(updated);
+                    updated.UpdatedAt = NextTaskRevision(current.UpdatedAt);
+                    _taskDb.SaveTask(updated, updated.UpdatedAt);
                 }
 
                 _tasks[taskId] = updated;   // swap into cache only after the DB write succeeded
@@ -4014,7 +3718,8 @@ namespace MultiTerminal.MCPServer.Services
         /// <param name="response">Response: 'still_relevant', 'will_close', or 'reprioritize'.</param>
         /// <param name="terminalName">Terminal name responding to the notification.</param>
         /// <returns>Result indicating success or failure.</returns>
-        public RespondStaleResult RespondToStale(string taskId, string response, string terminalName)
+        public RespondStaleResult RespondToStale(string taskId, string response, string terminalName,
+            string expectedProjectId, string expectedAssignee, DateTime? expectedUpdatedAt)
         {
             // 7c59c004 item 3 (1df2a534 NIT: repeated-returns dedup) — the "task not found" result is returned
             // from both the initial cache miss and the defensive post-mutate null check; share one message.
@@ -4023,48 +3728,61 @@ namespace MultiTerminal.MCPServer.Services
             {
                 return new RespondStaleResult { Success = false, Error = notFoundError };
             }
+            if (string.IsNullOrWhiteSpace(expectedProjectId) || !expectedUpdatedAt.HasValue)
+                return new RespondStaleResult { Success = false, Error = "Refresh the scoped task before responding." };
+            if (!new[] { "still_relevant", "will_close", "reprioritize", "close", "continue" }.Contains(response))
+                return new RespondStaleResult { Success = false, Error = "Unsupported stale-task response." };
+            if (task.Status != "in_progress" || task.SubStatus != "paused" || task.StaleLevel <= 0)
+                return new RespondStaleResult { Success = false, Error = "This task no longer has a stale paused assignment." };
 
             var title = task.Title;
 
             try
             {
+                if (response == "continue")
+                {
+                    if (string.IsNullOrWhiteSpace(expectedAssignee))
+                        return new RespondStaleResult { Success = false, Error = "Assign an owner before continuing." };
+                    var activation = SetTaskActive(taskId, expectedAssignee, expectedProjectId, expectedAssignee, expectedUpdatedAt);
+                    if (!activation.Success) return new RespondStaleResult { Success = false, Error = activation.Error };
+                    _host.RecordActivity(new ActivityEvent { Terminal = terminalName, Type = "stale", Action = "responded",
+                        Content = $"Responded to stale task '{title}': continue", RelatedId = taskId });
+                    return new RespondStaleResult { Success = true, Message = "Task activated for its existing owner." };
+                }
+                if (response == "close")
+                {
+                    var completion = UpdateTaskStatus(taskId, "done", expectedProjectId: expectedProjectId,
+                        expectedAssignee: expectedAssignee, expectedUpdatedAt: expectedUpdatedAt);
+                    if (!completion.Success) return new RespondStaleResult { Success = false, Error = completion.Error };
+                    _host.RecordActivity(new ActivityEvent { Terminal = terminalName, Type = "stale", Action = "responded",
+                        Content = $"Responded to stale task '{title}': close", RelatedId = taskId });
+                    return new RespondStaleResult { Success = true, Message = "Task closed." };
+                }
                 // All branches route through the write path (P5 pipeline C) so cache and DB stay coherent.
                 // Pre-P5 this mutated the cached task in place: still_relevant set StaleResponse=response and
                 // left StaleNotifiedAt while ClearStaleTracking actually NULLed both in the DB — a divergence.
-                KanbanTask updated;
-                if (response == "still_relevant")
+                KanbanTask updated = MutateTaskInternal(taskId, t =>
                 {
-                    // Clear the stale flag + reset the timer. Mirror EXACTLY what ClearStaleTracking writes
-                    // (stale_level=0, flagged_stale_at/stale_notified_at/stale_response = NULL) in the clone.
-                    updated = MutateTaskInternal(taskId, t =>
+                    if (!string.Equals(t.ProjectId, expectedProjectId, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(t.Assignee, expectedAssignee, StringComparison.OrdinalIgnoreCase) ||
+                        t.UpdatedAt.ToUniversalTime() != expectedUpdatedAt.Value.ToUniversalTime() ||
+                        t.Status != "in_progress" || t.SubStatus != "paused" || t.StaleLevel <= 0)
+                        throw new InvalidOperationException("Task ownership or stale state changed. Refresh before responding.");
+                    t.StaleResponse = response;
+                    if (response == "still_relevant" || response == "reprioritize")
                     {
                         t.StaleLevel = 0;
                         t.FlaggedStaleAt = null;
                         t.StaleNotifiedAt = null;
-                        t.StaleResponse = null;
-                    }, _ => _taskDb.ClearStaleTracking(taskId));
-                }
-                else if (response == "reprioritize")
-                {
-                    // Move back to todo + clear the stale flag; the default SaveTask persist writes the
-                    // whole row (including stale_response).
-                    updated = MutateTaskInternal(taskId, t =>
+                    }
+                    if (response == "reprioritize")
                     {
                         t.Status = "todo";
+                        t.Assignee = null;
                         t.SubStatus = null;
                         t.PausedAt = null;
-                        t.StaleLevel = 0;
-                        t.FlaggedStaleAt = null;
-                        t.StaleResponse = response;
-                    });
-                }
-                else
-                {
-                    // will_close (and any other free-text response): keep the flag, just record the response
-                    // via RecordStaleResponse (which the clone mirrors into StaleResponse).
-                    updated = MutateTaskInternal(taskId, t => t.StaleResponse = response,
-                        _ => _taskDb.RecordStaleResponse(taskId, response));
-                }
+                    }
+                });
 
                 if (updated == null)
                 {

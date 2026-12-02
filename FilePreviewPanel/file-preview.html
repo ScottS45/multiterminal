@@ -4,6 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>File Preview</title>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-src about:; base-uri 'none'; form-action 'none'">
+    <script>
+        // Set the outer palette before the browser paints. Artifact content lives in the sandbox below.
+        if(new URLSearchParams(location.search).get('theme')==='light')document.documentElement.classList.add('light');
+    </script>
     <style>
         :root {
             --bg-primary: #1e1e1e;
@@ -34,8 +39,10 @@
             color: var(--text-primary);
         }
 
+        body{display:flex;flex-direction:column}
         .container {
-            height: 100%;
+            flex:1;
+            min-height:0;
             display: flex;
             flex-direction: column;
         }
@@ -218,9 +225,42 @@
         .light .syn-function { color: #795e26; }
         .light .syn-tag { color: #800000; }
         .light .syn-attr { color: #ff0000; }
+        #previewControls:not([hidden]){display:flex;gap:5px;align-items:center;flex-wrap:wrap;padding:6px 8px}
+        #previewControls button,#previewTabs button{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:4px;padding:4px 7px;cursor:pointer}
+        #imageNavigation:not([hidden]){display:inline-flex;align-items:center;gap:5px}
+        #imageNavigation button:disabled{opacity:.45;cursor:default}
+        #previewTabs{display:flex;gap:4px;overflow:auto;padding:5px 8px}
+        #previewTabs [aria-pressed=true]{font-weight:bold}
+        #artifactFrame{display:block;flex:1;width:100%;min-height:0;border:0;background:white}
+        .renderedMarkdown{padding:12px;overflow:auto}
+        .renderedMarkdown table{border-collapse:collapse}
+        .renderedMarkdown :is(th,td){border:1px solid currentColor;padding:4px}
+        .renderedMarkdown blockquote{margin:6px 0;padding-left:12px;border-left:2px solid currentColor}
+        .renderedMarkdown a{color:inherit}
+        .renderedMarkdown pre{white-space:pre-wrap}
     </style>
+    <script src="markdown.js"></script>
 </head>
 <body>
+    <nav id="previewTabs" aria-label="Open documents"></nav>
+    <div id="previewControls" hidden>
+        <span id="imageNavigation" role="group" aria-label="Linked images" hidden>
+            <button type="button" data-action="previousImage" aria-label="Previous image" title="Previous image (Left arrow)">←</button>
+            <span id="imagePosition" aria-live="polite"></span>
+            <button type="button" data-action="nextImage" aria-label="Next image" title="Next image (Right arrow)">→</button>
+        </span>
+        <button type="button" id="viewMode">Source</button>
+        <button type="button" data-action="refresh">Refresh</button>
+        <button type="button" data-action="zoomOut" aria-label="Zoom out">−</button>
+        <button type="button" data-action="zoomReset">100%</button>
+        <button type="button" data-action="zoomIn" aria-label="Zoom in">+</button>
+        <button type="button" data-action="copyPath">Copy path</button>
+        <button type="button" data-action="openExternal">Open externally</button>
+        <button type="button" data-action="openFolder">Open folder</button>
+        <button type="button" data-action="dockPreview" hidden>Open docked</button>
+        <button type="button" data-action="maximize">Maximize / restore</button>
+        <button type="button" data-action="close">Close tab</button>
+    </div>
     <div id="container" class="container">
         <div class="welcome">
             <div class="icon">&#128196;</div>
@@ -231,6 +271,28 @@
     <script>
         // ─── State ──────────────────────────────────────────────
         let currentFilePath = null;
+        let currentDocument=null,sourceView=false;
+        const controls=document.getElementById('previewControls');
+        const viewMode=document.getElementById('viewMode');
+        const navigation=document.getElementById('imageNavigation');
+        const previousImage=navigation.querySelector('[data-action="previousImage"]');
+        const nextImage=navigation.querySelector('[data-action="nextImage"]');
+        controls.addEventListener('click',event=>{
+            const action=event.target.dataset.action;
+            if(action)sendToHost({type:action});
+        });
+        document.addEventListener('keydown',event=>{
+            if(navigation.hidden||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;
+            const button=event.key==='ArrowLeft'?previousImage:event.key==='ArrowRight'?nextImage:null;
+            if(!button)return;
+            event.preventDefault();
+            if(!button.disabled)button.click();
+        });
+        viewMode.onclick=()=>{
+            if(!currentDocument)return;
+            sourceView=!sourceView;
+            renderFile(currentDocument.path,currentDocument.content,currentDocument.isBinary);
+        };
 
         // ─── Host Communication ─────────────────────────────────
         function sendToHost(msg) {
@@ -246,7 +308,34 @@
             const ext = fileName.includes('.') ? fileName.split('.').pop().toLowerCase() : '';
             const container = document.getElementById('container');
 
-            if (isBinary && content.startsWith('data:image')) {
+            const documentCanRender=['html','htm','md'].includes(ext)&&!content.startsWith('[Unable to read')&&!content.startsWith('[File too large');
+            controls.hidden=false;
+            viewMode.hidden=!documentCanRender;
+            viewMode.textContent=sourceView?'Rendered':'Source';
+            if(documentCanRender&&!sourceView){
+                container.replaceChildren();
+                if(ext==='md'){
+                    const article=document.createElement('article');
+                    article.className='renderedMarkdown';
+                    article.innerHTML=markdown(content);
+                    for(const link of article.querySelectorAll('[data-open-reference],[data-image-reference]'))
+                        link.replaceWith(document.createTextNode(link.textContent));
+                    article.addEventListener('click',event=>{
+                        if(!event.target.hasAttribute('data-copy-code'))return;
+                        const code=event.target.closest('.markdownCode').querySelector('code').textContent;
+                        if(code)navigator.clipboard.writeText(code).catch(()=>{});
+                    });
+                    container.append(article);
+                }else{
+                    const frame=document.createElement('iframe');
+                    frame.id='artifactFrame';
+                    frame.title=fileName;
+                    frame.setAttribute('sandbox','');
+                    // A restrictive policy is parsed before the untrusted document.
+                    frame.srcdoc="<!doctype html><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">"+content;
+                    container.append(frame);
+                }
+            } else if (isBinary && content.startsWith('data:image')) {
                 // Image preview
                 container.innerHTML = `
                     <div class="header">
@@ -259,7 +348,7 @@
                             <img src="${content}" alt="${escapeHtml(fileName)}">
                         </div>
                     </div>`;
-            } else if (content.startsWith('[')) {
+            } else if (content.startsWith('[Use Open externally')||content.startsWith('[Unable to read')||content.startsWith('[File too large')||content.startsWith('[Image too large')) {
                 // Error/info message (e.g., "[File too large]")
                 container.innerHTML = `
                     <div class="header">
@@ -420,7 +509,7 @@
 
         // ─── Theme ──────────────────────────────────────────────
         function applyTheme(isDark) {
-            document.body.classList.toggle('light', !isDark);
+            document.documentElement.classList.toggle('light', !isDark);
         }
 
         // ─── Message Handler ────────────────────────────────────
@@ -438,9 +527,34 @@
                 case 'theme':
                     applyTheme(data === 'dark');
                     break;
+                case 'popup':
+                    controls.querySelector('[data-action="dockPreview"]').hidden=data!=='true';
+                    break;
+                case 'tabs': {
+                    const tabs=JSON.parse(data);
+                    document.getElementById('previewTabs').replaceChildren(...tabs.titles.map((title,index)=>{
+                        const button=document.createElement('button');
+                        button.type='button';
+                        button.textContent=title;
+                        button.setAttribute('aria-pressed',String(index===tabs.active));
+                        button.onclick=()=>sendToHost({type:'select',index});
+                        return button;
+                    }));
+                    break;
+                }
+                case 'images': {
+                    const {index,count}=JSON.parse(data);
+                    navigation.hidden=index<0||count<2;
+                    previousImage.disabled=index<=0;
+                    nextImage.disabled=index>=count-1;
+                    document.getElementById('imagePosition').textContent=navigation.hidden?'':`${index+1} of ${count}`;
+                    break;
+                }
                 case 'fileContent': {
                     try {
                         const fileData = JSON.parse(data);
+                        if(currentFilePath!==fileData.path)sourceView=false;
+                        currentDocument=fileData;
                         renderFile(fileData.path, fileData.content, fileData.isBinary);
                     } catch (err) {
                         console.error('fileContent parse error:', err, 'data preview:', data.substring(0, 200));
@@ -455,7 +569,13 @@
                 case 'loading':
                     showLoading(data);
                     break;
+                case 'parked':
+                    currentDocument=null;
+                    document.getElementById('container').replaceChildren();
+                    break;
                 case 'welcome':
+                    controls.hidden=true;
+                    currentDocument=null;
                     showWelcome();
                     break;
                 case 'fontSize':

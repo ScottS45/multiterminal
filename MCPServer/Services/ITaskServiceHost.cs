@@ -32,19 +32,6 @@ namespace MultiTerminal.MCPServer.Services
         void LogInfo(string message);
         void LogTrace(string message);
 
-        /// <summary>
-        /// Consider spawning a background agent to write the missing plain-language gloss on
-        /// <paramref name="taskId"/>'s checklist (task a455e295).
-        /// <para>Called AFTER a checklist write has committed and OUTSIDE its lock. Implementations
-        /// must return immediately and must never throw: the backfill is documentation, and a
-        /// failure to explain a step must not fail, delay, or roll back the write that triggered
-        /// it. Throttling and the on/off switch live behind this call, so callers just announce
-        /// that the checklist changed and let the implementation decide.</para>
-        /// </summary>
-        /// <param name="taskId">The task whose checklist just changed.</param>
-        /// <param name="reason">Short trigger description for the log, e.g. "checklist write".</param>
-        void RequestGlossBackfill(string taskId, string reason);
-
         // ── Event raisers — the Task* events STAY declared on the broker so subscribers (MainForm,
         //    panels, HUD) are untouched; TaskService raises them through these wrappers, which call the
         //    broker's private resilient RaiseSafe dispatch (1df2a534). ──────────────────────────────
@@ -80,13 +67,7 @@ namespace MultiTerminal.MCPServer.Services
         MultiTerminal.Services.WorktreeMergeService Merge { get; }
         object TaskWorktreeLock(string taskId);
         WorktreePruningEventArgs FireWorktreePruning(string taskId, string worktreePath, string repoRoot, string agentName);
-        /// <summary>
-        /// Runs the post-prune auto-merge and fires WorktreeReady. Returns what the
-        /// merge did so the caller can report it (task b88e7017) — this used to
-        /// return void, which is how a refused merge stayed invisible to
-        /// <c>update_task_status</c> for seven weeks.
-        /// </summary>
-        TaskDoneMergeOutcome PerformPostPruneMergeAndFireReady(string taskId, KanbanTask task, string projectPath, string worktreePath);
+        void PerformPostPruneMergeAndFireReady(string taskId, KanbanTask task, string projectPath, string worktreePath);
         bool CommitAndIntegrateHelpers(KanbanTask task, string repoRoot, out List<string> integratedBranches);
 
         // ── DI-set collaborators (assigned on the broker after construction by MainForm wire-up). Task

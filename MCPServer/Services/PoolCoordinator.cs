@@ -44,7 +44,7 @@ namespace MultiTerminal.MCPServer.Services
         public PoolCoordinator(string poolDir = null)
         {
             _poolDir = poolDir ?? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                global::MultiTerminal.Services.CodexEdition.StateRoot,
                 ".claude", "pool");
             _stateFile = Path.Combine(_poolDir, "state.jsonl");
             _activeFiles = new ConcurrentDictionary<string, FileOwnership>();

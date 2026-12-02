@@ -1,8 +1,8 @@
 # MultiTerminal Codex Edition changelog
 
-This changelog records changes in the maintained Codex Edition of [John Hickey's MultiTerminal](https://github.com/ClarionLive/multiterminal). The application update is pending publication on this fork. The upstream reference for this integration is [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1), commit [`70549b8`](https://github.com/ClarionLive/multiterminal/commit/70549b896b91d11a0f79f094c310b911ca953651). See the [README](README.md) for an overview.
+This changelog records changes in the maintained Codex Edition of [John Hickey's MultiTerminal](https://github.com/ClarionLive/multiterminal). The Codex Edition source is available on this fork. The upstream reference for this integration is [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1), commit [`70549b8`](https://github.com/ClarionLive/multiterminal/commit/70549b896b91d11a0f79f094c310b911ca953651). See the [README](README.md) for an overview.
 
-## Unreleased Codex Edition
+## Codex Edition source publication
 
 ### December 1, 2026
 

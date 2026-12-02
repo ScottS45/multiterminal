@@ -41,8 +41,7 @@ namespace MultiTerminal.API.Controllers
         /// POST /api/projects — Create a new project.
         /// Body: { name (required), path (required), description, teamLead, defaultTerminal,
         ///         projectType, currentVersion, createdBy }
-        /// Returns: { projectId, name, path } on success, 409 when the folder already holds a project
-        /// (.claude/project.json or a database row; the detail names its id), 400 on missing required.
+        /// Returns: { projectId, name, path } on success, 400 on duplicate path / missing required.
         /// Same shared creation path as the UI "New Project" dialog (MessageBroker.CreateProject).
         /// </summary>
         [HttpPost]
@@ -74,10 +73,6 @@ namespace MultiTerminal.API.Controllers
                 projectType: request.ProjectType,
                 currentVersion: request.CurrentVersion);
 
-            // An occupied folder is a conflict, not a malformed request (task 9f95ab0c). The detail
-            // names the existing id (or says the project.json is unreadable); nothing is reused or overwritten.
-            if (!result.Success && result.FolderOccupied)
-                return Problem(detail: result.Error, statusCode: 409);
             if (!result.Success)
                 return Problem(detail: result.Error ?? "Failed to create project", statusCode: 400);
 
@@ -118,50 +113,15 @@ namespace MultiTerminal.API.Controllers
             var updated = new List<string>();
             var rejected = new List<string>();
 
-            bool claudeProfileWritten = false;
             foreach (var kvp in request.Fields)
             {
                 if (_projectDb.UpdateProjectField(projectId, kvp.Key, kvp.Value))
-                {
                     updated.Add(kvp.Key);
-                    claudeProfileWritten |= IsClaudeProfileField(kvp.Key);
-                }
                 else
-                {
                     rejected.Add(kvp.Key);
-                }
             }
-
-            // The database row is the authority and is already written. Bring the project.json copy
-            // along so it does not go stale (ticket c8ee0eec); a failure is logged and never fails the
-            // request, because the edit DID happen.
-            if (claudeProfileWritten)
-                SyncProjectJsonClaudeProfile(projectId);
 
             return Ok(new { updated, rejected });
-        }
-
-        private static bool IsClaudeProfileField(string field) =>
-            string.Equals(field, "claudeProfile", System.StringComparison.OrdinalIgnoreCase)
-            || string.Equals(field, "claude_profile", System.StringComparison.OrdinalIgnoreCase);
-
-        private void SyncProjectJsonClaudeProfile(string projectId)
-        {
-            try
-            {
-                var row = _projectDb.GetRichProject(projectId);
-                var projectService = _broker?.ProjectService;
-                if (row == null || projectService == null)
-                    return;
-
-                string staleReason = projectService.SyncProjectJsonClaudeProfile(row.Path, row.Id, row.ClaudeProfile);
-                if (staleReason != null)
-                    _broker.DebugLogService?.Warning("ProjectContextController", $"Project '{row.Name}' ({row.Id}): the Claude profile was saved in the database, but its project.json copy is stale: {staleReason}.");
-            }
-            catch (System.Exception ex)
-            {
-                _broker?.DebugLogService?.Warning("ProjectContextController", $"Project {projectId}: the Claude profile was saved in the database, but syncing its project.json copy failed: {ex.Message}");
-            }
         }
 
         /// <summary>

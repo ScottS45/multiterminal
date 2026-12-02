@@ -42,7 +42,6 @@ namespace MultiTerminal.Controls
         private string _pendingGatewayProfile;
         private string _pendingTaskWorktreePath;
         private string _pendingLaunchNonce;
-        private Models.ClaudeProfile _pendingClaudeProfile;
         private TerminalTheme _pendingTheme = TerminalTheme.Dark;
         private string _terminalTitle = "PowerShell";
         private DebugLogService _debugLogService;
@@ -68,6 +67,35 @@ namespace MultiTerminal.Controls
         }
 
         /// <summary>
+        /// Normalizes raw terminal output for robust phrase matching: strips ANSI escapes,
+        /// folds every non-alphanumeric character (box-drawing borders, punctuation, newlines
+        /// from TUI wrapping) to a single space, lowercases, and collapses runs of spaces.
+        /// This lets a plain substring match survive the colored, box-wrapped rendering of the
+        /// dev-channel warning, which previously broke literal Contains() checks.
+        /// </summary>
+        private static string NormalizeForMatch(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            string noAnsi = AnsiEscapeRegex.Replace(s, string.Empty);
+            var sb = new StringBuilder(noAnsi.Length);
+            foreach (char c in noAnsi)
+            {
+                sb.Append(char.IsLetterOrDigit(c) ? char.ToLowerInvariant(c) : ' ');
+            }
+            return Regex.Replace(sb.ToString(), " +", " ");
+        }
+
+        /// <summary>
+        /// Escapes control bytes so a raw buffer can be written to a single trace line.
+        /// Used for the one-time dev-channel ground-truth dump.
+        /// </summary>
+        private static string EscapeForLog(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            return s.Replace("\x1B", "\\x1b").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+        }
+
+        /// <summary>
         /// Event fired when the terminal process exits.
         /// </summary>
         public event EventHandler ProcessExited;
@@ -88,11 +116,6 @@ namespace MultiTerminal.Controls
         public event EventHandler<TerminalContextMenuEventArgs> ContextMenuRequested;
 
         /// <summary>
-        /// Event fired when Esc is pressed while the context menu is open; the owner closes the menu.
-        /// </summary>
-        public event EventHandler ContextMenuDismissRequested;
-
-        /// <summary>
         /// Event fired when the terminal is clicked.
         /// </summary>
         public event EventHandler TerminalClicked;
@@ -101,15 +124,6 @@ namespace MultiTerminal.Controls
         /// Event fired when the terminal is fully initialized and ready.
         /// </summary>
         public event EventHandler Ready;
-
-        /// <summary>
-        /// Event fired when a start was refused over its Claude profile (ticket c8ee0eec): no process
-        /// exists and <see cref="Ready"/> is not raised. The owner returns the pane to its start screen
-        /// and releases whatever it registered for the launch. Raised after the refusal has been shown,
-        /// and posted to the message loop, so a caller still inside its own start sequence finishes
-        /// first. NOT raised for any other start failure.
-        /// </summary>
-        public event EventHandler StartFailed;
 
         /// <summary>
         /// Event fired when the WebView2/xterm.js renderer is initialized (before shell starts).
@@ -164,7 +178,6 @@ namespace MultiTerminal.Controls
             _renderer.CtrlEnterKeyPressed += OnRendererCtrlEnterKeyPressed;
             _renderer.AltVKeyPressed += OnRendererAltVKeyPressed;
             _renderer.ContextMenuRequested += OnRendererContextMenuRequested;
-            _renderer.ContextMenuDismissRequested += OnRendererContextMenuDismissRequested;
             _renderer.TerminalClicked += OnRendererTerminalClicked;
 
             Controls.Add(_renderer);
@@ -187,7 +200,7 @@ namespace MultiTerminal.Controls
             if (_pendingStart)
             {
                 _pendingStart = false;
-                DoStart(_pendingWorkingDir, _pendingDocId, _pendingTerminalName, _pendingAutoRunCommand, _pendingSpawnerName, _pendingProjectId, _pendingIsTeamLead, _pendingGatewayProfile, _pendingTaskWorktreePath, _pendingLaunchNonce, _pendingClaudeProfile);
+                DoStart(_pendingWorkingDir, _pendingDocId, _pendingTerminalName, _pendingAutoRunCommand, _pendingSpawnerName, _pendingProjectId, _pendingIsTeamLead, _pendingGatewayProfile, _pendingTaskWorktreePath, _pendingLaunchNonce);
             }
         }
 
@@ -200,8 +213,7 @@ namespace MultiTerminal.Controls
         /// <param name="autoRunCommand">Command to run automatically after shell starts (e.g., "claude -r session_id")</param>
         /// <param name="projectId">Project ID for context injection (sets MULTITERMINAL_PROJECT_ID env var)</param>
         /// <param name="isTeamLead">Whether this terminal is a team lead (sets MULTITERMINAL_TEAM_LEAD env var)</param>
-        /// <param name="claudeProfile">The resolved Claude Code config profile for this launch (ticket c8ee0eec). Null means Default.</param>
-        public void Start(string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null)
+        public void Start(string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null)
         {
             if (_terminal != null && _terminal.IsRunning)
             {
@@ -211,7 +223,7 @@ namespace MultiTerminal.Controls
             // If renderer is initialized, start immediately
             if (_renderer.IsInitialized)
             {
-                DoStart(workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce, claudeProfile);
+                DoStart(workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce);
             }
             else
             {
@@ -227,7 +239,6 @@ namespace MultiTerminal.Controls
                 _pendingGatewayProfile = gatewayProfile;
                 _pendingTaskWorktreePath = taskWorktreePath;
                 _pendingLaunchNonce = launchNonce;
-                _pendingClaudeProfile = claudeProfile;
             }
         }
 
@@ -236,11 +247,13 @@ namespace MultiTerminal.Controls
             FontSizeChanged?.Invoke(this, e);
         }
 
-        private void DoStart(string workingDirectory, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null)
+        private void DoStart(string workingDirectory, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null)
         {
-            // Reset Claude Code detection so the event fires again for this new session. Only a pane
-            // whose launch command starts Claude is armed now; a plain shell arms when `claude` is typed.
-            _startupDetector.Reset(ClaudeStartupDetector.IsClaudeLaunchLine(autoRunCommand));
+            // Reset Claude Code detection so the event fires again for this new session
+            _claudeCodeDetectedThisSession = false;
+            _devChannelWarningHandled = false;
+            _rawBufferDumped = false;
+            _outputBuffer.Clear();
 
             // Use size from renderer. Trust xterm.js as the source of truth — the post-fit
             // `ready` message has already populated VisibleCols/VisibleRows by the time
@@ -257,54 +270,26 @@ namespace MultiTerminal.Controls
             _renderer.SetTheme(_pendingTheme);
 
             // Create and start terminal
-            _terminal = new ConPtyTerminal { DebugLogService = _debugLogService, QuietStart = QuietStart };
+            _terminal = new ConPtyTerminal { DebugLogService = _debugLogService };
             _terminal.DataReceived += OnTerminalDataReceived;
             _terminal.ProcessExited += OnTerminalProcessExited;
 
             try
             {
-                _terminal.Start(_cols, _rows, null, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce, claudeProfile);
+                _terminal.Start(_cols, _rows, null, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce);
             }
             catch (Exception ex)
             {
-                var failure = TerminalStartFailure.Describe(ex);
-                if (failure.IsClaudeProfileRefusal)
-                {
-                    // Nothing was started. Drop the half-built terminal so it cannot be written to.
-                    try { Stop(); }
-                    catch (Exception stopEx) { _debugLogService?.Error("TerminalControl", $"Cleanup after a refused start failed: {stopEx.Message}"); }
-                }
-
-                MessageBox.Show(failure.Message, failure.Title, MessageBoxButtons.OK, failure.IsClaudeProfileRefusal ? MessageBoxIcon.Warning : MessageBoxIcon.Error);
-
-                if (!failure.RaisesReady)
-                {
-                    // Posted, not raised inline: DoStart can run inside the owner's own StartTerminal,
-                    // which must finish before the pane is taken back to its start screen.
-                    if (IsHandleCreated && !IsDisposed)
-                        BeginInvoke(new Action(() => StartFailed?.Invoke(this, EventArgs.Empty)));
-                    else
-                        StartFailed?.Invoke(this, EventArgs.Empty);
-                    return;
-                }
+                MessageBox.Show(
+                    "Failed to start terminal: " + ex.Message + "\r\n\r\n" +
+                    "Make sure you're running Windows 10 version 1809 or later.",
+                    "Terminal Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
             }
 
-            if (IsInActiveDocument())
-                _renderer.Focus();
+            _renderer.Focus();
             Ready?.Invoke(this, EventArgs.Empty);
-        }
-
-        /// <summary>
-        /// Whether this terminal's pane is the dock panel's active document, decided when the start runs
-        /// (task 2be35d18). A new pane's start is deferred until its WebView2 is ready, about a second
-        /// later; focusing it unconditionally then moved the cursor out of whatever pane the Owner was
-        /// typing in by that time. A terminal outside a dock panel (the Oracle window) always focuses.
-        /// </summary>
-        private bool IsInActiveDocument()
-        {
-            var content = FindForm() as WeifenLuo.WinFormsUI.Docking.DockContent;
-            var dockPanel = content?.DockPanel;
-            return dockPanel == null || dockPanel.ActiveDocument == content;
         }
 
         /// <summary>
@@ -338,30 +323,18 @@ namespace MultiTerminal.Controls
         }
 
         /// <summary>
-        /// Pastes the clipboard through xterm.js (bracketed paste) — the same path as Ctrl+V and
-        /// right-click. Use this, not <see cref="Write(string)"/>, for a user paste (GH #24).
+        /// Maximum chunk size in bytes for message chunking.
+        /// Set to 500 bytes to prevent PowerShell's bracketed paste mode from triggering.
+        /// PowerShell enters paste mode at ~500-600 characters, causing messages to wait for user confirmation.
         /// </summary>
-        public void PasteFromClipboard()
-        {
-            _renderer?.PasteFromClipboard();
-        }
-
-        /// <summary>
-        /// Tells the renderer the context menu is open/closed so Esc dismisses it without reaching
-        /// the app.
-        /// </summary>
-        public void SetContextMenuOpen(bool open)
-        {
-            _renderer?.SetContextMenuOpen(open);
-        }
+        private const int MaxChunkSize = 500;
 
         /// <summary>
         /// Injects text input into the terminal and submits it.
         /// Uses xterm.js JavaScript injection for the Enter key to work with apps
         /// like Claude Code that detect programmatic input differently.
         /// Returns a Task that completes when the Enter key has been acknowledged by JS.
-        /// Large messages (>500 bytes) are chunked with markers to prevent PowerShell paste mode,
-        /// except a slash command, which is one submission cut to 500 bytes (see <see cref="InjectionChunking"/>).
+        /// Large messages (>500 bytes) are automatically chunked with markers to prevent PowerShell paste mode.
         /// </summary>
         /// <param name="text">The text to inject.</param>
         /// <returns>A Task that completes when injection is finished. Returns true if successful.</returns>
@@ -375,21 +348,17 @@ namespace MultiTerminal.Controls
                 return false;
             }
 
-            List<string> submissions = InjectionChunking.Plan(text, out int? truncatedFromBytes);
-            if (truncatedFromBytes is int originalBytes)
+            // Check if chunking is needed
+            var textBytes = Encoding.UTF8.GetByteCount(text);
+            if (textBytes > MaxChunkSize)
             {
-                _debugLogService?.Warning("TerminalControl",
-                    $"InjectInputAsync: slash command of {originalBytes} bytes cut to {InjectionChunking.MaxChunkBytes} and sent as one submission (a chunked command would not run)");
+                LogTrace($"InjectInputAsync: using chunked mode ({textBytes} bytes)");
+                return await InjectChunkedInputAsync(text);
             }
 
-            if (submissions.Count == 1)
-            {
-                LogTrace("InjectInputAsync: using single mode");
-                return await InjectSingleInputAsync(submissions[0]);
-            }
-
-            LogTrace($"InjectInputAsync: using chunked mode ({Encoding.UTF8.GetByteCount(text)} bytes into {submissions.Count} chunks)");
-            return await InjectChunkedInputAsync(submissions);
+            // Single message - inject directly
+            LogTrace("InjectInputAsync: using single mode");
+            return await InjectSingleInputAsync(text);
         }
 
         /// <summary>
@@ -505,16 +474,22 @@ namespace MultiTerminal.Controls
         }
 
         /// <summary>
-        /// Injects large text already split by <see cref="InjectionChunking.Plan"/>.
-        /// Each chunk (carrying its [n/total] prefix) is sent as a separate message.
+        /// Injects large text by splitting into chunks with markers.
+        /// Each chunk is sent as a separate message with [n/total] prefix.
         /// </summary>
-        private async Task<bool> InjectChunkedInputAsync(List<string> chunks)
+        private async Task<bool> InjectChunkedInputAsync(string text)
         {
+            var chunks = SplitIntoChunks(text, MaxChunkSize);
             var totalChunks = chunks.Count;
+
+            LogTrace($"Chunking message: {Encoding.UTF8.GetByteCount(text)} bytes into {totalChunks} chunks");
 
             for (int i = 0; i < totalChunks; i++)
             {
-                var success = await InjectSingleInputAsync(chunks[i]);
+                var chunkMarker = $"[{i + 1}/{totalChunks}] ";
+                var chunkText = chunkMarker + chunks[i];
+
+                var success = await InjectSingleInputAsync(chunkText);
                 if (!success)
                 {
                     LogTrace($"Chunk {i + 1}/{totalChunks} failed to inject");
@@ -532,11 +507,86 @@ namespace MultiTerminal.Controls
         }
 
         /// <summary>
+        /// Splits text into chunks at word boundaries where possible.
+        /// </summary>
+        /// <param name="text">Text to split.</param>
+        /// <param name="maxChunkBytes">Maximum bytes per chunk (excluding chunk marker).</param>
+        /// <returns>List of text chunks.</returns>
+        private static List<string> SplitIntoChunks(string text, int maxChunkBytes)
+        {
+            var chunks = new List<string>();
+
+            // Reserve space for chunk marker like "[99/99] " (9 bytes max)
+            var effectiveMaxBytes = maxChunkBytes - 10;
+
+            var remaining = text;
+            while (!string.IsNullOrEmpty(remaining))
+            {
+                var chunk = GetChunkAtWordBoundary(remaining, effectiveMaxBytes);
+                chunks.Add(chunk);
+                remaining = remaining.Substring(chunk.Length).TrimStart();
+            }
+
+            return chunks;
+        }
+
+        /// <summary>
+        /// Gets a chunk from the start of text, breaking at word boundary if possible.
+        /// </summary>
+        private static string GetChunkAtWordBoundary(string text, int maxBytes)
+        {
+            // If text fits, return it all
+            if (Encoding.UTF8.GetByteCount(text) <= maxBytes)
+            {
+                return text;
+            }
+
+            // Find the longest substring that fits
+            int low = 0;
+            int high = text.Length;
+            int bestFit = 0;
+
+            while (low <= high)
+            {
+                int mid = (low + high) / 2;
+                if (Encoding.UTF8.GetByteCount(text.Substring(0, mid)) <= maxBytes)
+                {
+                    bestFit = mid;
+                    low = mid + 1;
+                }
+                else
+                {
+                    high = mid - 1;
+                }
+            }
+
+            if (bestFit == 0) bestFit = 1; // At minimum take one character
+
+            // Try to break at word boundary (look back for space/newline)
+            var candidate = text.Substring(0, bestFit);
+            var lastSpace = candidate.LastIndexOfAny(new[] { ' ', '\n', '\r', '\t' });
+
+            // Only use word boundary if it's reasonably close (within 20% of max)
+            if (lastSpace > bestFit * 0.8)
+            {
+                return text.Substring(0, lastSpace);
+            }
+
+            return candidate;
+        }
+
+        /// <summary>
         /// Injects text input into the terminal and submits it (fire-and-forget version).
         /// For backward compatibility - prefer InjectInputAsync for new code.
         /// </summary>
         /// <param name="text">The text to inject.</param>
         /// <returns>True for backward compatibility (actual result is discarded).</returns>
+        public bool InjectInput(string text)
+        {
+            _ = InjectInputAsync(text);
+            return true;
+        }
+
         /// <summary>
         /// Sends Ctrl+C to interrupt the current process.
         /// </summary>
@@ -564,48 +614,8 @@ namespace MultiTerminal.Controls
                 _terminal.Write(data);
             }
 
-            if (CountsAsUserInput(data))
-            {
-                LastUserInputUtc = DateTime.UtcNow;
-            }
-
             // Buffer input characters to detect slash commands
             BufferInputForSlashDetection(data);
-
-            try
-            {
-                for (int n = _promptSubmit.Feed(data); n > 0; n--)
-                    PromptSubmitted?.Invoke(this, EventArgs.Empty);
-            }
-            catch (Exception ex)
-            {
-                _debugLogService?.Error("TerminalControl", $"PromptSubmitted handler error: {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// Whether <paramref name="data"/> could put text in the input line: anything but a terminal
-        /// report (<see cref="IsTerminalReport"/>) or a lone carriage return. A lone Enter submits what is
-        /// already there; on an empty line it does nothing. Excluding it is what lets MT's own injected
-        /// Enters (the /compact's, the continue prompt's) pass without a timing window, while a single
-        /// typed character still counts (pipeline runs 3-4).
-        /// </summary>
-        internal static bool CountsAsUserInput(byte[] data)
-        {
-            if (data == null || data.Length == 0) return false;
-            if (data.Length == 1 && data[0] == 0x0D) return false;
-            return !IsTerminalReport(data);
-        }
-
-        /// <summary>
-        /// True for data xterm.js sends on its own rather than for a key or a paste: focus reports
-        /// (ESC [ I, ESC [ O) and mouse reports (ESC [ &lt;, ESC [ M).
-        /// </summary>
-        internal static bool IsTerminalReport(byte[] data)
-        {
-            if (data.Length < 3 || data[0] != 0x1B || data[1] != (byte)'[') return false;
-            byte kind = data[2];
-            return (data.Length == 3 && (kind == (byte)'I' || kind == (byte)'O')) || kind == (byte)'<' || kind == (byte)'M';
         }
 
         /// <summary>
@@ -613,22 +623,22 @@ namespace MultiTerminal.Controls
         /// </summary>
         public event EventHandler ClaudeCodeDetected;
 
-        private readonly ClaudeStartupDetector _startupDetector = new ClaudeStartupDetector();
+        private bool _claudeCodeDetectedThisSession = false;
+        private bool _devChannelWarningHandled = false;
+        private bool _rawBufferDumped = false;
+        private StringBuilder _outputBuffer = new StringBuilder();
+
+        // Matches ANSI/VT escape sequences (CSI, OSC, and single-char escapes) so detection
+        // works against the visible text, not the styled byte stream. Claude Code draws the
+        // dev-channel warning as a colored TUI box, so the raw buffer is full of escapes that
+        // split phrases like "Loading development channels" across non-printing bytes.
+        private static readonly Regex AnsiEscapeRegex =
+            new Regex(@"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))", RegexOptions.Compiled);
 
         // Slash command interception: buffer user input to detect commands like /clear
         private readonly StringBuilder _inputLineBuffer = new StringBuilder();
         private bool _inEscapeSequence; // true immediately after ESC, before we know the sequence type
         private bool _inCsiSequence;    // true inside a CSI sequence (ESC[ ... final_byte)
-
-        // Separate from _inputLineBuffer on purpose (task 3d51315b): that buffer is for slash-command
-        // matching and is cleared by every escape sequence (an arrow key, a bracketed paste's own
-        // markers) and past 200 characters, so it reads empty for a pasted or long reply.
-        private readonly PromptSubmitDetector _promptSubmit = new PromptSubmitDetector();
-
-        /// <summary>
-        /// The person submitted a prompt (task 3d51315b); the rules are <see cref="PromptSubmitDetector"/>'s.
-        /// </summary>
-        public event EventHandler PromptSubmitted;
 
         /// <summary>
         /// Buffers user input characters and checks for slash commands on Enter.
@@ -668,9 +678,6 @@ namespace MultiTerminal.Controls
                         string line = _inputLineBuffer.ToString().Trim();
                         _inputLineBuffer.Clear();
 
-                        string disarmLog = _startupDetector.NotifyLineSubmitted(line);
-                        if (disarmLog != null) LogTrace(disarmLog);
-
                         if (line.Equals("/clear", StringComparison.OrdinalIgnoreCase))
                         {
                             OnSlashClearDetected();
@@ -704,82 +711,6 @@ namespace MultiTerminal.Controls
                 _debugLogService?.Error("TerminalControl", $"Input buffer error: {ex.Message}");
             }
         }
-
-        /// <summary>
-        /// Quiet start for the NEXT <see cref="Start"/> and for /clear in this session (GitHub #34, task
-        /// e0fa9d90). Set by TerminalDocument.StartTerminal from <see cref="TerminalRoles.IsQuietStart"/>
-        /// before every launch, so a reused pane never keeps a previous project's value.
-        /// </summary>
-        public bool QuietStart { get; set; }
-
-        private readonly CompactContinueGate _compactContinueGate = new CompactContinueGate();
-
-        /// <summary>
-        /// Marks this pane's next compaction as agent-requested, so it is followed by a continue prompt
-        /// (ticket c0ebcfd4). Called when MT submits a <c>compact_my_context</c> request.
-        /// </summary>
-        public void ArmCompactContinue()
-        {
-            CompactArmedUtc = DateTime.UtcNow;
-            _compactContinueGate.Arm(CompactArmedUtc.Value);
-            LogTrace("compact-continue armed");
-        }
-
-        /// <summary>Withdraws the request because its /compact submission failed.</summary>
-        public void DisarmCompactContinue()
-        {
-            _compactContinueGate.Disarm();
-            LogTrace("compact-continue disarmed (the /compact submission failed)");
-        }
-
-        /// <summary>
-        /// When the latest continue request was armed, just before its <c>/compact</c> was injected, or
-        /// null. Keystrokes after it mean someone is using the input line, which accepts typing during
-        /// the compaction. The injected Enter is a lone carriage return, which
-        /// <see cref="CountsAsUserInput"/> excludes, so no timing window is needed to step over it.
-        /// </summary>
-        public DateTime? CompactArmedUtc { get; private set; }
-
-        /// <summary>
-        /// True while MT's record of the input line holds characters someone typed since the last
-        /// Enter, Esc or Ctrl+C (<see cref="BufferInputForSlashDetection"/>). A heuristic: it does not
-        /// see Ctrl+U or a recalled history entry. UI thread.
-        /// </summary>
-        public bool InputLineHasTypedText => _inputLineBuffer.Length > 0;
-
-        /// <summary>The plugin's PreCompact hook reported a compaction starting in this pane.</summary>
-        public void NoteCompactionStarting(bool manual) => _compactContinueGate.NoteCompactionStarting(manual);
-
-        /// <summary>
-        /// True once per <see cref="ArmCompactContinue"/>, within <see cref="CompactContinueGate.Expiry"/>,
-        /// after a manual compaction. False for a compaction nobody asked MT to follow up.
-        /// </summary>
-        public bool TryConsumeCompactContinue() => _compactContinueGate.TryConsume(DateTime.UtcNow);
-
-        /// <summary>
-        /// When a person last typed into this pane (any keyboard data from xterm.js, pastes and arrow
-        /// keys included, except focus and mouse reports), or null. Text MT types through
-        /// <see cref="TypeInput"/> and the Enter of <see cref="SendEnterAsync"/> also arrive this way, so a
-        /// caller must read it relative to its own typing; a prompt whose typing outlasts
-        /// <see cref="TypeAndSubmitAsync"/>'s estimate reads as later input.
-        /// </summary>
-        public DateTime? LastUserInputUtc { get; private set; }
-
-        /// <summary>
-        /// Types <paramref name="text"/> and Enter through xterm.js's typing queue, the same path the
-        /// post-/clear "initializing..." uses, and waits for the typing to finish.
-        /// </summary>
-        public async Task TypeAndSubmitAsync(string text, int charDelayMs = 20)
-        {
-            TypeInput(text, "cr", charDelayMs);
-
-            // TypeInput is fire-and-forget; wait until the queue has typed it, so a caller timing
-            // what follows starts from the Enter, not from the first character.
-            await Task.Delay((text.Length * charDelayMs) + 500);
-        }
-
-        /// <summary>True while the pane has a running process and a live renderer.</summary>
-        public bool IsLiveForInjection => !_isDisposed && _terminal != null && _terminal.IsRunning && IsRendererReady;
 
         // Dedupe window so the hook-driven path and the keystroke fallback can't both
         // inject "initializing..." for a single /clear (task be599e08).
@@ -862,14 +793,6 @@ namespace MultiTerminal.Controls
                 return;
             }
 
-            // Quiet start (GitHub #34): the session/lineage flush above still runs, but nothing is typed.
-            // The SessionStart hook does not ask for session-start in a quiet terminal either.
-            if (QuietStart)
-            {
-                LogTrace("/clear injection skipped: quiet start");
-                return;
-            }
-
             LogTrace($"Injecting '{text}' after /clear to trigger session-start (renderer ready after {waitedMs}ms)");
             TypeInput(text, "cr", 20);
         }
@@ -949,25 +872,83 @@ namespace MultiTerminal.Controls
 
             _renderer?.WriteToTerminal(data);
 
-            // Startup detection (the Claude Code banner) scans the
-            // ACCUMULATED output buffer, NOT the current chunk: ConPTY delivers output in ~16ms
-            // batches (ConPtyTerminal.FlushOutputQueue), so a multi-line TUI box routinely
-            // straddles two chunks. Matching rules, buffer bounds and when detection stops all
-            // live in ClaudeStartupDetector (task 00cdd389).
-            if (_startupDetector.IsWatching)
+            // Startup detection (Claude Code banner + dev-channel warning) scans the
+            // ACCUMULATED output buffer, NOT the current chunk. ConPTY delivers output in
+            // ~16ms batches (ConPtyTerminal.FlushOutputQueue), so the warning — drawn across a
+            // multi-line TUI box — routinely straddles two chunks. Matching a single chunk misses
+            // it intermittently; matching the buffer does not. The buffer is also NORMALIZED
+            // (ANSI escapes stripped, box-drawing/punctuation folded to spaces) before matching,
+            // because Claude Code 2.1.x renders the warning as a colored box and the literal
+            // bytes split phrases across escapes — the previous raw Contains() never matched, so
+            // detection silently never fired. The dev-channel check runs BEFORE the Claude Code
+            // check so the latter's buffer-clear can't wipe the warning text within one call.
+            if (!_claudeCodeDetectedThisSession || !_devChannelWarningHandled)
             {
                 try
                 {
-                    StartupScan scan = _startupDetector.Append(System.Text.Encoding.UTF8.GetString(data));
+                    _outputBuffer.Append(System.Text.Encoding.UTF8.GetString(data));
 
-                    if (scan.DisarmLog != null)
+                    // Keep buffer from growing too large
+                    if (_outputBuffer.Length > 2000)
                     {
-                        LogTrace(scan.DisarmLog);
+                        _outputBuffer.Remove(0, _outputBuffer.Length - 1000);
                     }
 
-                    if (scan.BannerAnchor != null)
+                    string buffer = _outputBuffer.ToString();
+                    string normalized = NormalizeForMatch(buffer);
+
+                    // One-time ground-truth dump: the first time "development" appears in the
+                    // normalized stream, log the raw (escaped) and normalized buffer so the exact
+                    // warning wording can be recovered from the trace if the anchors below still
+                    // miss on a future Claude Code version — no more guessing at the prompt text.
+                    if (!_rawBufferDumped && normalized.Contains("development"))
                     {
-                        LogTrace("Claude Code banner detected (" + scan.BannerAnchor + ")");
+                        _rawBufferDumped = true;
+                        LogTrace("Dev-channel RAW buffer (escaped): " + EscapeForLog(buffer));
+                        LogTrace("Dev-channel NORMALIZED buffer: " + normalized);
+                    }
+
+                    // Auto-accept the dev-channel warning dialog. The menu's option 1 is
+                    // "I am using this for local development"; the user confirmed pressing the
+                    // digit '1' selects-and-proceeds reliably (a bare Enter was dropped
+                    // intermittently before Claude's raw-mode prompt was ready). Anchors are
+                    // matched against the NORMALIZED buffer and ordered most- to least-specific;
+                    // the older "loading development channels" / "enter to confirm" strings are
+                    // kept as fallbacks.
+                    if (!_devChannelWarningHandled &&
+                        (normalized.Contains("for local development") ||
+                         normalized.Contains("loading development channels") ||
+                         normalized.Contains("development channels") ||
+                         normalized.Contains("enter to confirm")))
+                    {
+                        _devChannelWarningHandled = true;
+                        LogTrace("Dev-channel warning detected in normalized output buffer — auto-accepting by sending '1'");
+                        System.Threading.Tasks.Task.Run(async () =>
+                        {
+                            // Brief settle so the dialog box is rendered and raw mode is ready
+                            // before the keystroke lands.
+                            await System.Threading.Tasks.Task.Delay(400);
+                            if (!_isDisposed)
+                            {
+                                BeginInvoke(new Action(() =>
+                                {
+                                    // Send just the digit '1' (no line ending): on the select
+                                    // prompt this picks option 1 and proceeds.
+                                    TypeInput("1", "none");
+                                    LogTrace("Dev-channel auto-accept: sent '1'");
+                                }));
+                            }
+                        });
+                    }
+
+                    // Detect Claude Code startup (only once per session to avoid spam)
+                    if (!_claudeCodeDetectedThisSession &&
+                        (buffer.Contains("Claude Code") ||
+                         buffer.Contains("claude-code") ||
+                         (buffer.Contains("╭─") && buffer.Contains("Tips"))))
+                    {
+                        _claudeCodeDetectedThisSession = true;
+                        _outputBuffer.Clear();
                         ClaudeCodeDetected?.Invoke(this, EventArgs.Empty);
                     }
                 }
@@ -986,21 +967,6 @@ namespace MultiTerminal.Controls
                     BeginInvoke(new Action(() => OnTerminalProcessExited(sender, e)));
                 }
                 catch { }
-                return;
-            }
-
-            // Only the CURRENT process's exit ends this control's session (task 19a26090, pipeline
-            // Run 2: Codex security-auditor and cross-model adversary, same HIGH). The marshal above
-            // is a BeginInvoke, and Stop() can only unsubscribe FUTURE events — it cannot recall one
-            // already queued. So when the old process exits just before a relaunch ("Launch as…"
-            // stops and restarts in one UI-thread pass), its exit arrives here AFTER Start() created
-            // the replacement. Delivering it would send the NEW session home, unregister it, and
-            // rotate its launch nonce away from the one its broker row and child already hold.
-            // After Stop() _terminal is null or a newer instance, so an exit from any other instance
-            // is stale and dropped. The rule lives in PaneLaunchLifecycle so it is tested (5e1dea4c).
-            if (!MultiTerminal.Docking.PaneLaunchLifecycle.AcceptsExit(sender, _terminal))
-            {
-                _debugLogService?.Info("TerminalControl", "Dropped a queued exit from a terminal instance that has since been stopped or replaced (task 19a26090).");
                 return;
             }
 
@@ -1084,11 +1050,6 @@ namespace MultiTerminal.Controls
             ContextMenuRequested?.Invoke(this, e);
         }
 
-        private void OnRendererContextMenuDismissRequested(object sender, EventArgs e)
-        {
-            ContextMenuDismissRequested?.Invoke(this, e);
-        }
-
         /// <summary>
         /// Handles terminal click from the renderer.
         /// </summary>
@@ -1116,7 +1077,6 @@ namespace MultiTerminal.Controls
                     _renderer.CtrlEnterKeyPressed -= OnRendererCtrlEnterKeyPressed;
                     _renderer.AltVKeyPressed -= OnRendererAltVKeyPressed;
                     _renderer.ContextMenuRequested -= OnRendererContextMenuRequested;
-                    _renderer.ContextMenuDismissRequested -= OnRendererContextMenuDismissRequested;
                     _renderer.TerminalClicked -= OnRendererTerminalClicked;
                 }
 
@@ -1171,26 +1131,5 @@ namespace MultiTerminal.Controls
         {
             get { return _renderer?.Theme ?? TerminalTheme.Dark; }
         }
-    }
-
-    /// <summary>
-    /// What a failed terminal start tells the user and whether the pane still counts as started
-    /// (ticket c8ee0eec). A Claude profile refusal (<see cref="Services.ClaudeProfileRefusedException"/>)
-    /// shows its own message and nothing else, and the pane is NOT ready. Every other failure keeps the
-    /// pseudo-console text with its Windows-version hint and, as before, still raises Ready.
-    /// </summary>
-    internal sealed record TerminalStartFailure(string Message, string Title, bool IsClaudeProfileRefusal)
-    {
-        /// <summary>Whether <c>TerminalControl.Ready</c> is still raised after this failure.</summary>
-        public bool RaisesReady => !IsClaudeProfileRefusal;
-
-        internal static TerminalStartFailure Describe(Exception ex) =>
-            ex is Services.ClaudeProfileRefusedException
-                ? new TerminalStartFailure(ex.Message, "Claude Profile", true)
-                : new TerminalStartFailure(
-                    "Failed to start terminal: " + ex?.Message + "\r\n\r\n" +
-                    "Make sure you're running Windows 10 version 1809 or later.",
-                    "Terminal Error",
-                    false);
     }
 }

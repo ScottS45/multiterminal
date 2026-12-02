@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 namespace MultiTerminal.Models
 {
@@ -23,7 +23,7 @@ namespace MultiTerminal.Models
     /// <summary>
     /// Converts between the <see cref="TerminalKind"/> enum and the
     /// stable string values used in persistence (project.json, SQLite,
-    /// JS UI messages). Unknown / missing values resolve to ClaudeCode.
+    /// JS UI messages). Unknown / missing values resolve to Codex.
     /// </summary>
     public static class TerminalKindHelper
     {
@@ -35,15 +35,17 @@ namespace MultiTerminal.Models
 
         /// <summary>
         /// Parses a persisted string into a TerminalKind. Null, empty,
-        /// whitespace, or unrecognized values return ClaudeCode.
+        /// whitespace, or unrecognized values return Codex.
         /// </summary>
         public static TerminalKind ParseOrDefault(string value)
         {
             if (string.IsNullOrWhiteSpace(value))
+                return TerminalKind.Codex;
+            if (string.Equals(value, ClaudeCodeValue, StringComparison.OrdinalIgnoreCase))
                 return TerminalKind.ClaudeCode;
             if (string.Equals(value, CodexValue, StringComparison.OrdinalIgnoreCase))
                 return TerminalKind.Codex;
-            return TerminalKind.ClaudeCode;
+            return TerminalKind.Codex;
         }
 
         /// <summary>
@@ -56,7 +58,7 @@ namespace MultiTerminal.Models
 
         /// <summary>
         /// Normalizes a storage string — maps null/empty/unknown values to
-        /// the canonical ClaudeCodeValue. Safe to use on read paths to ensure
+        /// the canonical CodexValue. Safe to use on read paths to ensure
         /// callers always see a recognized value.
         /// </summary>
         public static string Normalize(string value)

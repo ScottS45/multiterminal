@@ -16,7 +16,7 @@ namespace MultiTerminal.Tests
     /// <para>These tests drive the internal <see cref="GitExec.RunProcessAsync"/>
     /// seam with controllable Windows commands rather than trying to make real
     /// git hang, so the timeout fires deterministically. The runner is
-    /// windows-latest (the app is WinForms/net8.0-windows), so <c>ping</c> and
+    /// windows-latest (the app is WinForms/net10.0-windows), so <c>ping</c> and
     /// <c>cmd</c> are always present.</para>
     /// </summary>
     public sealed class GitExecTests

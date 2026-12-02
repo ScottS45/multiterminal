@@ -16,15 +16,6 @@ namespace MultiTerminal.API.Controllers
     [Route("api/session-lineage")]
     public class SessionLineageController : ControllerBase
     {
-        /// <summary>
-        /// Hard budget for the janitor-findings enrichment inside POST register
-        /// (task 1ce9ddaf). Registration must respond well inside the MCP
-        /// client's 15s call timeout regardless of how expensive the janitor
-        /// scans have grown; findings are advisory and degrade to
-        /// status="unavailable" on overrun.
-        /// </summary>
-        private const int JanitorFindingsBudgetMs = 3000;
-
         private readonly MessageBroker _broker;
 
         public SessionLineageController(MessageBroker broker)
@@ -53,10 +44,12 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrWhiteSpace(request.AgentName))
                 return Problem(detail: "agentName is required", statusCode: 400);
 
-            // Guard against path traversal — only allow files within the projects directory of a
-            // configured Claude profile (ticket c8ee0eec: any profile, since this request names no pane
-            // or project to take one from). The roots come from MT's settings, never from the request.
-            if (!ClaudeProfileDataRoots.IsUnderAnyRoot(request.SessionFilePath, "projects", out _))
+            // Guard against path traversal — only allow files within the user's .claude/projects directory
+            string allowedRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".claude", "projects");
+            string fullPath = Path.GetFullPath(request.SessionFilePath);
+            if (!fullPath.StartsWith(allowedRoot, StringComparison.OrdinalIgnoreCase))
                 return Problem(detail: "sessionFilePath must be within the Claude projects directory", statusCode: 400);
 
             var service = GetService();
@@ -120,9 +113,12 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrWhiteSpace(request?.ClaudeProjectPath))
                 return Problem(detail: "claudeProjectPath is required", statusCode: 400);
 
-            // Guard against path traversal: a folder inside the projects directory of a configured
-            // Claude profile (any profile; see ImportSession).
-            if (!ClaudeProfileDataRoots.IsUnderAnyRoot(request.ClaudeProjectPath, "projects", out _))
+            // Guard against path traversal
+            string allowedRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".claude", "projects");
+            string fullPath = Path.GetFullPath(request.ClaudeProjectPath);
+            if (!fullPath.StartsWith(allowedRoot, StringComparison.OrdinalIgnoreCase))
                 return Problem(detail: "claudeProjectPath must be within the Claude projects directory", statusCode: 400);
 
             var service = GetService();
@@ -159,9 +155,7 @@ namespace MultiTerminal.API.Controllers
             if (service == null)
                 return ServiceUnavailable();
 
-            // The terminal's own Claude profile when a live terminal is registered under that name, else
-            // the folder decision (ticket c8ee0eec item 33).
-            string claudeFolder = SessionLineageService.GetClaudeProjectFolderForAgent(request.ProjectPath, request.TerminalName);
+            string claudeFolder = SessionLineageService.GetClaudeProjectFolder(request.ProjectPath);
             if (claudeFolder == null)
                 return Problem(detail: "Claude project folder not found for the given path", statusCode: 404);
 
@@ -327,30 +321,7 @@ namespace MultiTerminal.API.Controllers
             if (service == null)
                 return ServiceUnavailable();
 
-            // Task a5ac5f71: during MT startup, bulk indexers can hold the multiterminal.db write
-            // lock past the 5s busy_timeout, so this write can lose the race and throw SQLITE_BUSY.
-            // The write is idempotent (CloseOpenSessions is an UPDATE, SaveSessionLineage an upsert
-            // keyed by session_id), so a bounded retry converts a transient loss into a slightly
-            // slower success. If the retries are exhausted, answer 503 + Retry-After — registration
-            // is the session-lifecycle entry point, and an unhandled 500 here reads as a broken
-            // endpoint when the truth is "briefly contended, try again".
-            SessionLineageRecord record;
-            try
-            {
-                record = await SqliteBusyRetry.ExecuteAsync(
-                    "RestApi POST /api/session-lineage/register",
-                    () => service.RegisterSession(request.SessionId, request.AgentName, request.ProjectPath))
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) when (WriteContentionDiagnostics.IsBusyException(ex))
-            {
-                Response.Headers.RetryAfter = "2";
-                return Problem(
-                    detail: "The registration write lost the database lock race (SQLITE_BUSY) even after retries — "
-                        + "the database is briefly contended, most likely by startup indexing. Retry shortly.",
-                    statusCode: 503);
-            }
-
+            var record = service.RegisterSession(request.SessionId, request.AgentName, request.ProjectPath);
             if (record == null)
                 return Problem(detail: "Failed to register session", statusCode: 500);
 
@@ -359,53 +330,7 @@ namespace MultiTerminal.API.Controllers
             // the next agent booting on an affected project sees them even if the
             // inbox alert scrolled by. Best-effort and null when the folder doesn't
             // resolve to a registered project — never blocks registration.
-            //
-            // Task 1ce9ddaf: "never blocks" is enforced with a hard budget. The
-            // scans shell git per repo and their cost grows with board history —
-            // unbudgeted they held this response ~43s at 228 pruned-done records
-            // while every client abandoned the call at 15s (the registration DB
-            // write above had already committed, so retries looked like an
-            // endpoint wedge). On overrun the response ships status="unavailable"
-            // (couldn't look ≠ nothing found, same tri-state as /stranded) and
-            // the scan finishes in the background with its duration logged so
-            // cost drift stays visible.
-            // Task 36b0b9d5: the enrichment is passed as a FACTORY, not as an
-            // already-invoked task. Invoking it here would run its synchronous
-            // prologue (project enumeration + the ListPrunedWorktreesForDoneTasks
-            // read, which now takes LockConn behind a5ac5f71's write gate) BEFORE
-            // the budget clock starts — the budget would bound only the awaited
-            // tail while the response still blew the client's 15s timeout.
-            var findingsStopwatch = System.Diagnostics.Stopwatch.StartNew();
-            var (janitorFindings, findingsTimedOut, findingsTask) = await RaceJanitorFindingsAsync(
-                () => BuildJanitorFindingsAsync(request.ProjectPath), JanitorFindingsBudgetMs).ConfigureAwait(false);
-            if (findingsTimedOut)
-            {
-                _ = findingsTask.ContinueWith(
-                    t =>
-                    {
-                        findingsStopwatch.Stop();
-
-                        // The faulted arm is DEAD TODAY and deliberately kept (task
-                        // 36b0b9d5 item ⑤, 1ce9ddaf code-reviewer NIT). BuildJanitorFindingsAsync
-                        // wraps its entire body in try/catch and returns the unavailable
-                        // marker, so this task cannot fault as currently written.
-                        //
-                        // Kept rather than dropped because the shape around it changed:
-                        // the enrichment is now invoked through a factory dispatched on
-                        // Task.Run (item ①) and reaches the janitor through a coalescer
-                        // (item ②), so a later edit that moves any work outside that
-                        // try/catch makes this arm live. If it were dropped, that edit
-                        // would silently log "completed" for a fault — a wrong log line
-                        // is worse than an unused branch. SessionLineageRegisterRaceTests
-                        // .FactoryThrowingSynchronously_PropagatesRatherThanBeingSwallowed
-                        // pins the surrounding behaviour.
-                        string outcome = t.IsFaulted ? $"faulted: {t.Exception?.GetBaseException().Message}" : "completed";
-                        _broker?.DebugLogService?.Warning(
-                            "SessionLineageController",
-                            $"janitor findings exceeded the {JanitorFindingsBudgetMs}ms register budget ({outcome} after {findingsStopwatch.ElapsedMilliseconds}ms) — response shipped status=unavailable");
-                    },
-                    System.Threading.Tasks.TaskScheduler.Default);
-            }
+            object janitorFindings = await BuildJanitorFindingsAsync(request.ProjectPath).ConfigureAwait(false);
 
             return Ok(new
             {
@@ -415,59 +340,6 @@ namespace MultiTerminal.API.Controllers
                 janitorFindings,
             });
         }
-
-        /// <summary>
-        /// Race the janitor-findings enrichment against its budget (task 1ce9ddaf).
-        /// Returns the findings when they arrive in time; on overrun returns the
-        /// <c>status="unavailable"</c> tri-state marker ("couldn't look", never a
-        /// clean-looking null) with <c>TimedOut=true</c>, plus the still-running
-        /// task so the caller can observe it. No CancellationTokenSource — the
-        /// abandoned <see cref="System.Threading.Tasks.Task.Delay(int)"/> on the
-        /// success path rides the shared timer queue (ratified Option A pattern,
-        /// task b840ddee). Internal + static for direct test coverage without a broker.
-        /// </summary>
-        /// <remarks>
-        /// TAKES A FACTORY, NOT A TASK (task 36b0b9d5 item ①, from 1ce9ddaf's Run-1
-        /// adversary MEDIUM). A C# async method runs SYNCHRONOUSLY until its first
-        /// incomplete await, so the previous <c>Task&lt;object&gt;</c> parameter forced
-        /// the caller to execute the enrichment's whole synchronous prologue —
-        /// <c>GetAllRegisteredProjects</c>, <c>ResolveByContainment</c>, and
-        /// <c>ScanPendingMergesAsync</c>'s synchronous <c>ListPrunedWorktreesForDoneTasks</c>
-        /// read — BEFORE the budget clock even started. The response could blow the MCP
-        /// client's 15s timeout while this helper cheerfully reported TimedOut=true, i.e.
-        /// the guard asserted a bound it never enforced.
-        ///
-        /// That exposure GREW with task a5ac5f71: the synchronous DB read takes
-        /// <c>LockConn</c>, and the global <c>SqliteWriteGate</c> means it can now queue
-        /// behind a write admission.
-        ///
-        /// The parameter is a factory rather than a task ON PURPOSE — it makes the broken
-        /// call shape unrepresentable instead of merely documented. Order matters below:
-        /// the timeout starts BEFORE the work is scheduled, and <c>Task.Run</c> moves the
-        /// synchronous prologue off the request thread so it lands INSIDE the budget.
-        /// </remarks>
-        internal static async System.Threading.Tasks.Task<(object Findings, bool TimedOut, System.Threading.Tasks.Task<object> FindingsTask)> RaceJanitorFindingsAsync(
-            Func<System.Threading.Tasks.Task<object>> findingsFactory, int budgetMs)
-        {
-            // Clock first, work second — the whole point of the factory.
-            var timeoutTask = System.Threading.Tasks.Task.Delay(budgetMs);
-            var findingsTask = System.Threading.Tasks.Task.Run(findingsFactory);
-
-            var winner = await System.Threading.Tasks.Task.WhenAny(findingsTask, timeoutTask).ConfigureAwait(false);
-            if (winner == findingsTask)
-            {
-                return (await findingsTask.ConfigureAwait(false), false, findingsTask);
-            }
-
-            return (UnavailableMarker(), true, findingsTask);
-        }
-
-        /// <summary>
-        /// The tri-state "couldn't look" marker (task 36b0b9d5 item ⑤). One
-        /// construction site so the register overrun path and the /stranded path
-        /// cannot drift into two different shapes — clients match on this literal.
-        /// </summary>
-        private static object UnavailableMarker() => new { status = "unavailable" };
 
         /// <summary>
         /// Build the session-start janitor-findings block for the project containing
@@ -497,19 +369,7 @@ namespace MultiTerminal.API.Controllers
                 if (string.IsNullOrWhiteSpace(entry.Path)) return null;
 
                 // Pending merges scoped to this project via each finding's task.ProjectId.
-                // Coalesced with a short staleness allowance (task 36b0b9d5 item ②):
-                // session start is a burst — several agents registering within seconds
-                // share ONE scan instead of each spawning their own git fan-out. The
-                // explicit /api/worktrees/* refresh endpoints pass 0 and always scan.
-                // Both resolvers must match the OTHER production call site
-                // (WorktreesController). Scans are coalesced on TYPE, so a joiner
-                // receives the result built with the FIRST caller's delegates — wiring
-                // these differently would hand a joiner a trunk answer it never asked
-                // for. See the coalescing caveat on ScanPendingMergesAsync.
-                var mergeScan = await janitor.ScanPendingMergesAsync(
-                    id => _broker.TryGetProjectPathForTask(id),
-                    MultiTerminal.Services.WorktreeJanitorService.SessionStartScanStalenessMs,
-                    id => _broker.TryGetConfiguredTrunkForTask(id)).ConfigureAwait(false);
+                var mergeScan = await janitor.ScanPendingMergesAsync(id => _broker.TryGetProjectPathForTask(id)).ConfigureAwait(false);
                 var pendingMerges = new System.Collections.Generic.List<object>();
                 foreach (var pm in mergeScan.Items)
                 {
@@ -524,22 +384,6 @@ namespace MultiTerminal.API.Controllers
                     });
                 }
 
-                // Leftover branches: merged into trunk but never deleted (task 0d7c3446).
-                // COUNTED, not enumerated, and deliberately NOT part of the clean-bill-of-
-                // health test below. Listing one line per branch would reproduce the exact
-                // noise this ticket removed under a friendlier label — the project where the
-                // bug was found had FIVE such branches, so a per-branch render would put five
-                // lines in front of every agent at every session start, which is how the real
-                // alarm got tuned out in the first place. A project whose ONLY finding is
-                // leftovers still returns a clean bill of health and shows nothing.
-                int leftoverBranchCount = 0;
-                foreach (var lb in mergeScan.LeftoverBranches)
-                {
-                    var lbTask = _broker.GetTask(lb.TaskId);
-                    if (!string.Equals(lbTask?.ProjectId, entry.Id, StringComparison.OrdinalIgnoreCase)) continue;
-                    leftoverBranchCount++;
-                }
-
                 // Stranded dirs scoped by path containment under the project root
                 // (segment-bounded so a sibling name-prefix doesn't match).
                 // Normalize entry.Path's separators BEFORE building the prefix
@@ -547,8 +391,7 @@ namespace MultiTerminal.API.Controllers
                 // slashes ("H:/Repo") otherwise yields a prefix no backslash
                 // scan path can ever start with — silently dropping the
                 // project's own strands from a clean-looking response.
-                var strandedScan = await janitor.ScanStrandedDirsAsync(
-                    MultiTerminal.Services.WorktreeJanitorService.SessionStartScanStalenessMs).ConfigureAwait(false);
+                var strandedScan = await janitor.ScanStrandedDirsAsync().ConfigureAwait(false);
                 string rootPrefix = entry.Path.TrimEnd('\\', '/').Replace('/', System.IO.Path.DirectorySeparatorChar)
                     + System.IO.Path.DirectorySeparatorChar;
                 var strandedDirs = new System.Collections.Generic.List<string>();
@@ -626,13 +469,12 @@ namespace MultiTerminal.API.Controllers
                     projectName = entry.Name,
                     pendingMerges,
                     strandedDirs,
-                    leftoverBranchCount,
                 };
             }
             catch (Exception ex)
             {
                 _broker?.DebugLogService?.Warning("SessionLineageController", $"janitor findings enrichment failed: {ex.Message}");
-                return UnavailableMarker();
+                return new { status = "unavailable" };
             }
         }
 

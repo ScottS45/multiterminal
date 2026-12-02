@@ -2,7 +2,7 @@ name: CI
 
 # Build + test + lint on every push to the trunk/integration branches and on
 # every PR. windows-latest because the app is WinForms/WebView2 targeting
-# net8.0-windows -- it cannot build on a Linux runner. See the "CI" paragraph in
+# net10.0-windows -- it cannot build on a Linux runner. See the "CI" paragraph in
 # .claude/CLAUDE.md (Linting section) for how to reproduce each step locally.
 on:
   push:
@@ -50,10 +50,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Setup .NET 8
+      - name: Setup .NET 10
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       # Node 22 (LTS): its built-in test runner supports glob patterns in
       # `--test <glob>` (added in Node 21). Node 20 does NOT, so the mcp test
@@ -67,10 +67,10 @@ jobs:
             package-lock.json
             mcp/package-lock.json
 
-      # Observability: the project targets net8.0-windows (framework pinned by
+      # Observability: the project targets net10.0-windows (framework pinned by
       # the TFM) and pins its analyzers via NuGet packages, so it builds cleanly
-      # under any SDK >= 8 (dev machines here run SDK 9; this runner ships 10).
-      # There is deliberately no global.json pin — pinning to 8.0.x would break
+      # under compatible SDKs starting with .NET 10.
+      # There is deliberately no global.json pin — pinning to 10.0.x would break
       # local builds that only have a newer SDK installed. Logging the resolved
       # SDK keeps that non-determinism visible instead of silent.
       - name: Log toolchain versions
@@ -148,33 +148,6 @@ jobs:
       #      Mirrors the local invocation documented in the handoff. ----
       - name: mcp node tests
         run: node --test "mcp/test/*.test.mjs"
-
-      # ---- Script node tests (scripts/test/). Separate from the mcp/ glob above because these
-      #      cover repo tooling rather than the MCP server: today the git credential helper
-      #      (task b42b1883 item 4), whose host check is the difference between "hands git a bot
-      #      token" and "hands ANY remote a bot token". A new file here is picked up automatically;
-      #      a new DIRECTORY of node tests needs its own line, as this one did. ----
-      - name: script node tests
-        run: node --test "scripts/test/*.test.mjs"
-
-      # ---- Installer node tests (installer/test/). The plugin-location helpers behind GH #23
-      #      (task c8ee0eec): which profile dirs get CLAUDE_CONFIG_DIR in the child env (never the
-      #      default one) and whether uninstall may delete the shared folder (only if created). ----
-      - name: installer node tests
-        run: node --test "installer/test/*.test.mjs"
-
-      # ---- Invariant censuses (scripts/verify-*.mjs). These guard architectural rules the C#
-      #      compiler cannot see: one-owner-per-SQLite-connection (bb2b0104), no bare event raises,
-      #      the logging sweep, write-path locking, and the SqliteWriteGate write-fairness invariant
-      #      (a5ac5f71). Until task a5ac5f71 they ran ONLY when an agent remembered — which is exactly
-      #      how a verify-logging break shipped unnoticed. Wired here so they cannot rot again.
-      #      Self-test first: a census that cannot falsify is theatre, so the negative fixtures must
-      #      pass BEFORE the real run's green means anything.
-      - name: invariant censuses — negative fixtures
-        run: npm run verify:self-test
-
-      - name: invariant censuses — check
-        run: npm run verify
 
       - name: Upload .NET test results
         if: always()

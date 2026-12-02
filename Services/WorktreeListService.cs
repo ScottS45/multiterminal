@@ -63,11 +63,8 @@ namespace MultiTerminal.Services
     /// each entry with the <c>task_worktrees</c> table so the HUD Git tab's
     /// switcher can label each entry with its owning task title.
     ///
-    /// <para>Stateless. Holds no caches — call sites are infrequent (panel
-    /// open / refresh / switcher click) so the cost of one git invocation per
-    /// list is negligible. Each list call runs <c>git worktree list</c> once
-    /// plus one <c>git status --porcelain</c> per worktree to compute dirty
-    /// counts.</para>
+    /// <para>Polling callers may share a time-bounded repository cache; explicit
+    /// refreshes request a fresh list and update that cache.</para>
     ///
     /// <para>Independent of <see cref="GitRepoService"/> by design — works for
     /// worktrees even when LibGit2Sharp's worktree handling hasn't been

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
@@ -159,7 +159,8 @@ namespace MultiTerminal.ProfilePanel
                     profile.GetProjectIds(),
                     profile.AgentInstructions,
                     profile.PreferredModel,
-                    profile.IsTeamLead
+                    profile.IsTeamLead,
+                    profile.PreferredReasoningEffort
                 );
 
                 if (result.Success)
@@ -200,7 +201,8 @@ namespace MultiTerminal.ProfilePanel
                     profile.GetProjectIds(),
                     profile.AgentInstructions,
                     profile.PreferredModel,
-                    profile.IsTeamLead
+                    profile.IsTeamLead,
+                    profile.PreferredReasoningEffort
                 );
 
                 if (result.Success)

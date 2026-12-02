@@ -1,4 +1,3 @@
-using System;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using MultiTerminal.MCPServer.Services;
@@ -10,18 +9,13 @@ namespace MultiTerminal.API.Controllers
     [Route("api/spawn")]
     public class SpawnController : ControllerBase
     {
-        /// <summary>The header a helper presents its launch nonce in: the same header name the GitHub token mint reads.</summary>
-        internal const string LaunchNonceHeader = "X-MultiTerminal-Launch-Nonce";
-
         private readonly SpawnService _spawnService;
         private readonly ProjectDatabase _projectDatabase;
-        private readonly MessageBroker _broker;
 
-        public SpawnController(SpawnService spawnService, ProjectDatabase projectDatabase, MessageBroker broker)
+        public SpawnController(SpawnService spawnService, ProjectDatabase projectDatabase)
         {
             _spawnService = spawnService;
             _projectDatabase = projectDatabase;
-            _broker = broker;
         }
 
         /// <summary>
@@ -35,12 +29,8 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrWhiteSpace(request.AgentName))
                 return Problem(detail: "agentName is required", statusCode: 400);
 
-            // Canonical identity, once, at the top (task c28e6177) — and echoed back below, so the
-            // caller is told the name that was actually used rather than the one it typed.
-            string agentName = request.AgentName.Trim();
-
             var (success, agent, error) = await _spawnService.SpawnAgentAsync(
-                agentName,
+                request.AgentName,
                 request.WorkingDir,
                 request.InitialPrompt,
                 request.McpConfigPath,
@@ -53,7 +43,7 @@ namespace MultiTerminal.API.Controllers
 
             return Ok(new
             {
-                agentName,
+                agentName = request.AgentName,
                 processId = agent?.ProcessId ?? -1,
                 sessionId = agent?.SessionId
             });
@@ -65,25 +55,13 @@ namespace MultiTerminal.API.Controllers
         /// Used by ClaudeRemote to launch terminals from the phone app.
         /// </summary>
         [HttpPost("terminal")]
-        public async Task<IActionResult> SpawnTerminal(
-            [FromBody] SpawnTerminalRequest request,
-            [FromHeader(Name = LaunchNonceHeader)] string launchNonce = null)
+        public async Task<IActionResult> SpawnTerminal([FromBody] SpawnTerminalRequest request)
         {
             if (string.IsNullOrWhiteSpace(request.AgentName))
                 return Problem(detail: "agentName is required", statusCode: 400);
 
-            // ⚠️ CANONICALISE BEFORE ANY OTHER CHECK READS IT (task c28e6177). This endpoint is the
-            // phone app's spawn route, and a mobile keyboard's auto-space after a word is the most
-            // plausible real source of a stray trailing space in the whole system.
-            //
-            // The ORDER is load-bearing, not tidiness: the Oracle guard below compares this name, and
-            // an untrimmed "Oracle " would sail past an ordinal-ignore-case equality check and spawn a
-            // second Oracle — the exact class of defect this ticket is about, in the guard that exists
-            // to prevent it.
-            string agentName = request.AgentName.Trim();
-
             // Oracle is always-on — managed by OracleService, not spawnable via API
-            if (agentName.Equals(OracleService.OracleName, System.StringComparison.OrdinalIgnoreCase))
+            if (request.AgentName.Equals(OracleService.OracleName, System.StringComparison.OrdinalIgnoreCase))
                 return Problem(detail: "Oracle is always-on and managed by OracleService. Send messages to Oracle directly.", statusCode: 400);
 
             string workingDir = request.WorkingDir;
@@ -101,241 +79,22 @@ namespace MultiTerminal.API.Controllers
                 workingDir = project.SourcePath;
             }
 
-            // Attribute the spawn to whoever actually asked (task 77d1182f). The child reads
-            // this as MULTITERMINAL_SPAWNER; the SessionStart hook keys isSpawnedAgent on it and
-            // a helper fleet needs to know who spawned whom. "ClaudeRemote" was hardcoded here,
-            // so a terminal spawned by Alice reported the phone app as its parent. The fallback
-            // is kept for callers that send no name — the phone app's behaviour is unchanged.
-            string spawnerName = string.IsNullOrWhiteSpace(request.SpawnerName)
-                ? "ClaudeRemote"
-                : request.SpawnerName.Trim();
-
-            // The job travels WITH the spawn (task 77d1182f). It used to be hardcoded null here
-            // and ignored in MainForm, so a spawner had to spawn and then drive the terminal via
-            // /api/terminals/{name}/submit — which chunks above 500 bytes and was observed
-            // cutting a command in half. Blank means "no prompt", not an empty prompt.
-            string initialPrompt = string.IsNullOrWhiteSpace(request.InitialPrompt)
-                ? null
-                : request.InitialPrompt;
-
-            // Size cap (pipeline Run 1, Codex security). Set when the prompt was TYPED one character at
-            // a time and trace-logged; since task 8b270b37 the helper collects it in one call instead, so
-            // the typing-time DoS is gone. The cap stays: an unbounded job is still an unbounded message
-            // into another agent's context, and 16k chars is well past any prose job description —
-            // anything larger belongs in a file the helper can read.
-            if (initialPrompt != null && initialPrompt.Length > MaxInitialPromptChars)
-            {
-                return Problem(
-                    detail: $"initialPrompt is {initialPrompt.Length} chars; the limit is {MaxInitialPromptChars}. Send a prose brief, and put anything longer in a file the helper can read.",
-                    statusCode: 400);
-            }
-
-            // The pane that is asking, from its launch nonce (never from spawnerName, which is whatever the
-            // caller typed). Resolved before the spawn because the helper may inherit that pane's Claude
-            // profile (ticket c8ee0eec), and used again below for close_helper.
-            var provenSpawner = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
-
-            var (success, docId, error, terminalName) = await _spawnService.SpawnTeammateAsync(
-                agentName,
+            var (success, docId, error) = await _spawnService.SpawnTeammateAsync(
+                request.AgentName,
                 agentType: null,
                 workingDir,
-                initialPrompt: initialPrompt,
-                spawnerName: spawnerName,
-                spawnerDocId: provenSpawner?.DocId);
+                initialPrompt: null,
+                spawnerName: "ClaudeRemote");
 
             if (!success)
                 return Problem(detail: error, statusCode: 400);
 
-            // Remember which PANE asked, for close_helper (task 7f389704). The spawner is taken from the
-            // caller's launch nonce, never from spawnerName, which is whatever the caller typed. No nonce
-            // (the phone app, an older MCP server) or one that resolves to no connected pane records
-            // nothing, and only the Owner can close this helper.
-            //
-            // Recorded after the pane exists. If the Owner closes it in the moment between, Forget runs
-            // first and an orphan entry remains; the close endpoint's "pane already gone" branch drops it.
-            // The proven pane's registered name rides along for the Attention rail (task d71bb221): it
-            // is the broker's row for the nonce-proven pane, not the typed spawnerName above.
-            bool closableBySpawner = _spawnService.Panes.Record(
-                docId, terminalName, provenSpawner?.DocId, provenSpawner == null ? null : launchNonce, provenSpawner?.Name);
-
-            // What "success" means here (pipeline Run 1, cross-model adversary): the PANE exists and
-            // MT has pre-registered the identity. The helper itself has NOT booted — claude has not
-            // started, the plugin's SessionStart hook has not run, and there is no channel port yet.
-            // Saying so is the contract; a caller that needs "ready" watches list_terminals for a
-            // channel port. terminalName is the identity ACTUALLY registered — a held name comes
-            // back suffixed.
-            //
-            // Do NOT reinstate "runs /session-start" here (live test 2026-09-14). A SPAWNED helper
-            // never runs that skill: the plugin's SessionStart hook short-circuits on
-            // MULTITERMINAL_SPAWNER (session-status-hook.js, "Skip kanban/plan context for spawned
-            // agents") and returns a spawned-agent briefing INSTEAD of the auto-run instruction.
-            // What actually registers the helper — and opens its channel — is that hook, not the
-            // skill. The claim was invisible before this ticket because the flag-less spawn path
-            // loaded no plugin at all, so the branch had never once executed for a spawned pane.
             return Ok(new
             {
-                terminalName,
-
-                // The CANONICAL requested name, not the raw one. Callers compare these two to decide
-                // whether the broker suffixed a held name — mcp/index.js renders "X was already held,
-                // so the helper is registered as Y" off exactly this. Echoing the untrimmed input would
-                // make "Alice " vs "Alice" look like a collision and print that sentence about a name
-                // nothing was holding.
-                requestedName = agentName,
-                docId,
-                closableBySpawner,
-                ready = false,
-                readiness = "pane created; the helper boots and the plugin's SessionStart hook registers it in ~10-30s — it is messageable once list_terminals shows it with a channel port",
+                terminalName = request.AgentName,
+                docId
             });
         }
-
-        /// <summary>
-        /// Whether a pane has a job waiting: <c>pending</c>, <c>collected</c> or <c>no_job</c> (task 8b270b37).
-        /// <para>Read-only, and it NEVER returns the job text. It exists for the plugin's SessionStart hook,
-        /// which decides whether to tell a spawned helper to call <c>get_my_spawn_job</c> without consuming
-        /// anything. Deliberately not nonce-checked: it discloses only whether a job is waiting, and the
-        /// hook calls it without a nonce.</para>
-        /// <para>⚠️ <b>The hook and the app can NOT be updated in either order.</b> Only one mix is safe.
-        /// An old app with the new hook works: this route 404s and the hook falls back to its old wording.
-        /// A NEW app with the OLD hook delivers no job at all, because nothing tells the helper to collect;
-        /// every job goes uncollected and is reported after 120s. Ship the hook first, or together
-        /// (pipeline Run 1, task 8b270b37).</para>
-        /// </summary>
-        [HttpGet("job/{docId}")]
-        public IActionResult GetJobStatus(string docId)
-        {
-            var entry = _spawnService.Jobs.Get(docId);
-            string status = entry == null ? "no_job" : entry.IsCollected ? "collected" : "pending";
-            return Ok(new { status, docId });
-        }
-
-        /// <summary>
-        /// A spawned helper collects its own job (task 8b270b37). Called by the helper's
-        /// <c>get_my_spawn_job</c> tool with its <c>MULTITERMINAL_DOC_ID</c>.
-        /// <para><b>Only the pane's own helper may collect.</b> The caller presents its launch nonce in the
-        /// <c>X-MultiTerminal-Launch-Nonce</c> header, and the collect goes ahead only if that nonce belongs to
-        /// a connected terminal whose docId is exactly <paramref name="docId"/>. Otherwise any local caller
-        /// holding a docId could take the job, and MT would log a receipt for a job the helper never got
-        /// and skip the 120s report (pipeline Run 1: Codex security HIGH, adversary MEDIUM). The API is
-        /// loopback and unauthenticated, so this is an integrity check on the receipt, not a wall against a
-        /// hostile local process, which could read the nonce from the helper's environment.</para>
-        /// <para><c>status</c> is <c>collected</c> (with <c>job</c>; the receipt), <c>refetched</c> (with
-        /// <c>job</c> and <c>collectedUtc</c>; NOT a receipt: a repeat within the re-fetch window, e.g. after
-        /// a lost response), <c>already_collected</c> (with <c>collectedUtc</c>, no job), or <c>no_job</c>. All four
-        /// are 200. A caller that fails the nonce check gets 401 with one message for every reason, and
-        /// nothing in the store is touched, not even to say whether a job exists.</para>
-        /// <para>POST, not GET, because the call changes state: a GET could be replayed by anything that
-        /// treats GETs as safe, and that replay would consume the job.</para>
-        /// </summary>
-        [HttpPost("job/{docId}/collect")]
-        public IActionResult CollectJob(string docId, [FromHeader(Name = LaunchNonceHeader)] string launchNonce)
-        {
-            var caller = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
-            if (caller == null || string.IsNullOrEmpty(docId) || !string.Equals(caller.DocId, docId, StringComparison.Ordinal))
-            {
-                // Identical for no nonce, a wrong nonce, and another pane's nonce: the difference only helps
-                // someone probing. Checked before the store so a refused caller learns nothing about the job.
-                return StatusCode(401, new
-                {
-                    error = "This request did not present the launch nonce of the pane it names. "
-                          + "Only the helper MultiTerminal launched in that pane can collect its job.",
-                });
-            }
-
-            var outcome = _spawnService.Jobs.TryCollect(docId, out var entry, out string job);
-            return outcome switch
-            {
-                SpawnJobCollectOutcome.Collected => Ok(new
-                {
-                    status = "collected",
-                    docId,
-                    agentName = entry.AgentName,
-                    spawnerName = entry.SpawnerName,
-                    job,
-                }),
-                SpawnJobCollectOutcome.Refetched => Ok(new
-                {
-                    status = "refetched",
-                    docId,
-                    agentName = entry.AgentName,
-                    spawnerName = entry.SpawnerName,
-                    collectedUtc = entry.CollectedUtc,
-                    job,
-                }),
-                SpawnJobCollectOutcome.AlreadyCollected => Ok(new
-                {
-                    status = "already_collected",
-                    docId,
-                    agentName = entry.AgentName,
-                    spawnerName = entry.SpawnerName,
-                    collectedUtc = entry.CollectedUtc,
-                }),
-                _ => Ok(new { status = "no_job", docId }),
-            };
-        }
-
-        /// <summary>
-        /// Close a helper pane the CALLER spawned (task 7f389704): the pane closes exactly as clicking its
-        /// tab's ✕ does, which kills its process tree.
-        /// <para>Authorized by pane, not by name. The caller proves its pane with its launch nonce, and the
-        /// helper must be one that SpawnTerminal recorded for that same pane. There is no Owner override
-        /// here: the Owner closes panes in the UI.</para>
-        /// <para>401 when the nonce does not resolve to a connected pane. 404 when this pane spawned no
-        /// open helper by that name: the same answer whether the name is someone else's helper, a pane
-        /// spawned before MultiTerminal last started, or nothing at all, so a caller cannot probe for
-        /// panes it does not own. 409 if the name matches more than one of the caller's helpers.</para>
-        /// </summary>
-        [HttpPost("terminal/close")]
-        public async Task<IActionResult> CloseSpawnedTerminal(
-            [FromBody] CloseSpawnedTerminalRequest request,
-            [FromHeader(Name = LaunchNonceHeader)] string launchNonce = null)
-        {
-            var caller = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
-            if (caller == null || string.IsNullOrEmpty(caller.DocId))
-            {
-                return StatusCode(401, new
-                {
-                    error = "This request did not present the launch nonce of a connected MultiTerminal pane. "
-                          + "Only the pane that spawned a helper can close it.",
-                });
-            }
-
-            // Canonicalise at the boundary, as SpawnTerminal does; the registry lookup itself is exact.
-            string name = request?.TerminalName?.Trim();
-            if (string.IsNullOrEmpty(name))
-                return Problem(detail: "terminalName is required", statusCode: 400);
-
-            var matches = _spawnService.Panes.FindForSpawner(caller.DocId, launchNonce, name);
-            if (matches.Count == 0)
-            {
-                return Problem(
-                    detail: $"This pane has no open helper named '{name}' that it spawned. Only the pane that spawned a helper can close it; "
-                          + "helpers spawned before MultiTerminal last started, or by the phone app, can only be closed by the Owner.",
-                    statusCode: 404);
-            }
-
-            if (matches.Count > 1)
-            {
-                return Problem(detail: $"'{name}' matches {matches.Count} helpers this pane spawned; nothing was closed.", statusCode: 409);
-            }
-
-            var target = matches[0];
-            var (closed, error) = await _spawnService.CloseSpawnedPaneAsync(target.HelperDocId);
-            if (error != null)
-                return Problem(detail: error, statusCode: 500);
-
-            if (!closed)
-            {
-                // The pane is gone already (closed some other way without its entry being dropped).
-                _spawnService.Panes.Forget(target.HelperDocId);
-                return Problem(detail: $"Helper '{target.HelperName}' is no longer open; nothing was closed.", statusCode: 404);
-            }
-
-            return Ok(new { closed = true, terminalName = target.HelperName, docId = target.HelperDocId });
-        }
-
-        /// <summary>Upper bound on <see cref="SpawnTerminalRequest.InitialPrompt"/>, in characters.</summary>
-        internal const int MaxInitialPromptChars = 16_000;
     }
 
     public class SpawnTerminalRequest
@@ -343,25 +102,6 @@ namespace MultiTerminal.API.Controllers
         public string ProjectId { get; set; }
         public string AgentName { get; set; }
         public string WorkingDir { get; set; }
-
-        /// <summary>
-        /// Name of the agent requesting the spawn. Surfaces in the child as
-        /// MULTITERMINAL_SPAWNER. Optional; omitted means "ClaudeRemote" (the phone app).
-        /// </summary>
-        public string SpawnerName { get; set; }
-
-        /// <summary>
-        /// The helper's job. Optional. MT holds it and the helper COLLECTS it with <c>get_my_spawn_job</c> as its
-        /// first action (task 8b270b37); nothing is typed or pushed, so line breaks are kept. A job not collected
-        /// within 120s is reported to the spawner as <c>spawn_failed</c>.
-        /// </summary>
-        public string InitialPrompt { get; set; }
-    }
-
-    public class CloseSpawnedTerminalRequest
-    {
-        /// <summary>The helper's registered name, as spawn_helper returned it (terminalName).</summary>
-        public string TerminalName { get; set; }
     }
 
     public class SpawnAgentProcessRequest

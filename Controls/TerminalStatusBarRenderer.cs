@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
@@ -29,7 +29,6 @@ namespace MultiTerminal.Controls
         private string _lastStatusLineJson;
         private string _lastTokenMeterJson;
         private bool? _lastRemoteMode;
-        private bool _lastProjectSettingsAvailable;
         // Set true when JS confirms (acks) it actually rendered the statusline rows. Lets the poll keep
         // re-pushing until confirmed, so a raced/dropped delivery self-heals. NOT a bounded retry — it
         // converges on the ack; absent an ack it costs one idempotent 2s re-push (cheap). The ack is
@@ -66,11 +65,6 @@ namespace MultiTerminal.Controls
         /// Event fired when the user clicks the Home button on the status bar.
         /// </summary>
         public event EventHandler HomeRequested;
-
-        /// <summary>
-        /// Event fired when the user clicks the project settings gear next to Home (ticket e20e2ce0).
-        /// </summary>
-        public event EventHandler ProjectSettingsRequested;
 
         /// <summary>
         /// Event fired when the user clicks the Open Folder button on the status bar.
@@ -291,9 +285,6 @@ namespace MultiTerminal.Controls
                             SendMessage($"tokenmeter:{_lastTokenMeterJson}");
                         if (_lastRemoteMode.HasValue)
                             SendMessage($"remoteMode:{(_lastRemoteMode.Value ? "true" : "false")}");
-                        SendMessage($"projectSettings:{(_lastProjectSettingsAvailable ? "true" : "false")}");
-                        SendMessage($"attention:{_lastAttention}");
-                        SendMessage($"github:{_lastGitHubJson}");
 
                         Ready?.Invoke(this, EventArgs.Empty);
                     }
@@ -325,23 +316,10 @@ namespace MultiTerminal.Controls
                         _debugLogService?.Trace("TerminalStatusBar", "Home button clicked");
                         HomeRequested?.Invoke(this, EventArgs.Empty);
                     }
-                    else if (type == "projectSettings")
-                    {
-                        _debugLogService?.Trace("TerminalStatusBar", "Project settings gear clicked");
-                        ProjectSettingsRequested?.Invoke(this, EventArgs.Empty);
-                    }
                     else if (type == "hudToggle")
                     {
                         _debugLogService?.Trace("TerminalStatusBar", "HUD toggle clicked");
                         HudToggleRequested?.Invoke(this, EventArgs.Empty);
-                    }
-                    else if (type == "openGitHub")
-                    {
-                        // Only the target's NAME crosses from the page; MainForm builds the URL from the
-                        // project's own repo (GitHubRepoRef.WebUrl), so the page cannot open anything else.
-                        string target = root.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : null;
-                        if (target == "repo" || target == "issues" || target == "pulls")
-                            GitHubOpenRequested?.Invoke(this, target);
                     }
                     else if (type == "openFolder")
                     {
@@ -371,8 +349,7 @@ namespace MultiTerminal.Controls
         /// <param name="status">Activity status (active, idle, offline)</param>
         /// <param name="projectName">Project name (or null if no project matched)</param>
         /// <param name="projectDescription">Project description (or null)</param>
-        /// <param name="workingOnProject">The active task's project when it differs from <paramref name="projectName"/>, else null (task 19a26090)</param>
-        public void UpdateStatus(string name, string avatarUrl, string activityDescription, string taskTitle, string taskId, string status, string projectName = null, string projectDescription = null, string workingOnProject = null)
+        public void UpdateStatus(string name, string avatarUrl, string activityDescription, string taskTitle, string taskId, string status, string projectName = null, string projectDescription = null)
         {
             _debugLogService?.Trace("TerminalStatusBar", $"UpdateStatus called:");
             _debugLogService?.Trace("TerminalStatusBar", $"  - name: '{name}'");
@@ -393,8 +370,7 @@ namespace MultiTerminal.Controls
                 taskId = taskId ?? "",
                 status = status ?? "idle",
                 projectName = projectName ?? "",
-                projectDescription = projectDescription ?? "",
-                workingOnProject = workingOnProject ?? ""
+                projectDescription = projectDescription ?? ""
             };
 
             string json = JsonSerializer.Serialize(data);
@@ -415,11 +391,12 @@ namespace MultiTerminal.Controls
         /// <summary>
         /// Updates the status line (rows 2 and 3) with Claude Code session data.
         /// </summary>
-        public void UpdateStatusLine(string model, string folder, int? contextPct, int? quota5h = null, int? quota7d = null, int? pace5h = null, int? pace7d = null, string resetIn5h = null)
+        public void UpdateStatusLine(string model, string folder, int? contextPct, int? quota5h = null, int? quota7d = null, int? pace5h = null, int? pace7d = null, string resetIn5h = null, string aiProvider = null)
         {
             var data = new
             {
-                model = model ?? "claude",
+                aiProvider = aiProvider ?? "",
+                model = model ?? "",
                 folder = folder ?? "",
                 contextPct = contextPct,
                 quota5h = quota5h,
@@ -509,52 +486,6 @@ namespace MultiTerminal.Controls
             {
                 SendMessage($"remoteMode:{(enabled ? "true" : "false")}");
             }
-        }
-
-        /// <summary>
-        /// Enables the project settings gear when this pane belongs to a registered project (ticket
-        /// e20e2ce0). Remembered and replayed on 'ready', like <see cref="SetRemoteMode"/>.
-        /// </summary>
-        public void SetProjectSettingsAvailable(bool available)
-        {
-            _lastProjectSettingsAvailable = available;
-            if (_isInitialized)
-                SendMessage($"projectSettings:{(available ? "true" : "false")}");
-        }
-
-        private string _lastGitHubJson = "null";
-
-        /// <summary>A GitHub band link was clicked: "repo", "issues" or "pulls" (task e4924065).</summary>
-        public event EventHandler<string> GitHubOpenRequested;
-
-        /// <summary>
-        /// Shows the project's GitHub band (task e4924065): the repo as <c>owner/name</c>, with its open
-        /// issue and PR counts when both are known. A null repo hides the band. Remembered and replayed
-        /// on 'ready'.
-        /// </summary>
-        public void SetGitHub(string repoFullName, int? openIssues, int? openPullRequests)
-        {
-            string json = string.IsNullOrEmpty(repoFullName)
-                ? "null"
-                : JsonSerializer.Serialize(new { repo = repoFullName, issues = openIssues, prs = openPullRequests });
-            // MainForm refreshes every band once a minute; only a change is sent to the page.
-            if (json == _lastGitHubJson) return;
-            _lastGitHubJson = json;
-            if (_isInitialized)
-                SendMessage($"github:{_lastGitHubJson}");
-        }
-
-        private string _lastAttention = "none";
-
-        /// <summary>
-        /// Tints the header while this pane's agent needs the Owner (task 51a8a17b): "none",
-        /// "yourturn", "permission" or "question". Remembered and replayed on 'ready'.
-        /// </summary>
-        public void SetAttention(string level)
-        {
-            _lastAttention = level ?? "none";
-            if (_isInitialized)
-                SendMessage($"attention:{_lastAttention}");
         }
 
         /// <summary>

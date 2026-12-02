@@ -2,7 +2,7 @@
 
 A Windows desktop workspace for running Codex conversations, coordinating helpers, and managing project work. This fork adapts [John Hickey's MultiTerminal](https://github.com/ClarionLive/multiterminal). The original MIT license, copyright, and third-party notices are retained.
 
-**Release status.** This README documents the maintained Codex Edition and its integration of selected changes through upstream [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1) (November 27, 2026, commit `70549b8`). The Codex Edition application source and installer have yet to be published on this fork. The existing public checkout contains the earlier upstream application.
+**Release status.** This README documents the maintained Codex Edition and its integration of selected changes through upstream [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1) (November 27, 2026, commit `70549b8`). The Codex Edition source is available on this fork’s main branch. See [Building from source](BUILDING.md) for prerequisites and commands.
 
 For individual changes by subsystem, see the [detailed Codex Edition changelog](CODEX-CHANGELOG.md).
 

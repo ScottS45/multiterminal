@@ -175,30 +175,10 @@ namespace MultiTerminal.MCPServer.Models
         /// </summary>
         public int SortOrder { get; set; }
 
-        /// <summary>
-        /// Zero-based indices of SIBLING checklist items that must complete before this
-        /// one can start. Drives the dependency-graph view (task 60665c6c).
-        /// <para>An empty list means "no declared dependencies" — it does NOT mean "depends on
-        /// the previous item". Stored array order is presentation order, not a constraint, and
-        /// <see cref="MultiTerminal.Services.ChecklistGraphBuilder"/> deliberately emits no edge
-        /// for an item with no entries here. Drawing list order as arrows would invent a
-        /// constraint chain nobody declared and assert it more confidently than the plan prose
-        /// does — that is worse than showing no graph at all.</para>
-        /// <para>Agent-authored, so treat as untrusted: out-of-range indices, self-references,
-        /// and cycles are all possible and are dropped (with a warning) by the graph builder
-        /// rather than throwing.</para>
-        /// </summary>
+        /// <summary>Zero-based sibling checklist prerequisites, as explicitly declared.</summary>
         public List<int> DependsOn { get; set; }
 
-        /// <summary>
-        /// Plain-language explanation of this item, written at plan time so a reader can learn
-        /// what the step does instead of approving it on trust (task 60665c6c).
-        /// <para>Deliberately SEPARATE from <see cref="Notes"/>: notes are reviewer-facing and
-        /// carry jargon ("braided methods", "census allowlist"), which is useful but is not
-        /// teaching material. Null when no gloss was written — that is a meaningful distinct
-        /// state from an empty gloss, so this is NOT defaulted in
-        /// <see cref="NormalizeFromLegacy"/>.</para>
-        /// </summary>
+        /// <summary>Existing authored checklist explanation, if available.</summary>
         public ChecklistItemGloss Gloss { get; set; }
 
         /// <summary>
@@ -210,13 +190,6 @@ namespace MultiTerminal.MCPServer.Models
         /// Normalize a legacy item to the enhanced format.
         /// If Status is null, derives it from the Done flag.
         /// If Notes is null, initializes to empty list.
-        /// If DependsOn is null, initializes to empty list (no declared dependencies).
-        /// <para><see cref="Gloss"/> is intentionally NOT defaulted — null means "nobody wrote
-        /// an explanation", which the graph view renders differently from a written-but-blank one.
-        /// It is also the detection signal the gloss backfill keys on (task a455e295): defaulting
-        /// it here would make every un-glossed item look already-handled and permanently suppress
-        /// the backfill. An EXISTING gloss does get its <c>Source</c> canonicalized, because that
-        /// normalizes a field on something already present rather than conjuring the object.</para>
         /// </summary>
         public void NormalizeFromLegacy()
         {
@@ -232,8 +205,6 @@ namespace MultiTerminal.MCPServer.Models
             {
                 DependsOn = new List<int>();
             }
-
-            // Note the null guard: normalize a gloss that exists, never create one.
             Gloss?.NormalizeSource();
         }
     }

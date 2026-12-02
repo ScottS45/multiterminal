@@ -495,6 +495,13 @@
         .modal-overlay.active {
             animation: fadeIn 200ms ease-out;
         }
+        .profile-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));align-items:start;align-content:start;grid-auto-rows:max-content}
+        @media(prefers-reduced-motion:reduce){.profile-card,.modal-overlay.active{animation:none}}
+        .profile-filters{padding:12px 16px;border-bottom:1px solid var(--border-color);display:flex;gap:8px;flex-wrap:wrap}
+        .profile-filters input{flex:1;min-width:160px}.profile-filters select{width:auto}.profile-filters p{width:100%;font-size:12px;color:var(--text-secondary);line-height:1.6}
+        #profileCount{font-size:12px;color:var(--text-secondary);align-self:center}.profile-card{padding:15px!important;cursor:pointer}.profile-card:focus-visible{outline:2px solid #acd5c4}
+        .profile-header{margin-bottom:10px!important}.profile-avatar{width:38px!important;height:38px!important;font-size:19px!important}.profile-name{font-size:15px!important}.profile-bio{margin:9px 0!important;font-size:12px!important;line-height:1.6}
+        .profile-budget{font-size:12px;font-weight:600;color:var(--text-primary)}.profile-budget-note,.profile-edit-hint{display:block;font-size:11px;color:var(--text-secondary);margin-top:5px}.profile-skills summary{font-size:12px;color:var(--text-secondary);cursor:pointer;margin:12px 0}
     </style>
 </head>
 <body>
@@ -512,6 +519,12 @@
             </div>
         </header>
 
+        <div class="profile-filters">
+            <input id="profileSearch" class="form-input" type="search" placeholder="Find a specialist by role, skills or interests" aria-label="Search profiles">
+            <select id="profileClientFilter" class="form-input" aria-label="Filter by model family"><option value="all">All profiles</option><option value="codex">Codex models</option><option value="claude">Claude models</option></select>
+            <span id="profileCount" role="status"></span>
+            <p>Choose by the work you need done. Click a card to edit its instructions, model or effort.</p>
+        </div>
         <!-- Profile Grid -->
         <div class="profile-grid" id="profileGrid">
             <div class="empty-state">
@@ -590,11 +603,22 @@
                     <div class="form-group">
                         <label class="form-label" for="preferredModel">Preferred Model</label>
                         <select class="form-input" id="preferredModel" name="preferredModel">
+                            <optgroup label="Claude Code">
                             <option value="sonnet">Sonnet (default)</option>
                             <option value="opus">Opus</option>
                             <option value="haiku">Haiku</option>
+                            </optgroup>
+                            <optgroup label="Codex" id="codexModels"></optgroup>
                         </select>
-                        <div class="form-help">Claude model used when spawning this agent</div>
+                        <div class="form-help">Model used when launching this profile with the matching AI selected for the project.</div>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" for="preferredReasoningEffort">Reasoning Effort (Codex)</label>
+                        <select class="form-input" id="preferredReasoningEffort" name="preferredReasoningEffort">
+                            <option value="">Use application/model default</option>
+                        </select>
+                        <div class="form-help">Reasoning depth for this profile. Higher effort can take longer. Choices follow the selected model.</div>
                     </div>
 
                     <div class="form-group">
@@ -664,6 +688,9 @@
                     case 'theme':
                         document.body.classList.toggle('light', data === 'light');
                         break;
+                    case 'modelCatalog':
+                        setModelChoices(JSON.parse(data));
+                        break;
                     case 'profiles':
                         ProfileState.profiles = JSON.parse(data);
                         renderProfiles();
@@ -715,6 +742,9 @@
         // ============================================
         // Render Functions
         // ============================================
+        document.getElementById('profileSearch').addEventListener('input', () => renderProfiles());
+        document.getElementById('profileClientFilter').addEventListener('change', () => renderProfiles());
+
         function renderProfiles() {
             const grid = document.getElementById('profileGrid');
 
@@ -729,7 +759,15 @@
                 return;
             }
 
-            grid.innerHTML = ProfileState.profiles.map(profile => {
+            const query = document.getElementById('profileSearch').value.trim().toLowerCase();
+            const client = document.getElementById('profileClientFilter').value;
+            const visible = ProfileState.profiles.filter(profile => {
+                const claude = /^(claude-|sonnet$|opus$|haiku$)/i.test(profile.preferredModel || '');
+                const matches = [profile.displayName, profile.id, profile.role, profile.bio, ...(profile.skills || []), ...(profile.interests || [])].join(' ').toLowerCase().includes(query);
+                return matches && (client === 'all' || (client === 'claude' ? claude : !claude));
+            }).sort((a,b) => (a.role || a.displayName || a.id).localeCompare(b.role || b.displayName || b.id));
+            document.getElementById('profileCount').textContent = `Showing ${visible.length} of ${ProfileState.profiles.length}`;
+            grid.innerHTML = visible.map(profile => {
                 const memberId = (profile.id || '').toLowerCase();
                 const memberColor = memberColors[memberId] || '#6b7280';
                 const displayName = profile.displayName || profile.id || 'Unknown';
@@ -742,7 +780,7 @@
                     : '';
 
                 return `
-                    <div class="profile-card" data-profile-id="${profile.id}" style="--member-color: ${memberColor};">
+                    <div class="profile-card" role="button" tabindex="0" aria-label="Edit ${escapeHtml(profile.role || displayName)} profile" data-profile-id="${escapeHtml(profile.id)}" style="--member-color: ${memberColor};">
                         <div class="profile-header">
                             <div class="profile-avatar" style="background: ${memberColor};">
                                 ${profile.avatarUrl
@@ -750,12 +788,16 @@
                                     : initial}
                             </div>
                             <div class="profile-info">
-                                <div class="profile-name">${escapeHtml(displayName)}${teamLeadBadge}</div>
-                                ${profile.role ? `<div class="profile-role">${escapeHtml(profile.role)}</div>` : ''}
+                                <div class="profile-name">${escapeHtml(profile.role || displayName)}</div>
+                                <div class="profile-role">${escapeHtml(displayName)} ${teamLeadBadge}</div>
                             </div>
                         </div>
 
-                        ${profile.bio ? `<div class="profile-bio">${escapeHtml(profile.bio)}</div>` : ''}
+                        <div class="profile-budget">${escapeHtml(profile.preferredModel || 'Client default')} &middot; ${escapeHtml(({xhigh:'Extra high', high:'High', medium:'Medium', low:'Low', max:'Max', ultra:'Ultra'})[profile.preferredReasoningEffort] || 'Default effort')}</div>
+                        <div class="profile-budget-note">${escapeHtml(profile.guide?.budget || 'Model preference')}</div>
+                        ${profile.bio ? `<div class="profile-bio"><strong>Use for:</strong> ${escapeHtml(profile.bio)}</div>` : ''}
+                        <div class="profile-bio"><strong>Result:</strong> ${escapeHtml(profile.guide?.result || 'Project work with evidence and validation.')}</div>
+                        <details class="profile-skills"><summary>Skills and interests</summary>
 
                         ${skills.length > 0 ? `
                             <div class="profile-section">
@@ -774,9 +816,13 @@
                                 </div>
                             </div>
                         ` : ''}
+                        </details><span class="profile-edit-hint">Edit profile &rarr;</span>
                     </div>
                 `;
             }).join('');
+            if (!visible.length) grid.innerHTML = '<div class="empty-state">No matching specialists. Try another skill or clear the filter.</div>';
+            grid.querySelectorAll('details').forEach(details => details.addEventListener('click', event => event.stopPropagation()));
+            grid.querySelectorAll('.profile-card').forEach(card => card.addEventListener('keydown', event => { if (event.target === card && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); card.click(); } }));
 
             // Attach click handlers
             grid.querySelectorAll('.profile-card').forEach(card => {
@@ -803,12 +849,52 @@
             ProfileState.isEditing = false;
             document.getElementById('modalTitle').textContent = 'Create Profile';
             document.getElementById('profileForm').reset();
+            setReasoningEffort('');
             document.getElementById('profileId').value = '';
             document.getElementById('isTeamLead').checked = false;
             updateAvatarPreview('', '');
             document.getElementById('deleteProfileBtn').style.display = 'none'; // Hide delete button for new profiles
             document.getElementById('profileModal').classList.add('active');
         }
+
+        const modelEfforts = new Map();
+
+        function setModelChoices(models) {
+            const select = document.getElementById('preferredModel');
+            const selected = select.value;
+            const group = document.getElementById('codexModels');
+            group.replaceChildren();
+            modelEfforts.clear();
+            models.forEach(model => {
+                group.appendChild(new Option(model.displayName, model.id));
+                modelEfforts.set(model.id, model.reasoningEfforts || []);
+            });
+            selectProfileModel(selected);
+        }
+
+        function selectProfileModel(value) {
+            const select = document.getElementById('preferredModel');
+            value = value || 'sonnet';
+            if (![...select.options].some(option => option.value === value)) {
+                select.add(new Option(value + ' (saved)', value));
+            }
+            select.value = value;
+            setReasoningEffort(document.getElementById('preferredReasoningEffort').value);
+        }
+
+        function setReasoningEffort(saved) {
+            const select = document.getElementById('preferredReasoningEffort');
+            const model = document.getElementById('preferredModel').value;
+            const choices = modelEfforts.get(model) || [];
+            select.replaceChildren(new Option('Use application/model default', ''));
+            const labels = {low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum', ultra: 'Ultra'};
+            choices.forEach(effort => select.add(new Option(labels[effort] || effort, effort)));
+            if (saved && !choices.includes(saved)) select.add(new Option(saved + ' (saved)', saved));
+            select.value = saved || '';
+            select.disabled = ['sonnet', 'opus', 'haiku'].includes(model) || model.startsWith('claude-');
+        }
+
+        document.getElementById('preferredModel').addEventListener('change', () => setReasoningEffort(''));
 
         function openEditModal(profile) {
             ProfileState.currentProfile = profile;
@@ -824,7 +910,8 @@
             document.getElementById('bio').value = profile.bio || '';
             document.getElementById('skills').value = (profile.skills || []).join(', ');
             document.getElementById('interests').value = (profile.interests || []).join(', ');
-            document.getElementById('preferredModel').value = profile.preferredModel || 'sonnet';
+            selectProfileModel(profile.preferredModel);
+            setReasoningEffort(profile.preferredReasoningEffort || "");
             document.getElementById('isTeamLead').checked = profile.isTeamLead || false;
             document.getElementById('agentInstructions').value = profile.agentInstructions || '';
 
@@ -887,6 +974,7 @@
                 skills: skills,
                 interests: interests,
                 preferredModel: preferredModel || 'sonnet',
+                preferredReasoningEffort: document.getElementById('preferredReasoningEffort').value,
                 agentInstructions: agentInstructions || null,
                 isTeamLead: isTeamLead
             };

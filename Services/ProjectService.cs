@@ -206,6 +206,11 @@ namespace MultiTerminal.Services
                 project.Path = canonicalRoot;
             }
 
+            // This edition stores coordination metadata only in its isolated database.
+            _projectDb.SaveRichProject(project);
+            ProjectUpdated?.Invoke(this, new ProjectEventArgs(project));
+            return;
+#pragma warning disable CS0162
             // Ensure .claude folder exists
             string claudeFolder = Path.Combine(project.Path, ".claude");
             // CA3003: project.Path is an app-managed Project object path, assigned at
@@ -227,35 +232,7 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Auto-registers a project discovered in a terminal's working directory by re-saving the folder's
-        /// OWN project.json under its own id. Skipped (returns false) when the file has no id, or when that
-        /// id is already registered at a different folder: the folder is then a copy, clone or move of
-        /// another project, and the re-save would rebind that project's row to this folder
-        /// (task 9f95ab0c Run 2). Returns true when it registered.
-        /// </summary>
-        public bool AutoRegisterDiscoveredProject(string directory, Project discovered)
-        {
-            if (discovered == null || string.IsNullOrEmpty(directory) || string.IsNullOrWhiteSpace(discovered.Id))
-                return false;
-
-            var registered = _projectDb.GetRichProject(discovered.Id);
-            if (registered != null)
-            {
-                // SaveProject stores a worktree folder as its repo root, so compare against that.
-                string folder = WorktreeLayout.TryResolveStableProjectPath(directory, discovered.SourcePath, out var stable) ? stable : directory;
-                if (!ExistingProjectDetector.PathsEqual(registered.Path, folder))
-                    return false;
-            }
-
-            SaveProject(discovered);
-            return true;
-        }
-
-        /// <summary>
-        /// Registers a new project (creates .claude/project.json, upserts to SQLite). Unguarded: it writes a
-        /// fresh project.json (new id) over whatever the folder holds, so nothing in the app calls it any
-        /// more (task 9f95ab0c Run 2 moved the Project Manager to MessageBroker.CreateProject). Create
-        /// projects through the broker, which checks the folder under its create lock.
+        /// Registers a new project (creates .claude/project.json, upserts to SQLite).
         /// </summary>
         public Project RegisterProject(string path, string name, string description = null)
         {
@@ -287,7 +264,7 @@ namespace MultiTerminal.Services
             if (deleteLocalConfig && !string.IsNullOrEmpty(richProject.Path))
             {
                 string configPath = GetProjectConfigPath(richProject.Path);
-                if (File.Exists(configPath))
+                if (!CodexEdition.Enabled && File.Exists(configPath))
                 {
                     try
                     {
@@ -304,45 +281,6 @@ namespace MultiTerminal.Services
 
             ProjectRemoved?.Invoke(this, new ProjectEventArgs(richProject));
             RegistryChangedExternally?.Invoke(this, EventArgs.Empty);
-        }
-
-        /// <summary>
-        /// Raises the same notifications as <see cref="UnregisterProject"/> for a project whose row was
-        /// already removed elsewhere (task 9f95ab0c Run 4: MessageBroker.UndoProjectCreate), so
-        /// CodeGraphWatcher and other registry listeners reconcile and stop watching its folder. Each handler
-        /// is invoked on its own (Run 5): one throwing subscriber cannot stop the others, or the
-        /// RegistryChangedExternally that follows. Returns the subscribers' exceptions for the caller to log.
-        /// </summary>
-        public IReadOnlyList<Exception> NotifyProjectRemoved(Project project)
-        {
-            var failures = new List<Exception>();
-            if (project == null)
-                return failures;
-
-            var args = new ProjectEventArgs(project);
-            foreach (var handler in ProjectRemoved?.GetInvocationList() ?? Array.Empty<Delegate>())
-            {
-                try
-                {
-                    ((EventHandler<ProjectEventArgs>)handler)(this, args);
-                }
-                catch (Exception ex)
-                {
-                    failures.Add(ex);
-                }
-            }
-            foreach (var handler in RegistryChangedExternally?.GetInvocationList() ?? Array.Empty<Delegate>())
-            {
-                try
-                {
-                    ((EventHandler)handler)(this, EventArgs.Empty);
-                }
-                catch (Exception ex)
-                {
-                    failures.Add(ex);
-                }
-            }
-            return failures;
         }
 
         /// <summary>
@@ -369,7 +307,7 @@ namespace MultiTerminal.Services
                         _projectDb.UpdateLastOpened(richProject.Id, stampedAt);
 
                         // Also update the portable project.json if it exists
-                        if (!string.IsNullOrEmpty(richProject.Path))
+                        if (!CodexEdition.Enabled && !string.IsNullOrEmpty(richProject.Path))
                         {
                             var fileProject = LoadProject(richProject.Path);
                             if (fileProject != null)
@@ -417,7 +355,7 @@ namespace MultiTerminal.Services
                 _projectDb.SaveRichProject(richProject);
 
                 // Also update the portable project.json if it exists
-                if (!string.IsNullOrEmpty(richProject.Path))
+                if (!CodexEdition.Enabled && !string.IsNullOrEmpty(richProject.Path))
                 {
                     var fileProject = LoadProject(richProject.Path);
                     if (fileProject != null)
@@ -429,113 +367,6 @@ namespace MultiTerminal.Services
                         catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[ProjectService] Failed to update project.json isPinned: {ex.Message}"); }
                     }
                 }
-            }
-        }
-
-        /// <summary>
-        /// Rewrites the name and/or description in a folder's .claude/project.json, and nothing else
-        /// (task 9f95ab0c: a rename must reach the file as well as the database row). Writes the file
-        /// only, like <see cref="ToggleProjectPinned"/> — NOT through <see cref="SaveProject"/>, whose
-        /// SaveRichProject upsert would push the file's stale isPinned and its unserialized
-        /// gitAutoCommit back over the database. Returns false, writing nothing, when the folder has
-        /// no project.json or the file answers to a different id.
-        /// </summary>
-        public bool UpdateProjectJsonNameAndDescription(string projectPath, string projectId, string name, string description)
-        {
-            var fileProject = LoadProject(projectPath);
-            if (fileProject == null || !string.Equals(fileProject.Id, projectId, StringComparison.Ordinal))
-                return false;
-
-            if (!string.IsNullOrWhiteSpace(name))
-                fileProject.Name = name;
-            if (description != null)
-                fileProject.Description = description;
-
-            // CA3003: projectPath is an app-managed project root from the database, not web input.
-#pragma warning disable CA3003
-            File.WriteAllText(GetProjectConfigPath(projectPath), SerializeProjectJson(fileProject));
-#pragma warning restore CA3003
-            return true;
-        }
-
-        /// <summary>
-        /// Rewrites the Claude profile name in a folder's .claude/project.json, and nothing else
-        /// (ticket c8ee0eec). File only, like <see cref="UpdateProjectJsonNameAndDescription"/>: the
-        /// database value is set by ProjectDatabase.SetClaudeProfile. Returns false, writing nothing,
-        /// when the folder has no project.json or the file answers to a different id.
-        /// </summary>
-        public bool UpdateProjectJsonClaudeProfile(string projectPath, string projectId, string profileName)
-        {
-            var fileProject = LoadProject(projectPath);
-            if (fileProject == null || !string.Equals(fileProject.Id, projectId, StringComparison.Ordinal))
-                return false;
-
-            fileProject.ClaudeProfile = profileName;
-
-            // CA3003: projectPath is an app-managed project root from the database, not web input.
-#pragma warning disable CA3003
-            File.WriteAllText(GetProjectConfigPath(projectPath), SerializeProjectJson(fileProject));
-#pragma warning restore CA3003
-            return true;
-        }
-
-        /// <summary>
-        /// Applies <paramref name="mutate"/> to a folder's .claude/project.json and writes it back, touching
-        /// nothing else (ticket e20e2ce0: the project settings form's file sync). File only, like
-        /// <see cref="UpdateProjectJsonClaudeProfile"/>, and for the same reason: going through
-        /// <see cref="SaveProject"/> would push the file's values, including its unserialized gitAutoCommit,
-        /// back over the database row the form just wrote.
-        /// </summary>
-        /// <returns>False, writing nothing, when the folder has no project.json or the file answers to a
-        /// different id.</returns>
-        public bool UpdateProjectJson(string projectPath, string projectId, Action<Project> mutate)
-        {
-            if (mutate == null || string.IsNullOrWhiteSpace(projectPath) || !IsProjectDirectory(projectPath))
-                return false;
-
-            var fileProject = LoadProject(projectPath);
-            if (fileProject == null || !string.Equals(fileProject.Id, projectId, StringComparison.Ordinal))
-                return false;
-
-            mutate(fileProject);
-
-            // CA3003: projectPath is an app-managed project root from the database, not web input.
-#pragma warning disable CA3003
-            File.WriteAllText(GetProjectConfigPath(projectPath), SerializeProjectJson(fileProject));
-#pragma warning restore CA3003
-            return true;
-        }
-
-        /// <summary>
-        /// Brings a folder's project.json copy of the Claude profile name into line with the database
-        /// value (ticket c8ee0eec), and says so when it cannot. The database is the authority and is NOT
-        /// touched here; this only stops the portable copy going stale, which matters when the folder is
-        /// imported again or carried to another machine.
-        /// </summary>
-        /// <returns>Null when the copy now matches, or there is no project.json to be stale. Otherwise
-        /// one sentence saying why the file still disagrees.</returns>
-        public string SyncProjectJsonClaudeProfile(string projectPath, string projectId, string profileName)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(projectPath) || !IsProjectDirectory(projectPath))
-                    return null;
-
-                var fileProject = LoadProject(projectPath);
-                if (fileProject == null)
-                    return $"the file in '{projectPath}' could not be read";
-                if (!string.Equals(fileProject.Id, projectId, StringComparison.Ordinal))
-                    return $"the file in '{projectPath}' belongs to a different project id ('{fileProject.Id}')";
-                if (string.Equals(Models.ClaudeProfile.NormalizeName(fileProject.ClaudeProfile), Models.ClaudeProfile.NormalizeName(profileName), StringComparison.OrdinalIgnoreCase))
-                    return null;
-
-                return UpdateProjectJsonClaudeProfile(projectPath, projectId, profileName)
-                    ? null
-                    : $"the file in '{projectPath}' could not be updated";
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException || ex is System.Security.SecurityException)
-            {
-                return $"writing the file in '{projectPath}' failed: {ex.Message}";
             }
         }
 
@@ -558,7 +389,7 @@ namespace MultiTerminal.Services
                 _projectDb.SaveRichProject(richProject);
 
                 // Also update the portable project.json if it exists (keeps it from reverting the DB).
-                if (!string.IsNullOrEmpty(richProject.Path))
+                if (!CodexEdition.Enabled && !string.IsNullOrEmpty(richProject.Path))
                 {
                     var fileProject = LoadProject(richProject.Path);
                     if (fileProject != null)
@@ -743,13 +574,6 @@ namespace MultiTerminal.Services
             // gitDefaultBranch / gitAutoCommit). Serializing it here let a stale on-disk value
             // re-assert itself through LoadProject -> SaveProject -> SaveRichProject (COALESCE),
             // silently reverting account changes/clears made via the edit dialog.
-            // claudeProfile (ticket c8ee0eec) IS written, as a NAME, so a project carried to another
-            // machine or re-imported keeps its profile. The key is omitted for Default, and an absent
-            // key reads as Default. The stale-value problem above cannot recur: SaveRichProject uses
-            // the file's value only when it inserts a new row.
-            string claudeProfile = Models.ClaudeProfile.NormalizeName(project.ClaudeProfile);
-            if (claudeProfile != null)
-                sb.AppendLine($"  \"claudeProfile\": {JsonEscape(claudeProfile)},");
             sb.AppendLine("  \"prompts\": [");
 
             for (int i = 0; i < project.Prompts.Count; i++)
@@ -827,36 +651,11 @@ namespace MultiTerminal.Services
             if (!json.StartsWith("{"))
                 return null;
 
-            try
-            {
-                return ParseProjectObject(json);
-            }
-            catch (FormatException ex)
-            {
-                // Malformed (task 9f95ab0c): null, never a half-filled Project carrying an id read from garbage.
-                System.Diagnostics.Debug.WriteLine($"[ProjectService] Malformed project.json: {ex.Message}");
-                return null;
-            }
-        }
-
-        // Every loop in this parser family must advance pos on each iteration. One that cannot (a token it
-        // has no rule for) throws instead of spinning: `{ this is not json ]]` hung the UI thread forever
-        // (task 9f95ab0c). Throwing rather than returning stops an outer loop from resuming at the bad
-        // token: `{"prompts":[{{}}]}` would otherwise be accepted as a half-read project.
-        private static void RequireProgress(int before, int pos)
-        {
-            if (pos == before)
-                throw new FormatException("project.json is malformed at offset " + pos);
-        }
-
-        private Project ParseProjectObject(string json)
-        {
             var project = new Project();
             int pos = 1;
 
             while (pos < json.Length && json[pos] != '}')
             {
-                int iterationStart = pos;
                 SkipWhitespace(json, ref pos);
                 if (pos >= json.Length || json[pos] == '}')
                     break;
@@ -906,9 +705,6 @@ namespace MultiTerminal.Services
                         case "defaultterminal":
                             project.DefaultTerminal = TerminalKindHelper.Normalize(ParseJsonString(json, ref pos));
                             break;
-                        case "claudeprofile":
-                            project.ClaudeProfile = Models.ClaudeProfile.NormalizeName(ParseJsonString(json, ref pos));
-                            break;
                         case "sourcecontrolaccountid":
                             // Consume-and-discard: SQLite is the source of truth for this field
                             // (no longer serialized). Existing on-disk project.json files may still
@@ -936,12 +732,7 @@ namespace MultiTerminal.Services
                 SkipWhitespace(json, ref pos);
                 if (pos < json.Length && json[pos] == ',')
                     pos++;
-                RequireProgress(iterationStart, pos);
             }
-
-            // Ran off the end without the closing brace: truncated, e.g. `{"id":"abc"`.
-            if (pos >= json.Length)
-                throw new FormatException("project.json has no closing brace");
 
             return project;
         }
@@ -958,7 +749,6 @@ namespace MultiTerminal.Services
 
             while (pos < json.Length)
             {
-                int iterationStart = pos;
                 SkipWhitespace(json, ref pos);
                 if (pos >= json.Length || json[pos] == ']')
                     break;
@@ -973,7 +763,6 @@ namespace MultiTerminal.Services
                 SkipWhitespace(json, ref pos);
                 if (pos < json.Length && json[pos] == ',')
                     pos++;
-                RequireProgress(iterationStart, pos);
             }
 
             if (pos < json.Length && json[pos] == ']')
@@ -992,7 +781,6 @@ namespace MultiTerminal.Services
 
             while (pos < json.Length && json[pos] != '}')
             {
-                int iterationStart = pos;
                 SkipWhitespace(json, ref pos);
                 if (pos >= json.Length || json[pos] == '}')
                     break;
@@ -1038,7 +826,6 @@ namespace MultiTerminal.Services
                 SkipWhitespace(json, ref pos);
                 if (pos < json.Length && json[pos] == ',')
                     pos++;
-                RequireProgress(iterationStart, pos);
             }
 
             if (pos < json.Length && json[pos] == '}')
@@ -1062,15 +849,9 @@ namespace MultiTerminal.Services
 
             while (pos < json.Length && json[pos] != '}')
             {
-                int iterationStart = pos;
                 SkipWhitespace(json, ref pos);
                 if (pos >= json.Length || json[pos] == '}')
                     break;
-
-                // Unlike the other object loops, the else-branch below skips whatever follows a missing
-                // key, so `{"team":{x}}` advanced past the garbage and parsed as valid. Demand a real key.
-                if (json[pos] != '"')
-                    throw new FormatException("project.json team object has a non-string key at offset " + pos);
 
                 string key = ParseJsonString(json, ref pos);
                 SkipWhitespace(json, ref pos);
@@ -1080,10 +861,7 @@ namespace MultiTerminal.Services
 
                 SkipWhitespace(json, ref pos);
 
-                // ParseStringArray returns without advancing on anything but '[', which would leave the value
-                // to be read as the next key and trip the quoted-key check above. A non-array agents value
-                // (null, a number, an object) is valid JSON and loads as an empty team, as it always did.
-                if (key != null && key.ToLowerInvariant() == "agents" && pos < json.Length && json[pos] == '[')
+                if (key != null && key.ToLowerInvariant() == "agents")
                 {
                     agents = ParseStringArray(json, ref pos);
                 }
@@ -1095,7 +873,6 @@ namespace MultiTerminal.Services
                 SkipWhitespace(json, ref pos);
                 if (pos < json.Length && json[pos] == ',')
                     pos++;
-                RequireProgress(iterationStart, pos);
             }
 
             if (pos < json.Length && json[pos] == '}')
@@ -1116,7 +893,6 @@ namespace MultiTerminal.Services
 
             while (pos < json.Length)
             {
-                int iterationStart = pos;
                 SkipWhitespace(json, ref pos);
                 if (pos >= json.Length || json[pos] == ']')
                     break;
@@ -1137,7 +913,6 @@ namespace MultiTerminal.Services
                 SkipWhitespace(json, ref pos);
                 if (pos < json.Length && json[pos] == ',')
                     pos++;
-                RequireProgress(iterationStart, pos);
             }
 
             if (pos < json.Length && json[pos] == ']')
@@ -1240,29 +1015,49 @@ namespace MultiTerminal.Services
             {
                 ParseJsonString(json, ref pos);
             }
-            else if (c == '{' || c == '[')
+            else if (c == '{')
             {
-                // One stack of expected closers, not a depth count per bracket kind: counting only '['
-                // walked `[{]` as balanced and let `{"hooks":[{]}` parse as a valid project (task 9f95ab0c).
-                var closers = new Stack<char>();
-                while (pos < json.Length)
+                int depth = 1;
+                pos++;
+                while (pos < json.Length && depth > 0)
                 {
-                    char ch = json[pos];
-                    if (ch == '{' || ch == '[')
+                    if (json[pos] == '{')
                     {
-                        closers.Push(ch == '{' ? '}' : ']');
+                        depth++;
                         pos++;
                     }
-                    else if (ch == '}' || ch == ']')
+                    else if (json[pos] == '}')
                     {
-                        if (ch != closers.Peek())
-                            throw new FormatException("project.json has mismatched brackets at offset " + pos);
-                        closers.Pop();
+                        depth--;
                         pos++;
-                        if (closers.Count == 0)
-                            break;
                     }
-                    else if (ch == '"')
+                    else if (json[pos] == '"')
+                    {
+                        ParseJsonString(json, ref pos);
+                    }
+                    else
+                    {
+                        pos++;
+                    }
+                }
+            }
+            else if (c == '[')
+            {
+                int depth = 1;
+                pos++;
+                while (pos < json.Length && depth > 0)
+                {
+                    if (json[pos] == '[')
+                    {
+                        depth++;
+                        pos++;
+                    }
+                    else if (json[pos] == ']')
+                    {
+                        depth--;
+                        pos++;
+                    }
+                    else if (json[pos] == '"')
                     {
                         ParseJsonString(json, ref pos);
                     }

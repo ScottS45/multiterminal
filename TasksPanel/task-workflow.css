@@ -1,0 +1,25 @@
+.header, .header-left { flex-wrap: wrap; gap: 8px; }
+.workflow-overlay { position: fixed; inset: 0; z-index: 400; display: none; align-items: center; justify-content: center; padding: 16px; background: rgba(0,0,0,.6); }
+.workflow-overlay.open { display: flex; }
+.workflow-dialog { width: min(660px,100%); max-height: 90vh; overflow: auto; padding: 20px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-color,#252526); color: var(--text-color,#eee); box-shadow: 0 16px 50px #0006; }
+body.light .workflow-dialog { background: #fff; color: #222; }
+.workflow-dialog h2 { margin: 0 0 8px; font-size: 18px; }
+.workflow-help, .profile-choice-meta { color: var(--timestamp-color,#aaa); font-size: 12px; line-height: 1.5; }
+.workflow-dialog label { display: block; margin-top: 14px; font-size: 12px; font-weight: 600; }
+.workflow-dialog input, .workflow-dialog textarea, .workflow-dialog select { box-sizing: border-box; width: 100%; margin-top: 5px; padding: 9px; color: inherit; background: var(--input-bg,#1e1e1e); border: 1px solid var(--border-color,#555); border-radius: 6px; font: inherit; }
+body.light .workflow-dialog input, body.light .workflow-dialog textarea, body.light .workflow-dialog select { background: #f7f7f7; }
+.workflow-dialog textarea { min-height: 110px; resize: vertical; }
+.workflow-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.workflow-button { padding: 8px 12px; border: 1px solid var(--border-color,#555); border-radius: 6px; cursor: pointer; color: inherit; background: transparent; }
+.workflow-button.primary { background: #387abd; border-color: #387abd; color: #fff; }
+.workflow-button:disabled { opacity: .5; cursor: default; }
+.workflow-error { color: #f48b82; font-size: 12px; margin-top: 10px; }
+.workflow-profile-summary { margin: 7px 0; font-size: 12px; line-height: 1.6; }
+.profile-choice-list { display: grid; gap: 9px; margin-top: 12px; max-height: 48vh; overflow: auto; }
+.profile-choice { text-align: left; padding: 12px; border: 1px solid var(--border-color,#555); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+.profile-choice.selected { border-color: #79b8ff; box-shadow: inset 0 0 0 1px #79b8ff; background: #387abd20; }
+.profile-choice-name { font-size: 14px; font-weight: 700; }
+.profile-choice-role { font-size: 12px; margin: 4px 0; font-weight: 600; }
+.profile-choice-tags { font-size: 11px; line-height: 1.7; margin-top: 7px; }
+.profile-choice-tags span { display: inline-block; margin: 2px 4px 0 0; padding: 1px 5px; border-radius: 4px; background: #7ba9e018; }
+.profile-role-hint { font-size: 11px; color: var(--timestamp-color,#aaa); margin-left: 5px; }

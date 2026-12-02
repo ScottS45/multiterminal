@@ -35,7 +35,6 @@
         <div class="nav-section-title">Features</div>
         <a href="features.html" class="nav-link">Features</a>
         <a href="worktrees.html" class="nav-link">Git Worktrees</a>
-        <a href="claude-profiles.html" class="nav-link">Claude Profiles</a>
         <a href="multi-connect.html" class="nav-link">Multi-Connect (Phone)</a>
         <a href="presence.html" class="nav-link">Presence Sensors</a>
         <a href="code-graph.html" class="nav-link">Code Graph</a>
@@ -170,7 +169,7 @@ claude plugin install multiterminal@multiterminal-marketplace
 
 # Later, to pull updates
 claude plugin marketplace update multiterminal-marketplace</code></pre>
-        <p>Or use the interactive <code>/plugin</code> menu inside Claude Code and pick <strong>multiterminal</strong> from the <code>multiterminal-marketplace</code> source. Requirements: a <strong>recent Claude Code version</strong> — one that supports the args-array hook form (<code>args: string[]</code>) and plugin channels, <strong>Node.js 24</strong> on <code>PATH</code> (hooks and the MCP server run under Node; the bundled DB binary the hooks use is built for Node 24, so on any other major version the activity feed, Attention clearing and session state stop working), and for that DB binary, a <strong>win32-x64</strong> runtime (other platforms work after a one-line <code>npm rebuild</code>).</p>
+        <p>Or use the interactive <code>/plugin</code> menu inside Claude Code and pick <strong>multiterminal</strong> from the <code>multiterminal-marketplace</code> source. Requirements: a <strong>recent Claude Code version</strong> — one that supports the args-array hook form (<code>args: string[]</code>) and plugin channels, <strong>Node.js 18+</strong> on <code>PATH</code> (hooks and the channel server run under Node), and for the bundled DB binary, a <strong>win32-x64</strong> runtime (other platforms work after a one-line <code>npm rebuild</code>).</p>
 
         <h2 id="relationship">Plugin vs. the desktop app</h2>
         <p>MultiTerminal has two halves that work together:</p>

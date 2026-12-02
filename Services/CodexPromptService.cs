@@ -39,8 +39,8 @@ namespace MultiTerminal.Services
         // Bump these when the corresponding default below changes. The number
         // is meaningful only when compared against an on-disk MT-MANAGED-*
         // marker that was written by an earlier shipping version of MT.
-        private const int CurrentPromptVersion = 2;
-        private const int CurrentLauncherVersion = 3;
+        private const int CurrentPromptVersion = 8;
+        private const int CurrentLauncherVersion = 10;
 
         private static readonly Regex PromptMarkerRegex = new Regex(
             @"^<!--\s*MT-MANAGED-PROMPT\s+v=(\d+)\s*-->",
@@ -285,11 +285,20 @@ namespace MultiTerminal.Services
 
         private static string GetCodexScaffoldingDir()
         {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string appData = global::MultiTerminal.Services.CodexEdition.RoamingRoot;
             return Path.Combine(appData, "multiterminal", "codex");
         }
 
-        private const string DefaultStartupPrompt = @"<!-- MT-MANAGED-PROMPT v=2 -->
+        internal const string BoardGuidance = "Do straightforward work directly. For substantial work with independent activities, dependencies or handoffs, use the project Task Board as the assignment record. Reuse existing tasks or create outcome-sized tasks with create_task, record dependencies with add_task_relationship, and claim authorized work using your registered identity. A claim or Assign does not send work. Track blockers and next steps with update_task_continuation, record accepted evidence with update_task_summary, and use the current owner and revision for status changes. Complete only verified requirements. Leave unfinished work actionable and continue independent work without duplicate plans or status polling. When asked to show a visual proposal, create a rendered design. Use self-contained static HTML with inline CSS and embedded images for application layouts, Clarion windows and dialogs, template configuration screens, design alternatives, reports, dashboards, charts, and diagrams. Use real screenshots when showing an existing application. Reuse project visual conventions and save proposals in the project's artifact or evaluation folder. Present each proposal with a descriptive project-local Markdown link so the user can open the HTML popup directly. Include each alternative as an individually named link. Put the same links in the task summary or test results so they appear on the Task Board and survive a handoff. Keep artifact contents out of agent messages when a link suffices. Ask for approval when the assignment calls for it. Viewing a proposal has no effect on its approval status.";
+
+        // These policies are shared across the terminal, conversation and exported native roles.
+        internal const string DevelopmentGuidance = @"Read the applicable Codex, workspace, and owning-project instructions. Follow the projects source and data boundaries, use its recommended native tools, and verify the result. Record relevant evidence and any remaining limits in the project’s established location.";
+
+        internal const string DelegationGuidance = @"For substantial assignments, actively look for bounded work that an available lower-consumption specialist can complete reliably. Keep simple work direct. Prefer Sol for architecture, complex diagnosis and difficult decisions, Terra for defined implementation, integration and maintenance, and Luna for focused research, documentation, tool execution, indexing, inventories, straightforward audits and verification. Use the installed role's configured model and effort. Escalate genuine complexity or repeated failure. Accept verified helper evidence and check integration without repeating the assignment or requiring an independent AI review.
+
+Before spawning, check the current team's idle helpers. Send one bounded native follow-up to a suitable existing helper for related work in the same project when its role, model, tools and retained context still fit. Use a fresh isolated helper for unrelated work, a different specialization or costly stale context. After accepting results, close the native helper if the host provides that operation and no related follow-up is expected. Use existing native collaboration and Task Board ownership. On a delegated board task, keep ownership under your registered identity, claim it before dispatch and copy the Native assignment header from get_task_detail as the first line of the native spawn or follow-up prompt. Give one bounded assignment with the expected result, owning project and authoritative source locations, established findings, required policy and evidence paths, applicable tools, authorization limits and acceptance checks. Designate one writer per task. Use fork_turns=""none"" or fork_context=false on the older schema. Supply essential context in the handoff and use full inheritance only when essential context cannot be conveyed reliably. Use completion events or the established bounded wait and continue independent work without polling. Record verified results or continuation notes on the existing card.";
+
+        private const string DefaultStartupPrompt = @"<!-- MT-MANAGED-PROMPT v=8 -->
 You are **{{NAME}}**, a team member in a MultiTerminal coordination session.
 
 ## Pre-flight check (read first)
@@ -325,7 +334,7 @@ You are a team member, not the Owner. Don't:
 - Claim kanban tasks on your own — wait for the user or team lead to assign work.
 - Make architectural decisions or start coding unprompted.
 
-If a task is assigned to you, confirm with the user before starting.
+Work within the authorization already given by Scott or the lead. One designated writer per task; other specialists are read-only. Do not ask for the same authorization again.
 
 ## Tools you have via the multiterminal MCP server
 
@@ -337,14 +346,25 @@ MultiTerminal has TWO distinct message stores. They are separate queues — poll
   - `get_inbox`, `reply_to_inbox`, `mark_inbox_read`
 - Kanban: `list_tasks`, `get_task_detail`, `claim_task`, `update_task_checklist`
 - Knowledge base: `query_knowledge`, `add_knowledge`
+- Per-project evidence: `project_intelligence_status`, `search_project_intelligence`, `project_dependency_impact`; topic wikis: `generate_project_wiki`, `list_project_wiki`, `get_project_wiki`. Supply the registered project ID, preserve evidence labels and reuse retrieved context.
 - Team roster: `get_team_roster`
+
+" + BoardGuidance + @"
 
 ## Project context
 
-Your working directory is `{{CWD}}`. If an `AGENTS.md` file exists at the project root, read it for project-specific guidance.
+Read-only research is the default. Never build, import TXA, mutate production databases, edit calibration files or operate vehicle hardware without task-specific authorization. Existing project rules and preflight skills apply. Never use SQL wildcard projections. Keep one designated writer and project-scoped evidence; do not upload project documents to hosted memory/research services. For F150, the research-only phase remains in force and READ_LOCAL MCP methods may still write caches.
+
+Your working directory is `{{CWD}}`.
+
+## Shared development and delegation
+
+" + DevelopmentGuidance + @"
+
+" + DelegationGuidance + @"
 ";
 
-        private const string DefaultLaunchScript = @"# MT-MANAGED-LAUNCHER v=3
+        private const string DefaultLaunchScript = @"# MT-MANAGED-LAUNCHER v=10
 # MultiTerminal Codex launcher.
 # Reads the startup prompt template, substitutes env-var placeholders,
 # and invokes `codex` with the expanded prompt as the initial user message.
@@ -354,7 +374,7 @@ Your working directory is `{{CWD}}`. If an `AGENTS.md` file exists at the projec
 # MT-MANAGED-LAUNCHER marker line — MT will then preserve the file.
 # Delete the file to get the current default on the next launch.
 
-param()
+param([ValidateSet('codex','claude-code')][string]$Provider = 'codex')
 
 $ErrorActionPreference = 'Continue'
 
@@ -362,11 +382,11 @@ $ErrorActionPreference = 'Continue'
 # Empty NAME/DOC_ID would let Codex call register_terminal with empty
 # values or poll the wrong inbox key — silent wrong-answer paths.
 if ([string]::IsNullOrWhiteSpace($env:MULTITERMINAL_NAME)) {
-    Write-Error ""[MultiTerminal] Refusing to launch Codex: MULTITERMINAL_NAME env var is not set.""
+    Write-Error ""[MultiTerminal] Refusing to launch AI client: MULTITERMINAL_NAME env var is not set.""
     exit 1
 }
 if ([string]::IsNullOrWhiteSpace($env:MULTITERMINAL_DOC_ID)) {
-    Write-Error ""[MultiTerminal] Refusing to launch Codex: MULTITERMINAL_DOC_ID env var is not set.""
+    Write-Error ""[MultiTerminal] Refusing to launch AI client: MULTITERMINAL_DOC_ID env var is not set.""
     exit 1
 }
 
@@ -376,13 +396,13 @@ if ([string]::IsNullOrWhiteSpace($env:MULTITERMINAL_DOC_ID)) {
 # silent wrong-answer path the host expects to never happen.
 $promptPath = Join-Path $PSScriptRoot 'startup-prompt.md'
 if (-not (Test-Path -Path $promptPath)) {
-    Write-Error ""[MultiTerminal] Refusing to launch Codex: managed startup prompt not found at $promptPath. Re-launch from MultiTerminal to regenerate.""
+    Write-Error ""[MultiTerminal] Refusing to launch AI client: managed startup prompt not found at $promptPath. Re-launch from MultiTerminal to regenerate.""
     exit 1
 }
 
 $prompt = $null
 try {
-    $raw = Get-Content -Path $promptPath -Raw -ErrorAction Stop
+    $raw = Get-Content -LiteralPath $promptPath -Raw -Encoding UTF8 -ErrorAction Stop
 
     $name = $env:MULTITERMINAL_NAME
     $docId = $env:MULTITERMINAL_DOC_ID
@@ -391,17 +411,110 @@ try {
 
     $prompt = $raw.Replace('{{NAME}}', $name).Replace('{{DOC_ID}}', $docId).Replace('{{SESSION_ID}}', $sessionId).Replace('{{CWD}}', $cwd)
 } catch {
-    Write-Error ""[MultiTerminal] Refusing to launch Codex: failed to load startup prompt: $_""
+    Write-Error ""[MultiTerminal] Refusing to launch AI client: failed to load startup prompt: $_""
     exit 1
 }
 
 if ([string]::IsNullOrWhiteSpace($prompt)) {
-    Write-Error ""[MultiTerminal] Refusing to launch Codex: startup prompt expansion produced empty output.""
+    Write-Error ""[MultiTerminal] Refusing to launch AI client: startup prompt expansion produced empty output.""
     exit 1
 }
 
-$codexBin = if ([string]::IsNullOrWhiteSpace($env:MULTITERMINAL_CODEX_BIN)) { 'codex' } else { $env:MULTITERMINAL_CODEX_BIN }
-& $codexBin $prompt
+# Profile instructions are transported as base64 so quotes/newlines never become shell syntax.
+if (-not [string]::IsNullOrWhiteSpace($env:MULTITERMINAL_AI_PROFILE_INSTRUCTIONS_B64)) {
+    $instructions = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:MULTITERMINAL_AI_PROFILE_INSTRUCTIONS_B64))
+    $prompt += ""`n`n## Selected profile instructions`n"" + $instructions
+}
+
+# Only the explicit Run task action supplies task work at startup.
+if (-not [string]::IsNullOrWhiteSpace($env:MULTITERMINAL_TASK_PROMPT_B64)) {
+    $taskPrompt = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:MULTITERMINAL_TASK_PROMPT_B64))
+    $prompt += ""`n`n## Task assigned by the user`n"" + $taskPrompt
+}
+
+# MultiTerminal's renderer is xterm; do not inherit a non-interactive host's TERM=dumb.
+$env:TERM = 'xterm-256color'
+$env:COLORTERM = 'truecolor'
+
+$isCodex = $Provider -eq 'codex'
+$binary = if ($isCodex) {
+    if ([string]::IsNullOrWhiteSpace($env:MULTITERMINAL_CODEX_BIN)) { 'codex' } else { $env:MULTITERMINAL_CODEX_BIN }
+} else {
+    if ([string]::IsNullOrWhiteSpace($env:MULTITERMINAL_CLAUDE_BIN)) { 'claude' } else { $env:MULTITERMINAL_CLAUDE_BIN }
+}
+# Per-launch MCP configuration preserves existing global and project registrations.
+$node = (Get-Command node -ErrorAction Stop).Source
+$server = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\mcp\index.js'))
+if (-not (Test-Path -LiteralPath $server)) { throw 'MultiTerminal MCP adapter missing.' }
+if ($isCodex) {
+    if ([string]::IsNullOrWhiteSpace($env:MULTITERMINAL_PROJECT_ID)) { throw 'Project identity missing.' }
+    $tomlNode = ""'"" + $node + ""'""
+    $tomlServer = ""['"" + $server + ""']""
+    $arguments = @('-C', $cwd, '-s', 'read-only', '-c', 'agents.max_threads=4',
+        '-c', ""mcp_servers.multiterminal.command=$tomlNode"",
+        '-c', ""mcp_servers.multiterminal.args=$tomlServer"",
+        '-c', 'mcp_servers.multiterminal.required=true',
+        '-c', 'mcp_servers.multiterminal.startup_timeout_sec=30')
+    # Codex filters the environment of stdio MCP children. Bind this launch's
+    # identity explicitly, including its proof-of-origin nonce, without changing global config.
+    foreach ($key in @('MULTITERMINAL_NAME', 'MULTITERMINAL_DOC_ID', 'MULTITERMINAL_PROJECT_ID',
+        'MULTITERMINAL_LAUNCH_NONCE', 'MULTITERMINAL_TEAM_LEAD', 'MULTITERMINAL_TASK_WORKTREE',
+        'MULTITERMINAL_SPAWNER', 'MCP_GATEWAY_PROFILE', 'MULTITERMINAL_CODEX_STATE')) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if (-not [string]::IsNullOrEmpty($value)) {
+            $tomlValue = ConvertTo-Json -InputObject $value -Compress
+            $arguments += @('-c', ""mcp_servers.multiterminal.env.$key=$tomlValue"")
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:MULTITERMINAL_AI_MODEL)) {
+        $arguments += @('--model', $env:MULTITERMINAL_AI_MODEL)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:MULTITERMINAL_AI_EFFORT)) {
+        $effort = ConvertTo-Json -InputObject $env:MULTITERMINAL_AI_EFFORT -Compress
+        $arguments += @('-c', ""model_reasoning_effort=$effort"")
+    }
+    $arguments += $prompt
+} else {
+    $mcpPath = Join-Path $PSScriptRoot 'claude-mcp.json'
+    @{ mcpServers = @{ multiterminal = @{ command = $node; args = @($server) } } } |
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $mcpPath -Encoding UTF8
+    $arguments = @('--permission-mode', 'plan', '--mcp-config', $mcpPath)
+    if (-not [string]::IsNullOrWhiteSpace($env:MULTITERMINAL_AI_MODEL)) {
+        $arguments += @('--model', $env:MULTITERMINAL_AI_MODEL)
+    }
+    $arguments += @('--', $prompt)
+}
+# Use the native executable behind the standard npm Claude shim, avoiding a
+# second PowerShell argument-conversion layer for the multiline startup prompt.
+$command = Get-Command $binary -ErrorAction Stop
+if (-not $isCodex -and [IO.Path]::GetExtension($command.Source) -in @('.ps1', '.cmd')) {
+    $nativeClaude = Join-Path (Split-Path -Parent $command.Source) 'node_modules\@anthropic-ai\claude-code\bin\claude.exe'
+    if (-not (Test-Path -LiteralPath $nativeClaude)) { throw 'Native Claude executable missing behind the installed npm shim.' }
+    $command = Get-Command $nativeClaude -ErrorAction Stop
+}
+if ($command.CommandType -eq 'ExternalScript') {
+    & $command.Source @arguments
+    exit $LASTEXITCODE
+}
+if ($command.CommandType -ne 'Application' -or [IO.Path]::GetExtension($command.Source) -ne '.exe') {
+    throw 'The selected AI client must resolve to its native executable.'
+}
+$nativeArguments = foreach ($argument in $arguments) {
+    $escaped = [regex]::Replace([string]$argument, '(\\*)""', '$1$1\""')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    '""' + $escaped + '""'
+}
+$startInfo = New-Object System.Diagnostics.ProcessStartInfo
+$startInfo.FileName = $command.Source
+$startInfo.Arguments = $nativeArguments -join ' '
+$startInfo.UseShellExecute = $false
+$process = [System.Diagnostics.Process]::Start($startInfo)
+try {
+    $process.WaitForExit()
+    exit $process.ExitCode
+} finally {
+    $process.Dispose()
+}
 ";
     }
 }

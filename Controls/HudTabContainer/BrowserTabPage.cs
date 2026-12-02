@@ -16,7 +16,7 @@ namespace MultiTerminal.Controls
     /// WebView2 wrapper for browser tabs inside HudTabContainer.
     /// Supports URL navigation and raw HTML content with lazy WebView2 initialization.
     /// </summary>
-    public class BrowserTabPage : UserControl, IZoomableTab
+    public class BrowserTabPage : UserControl
     {
         private WebView2 _webView;
         private bool _isInitialized;
@@ -36,32 +36,13 @@ namespace MultiTerminal.Controls
         /// <summary>
         /// Display title for the tab strip.
         /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public string Title { get; set; }
 
         /// <summary>
         /// Raised when Title changes from a page navigation.
         /// </summary>
         public event EventHandler TitleChanged;
-
-        /// <summary>
-        /// Raised when the user zooms this tab, so the container can persist the factor (task 0d72698a).
-        /// </summary>
-        /// <remarks>
-        /// Every other HUD tab already declared this; browser tabs did not, so their zoom could be
-        /// applied but never observed. Without it the shared <c>__browser__</c> zoom bucket would be a
-        /// setting nothing ever writes to.
-        /// </remarks>
-        public event EventHandler<double> ZoomChanged;
-
-        /// <summary>
-        /// Called after every page load (task 2be35d18: a WebView2 can take keyboard focus as it creates
-        /// and loads, so MainForm checks where focus went). A property, not an event, so the open and
-        /// update paths can set it on every call without stacking handlers.
-        /// </summary>
-        public Action<BrowserTabPage> AfterPageLoad { get; set; }
-
-        /// <summary>Whether keyboard focus is inside this tab's web view.</summary>
-        public bool HasKeyboardFocus => _webView.Focused || ContainsFocus;
 
         public BrowserTabPage(string tabId, string title)
         {
@@ -125,10 +106,6 @@ namespace MultiTerminal.Controls
                 if (Math.Abs(_pendingZoom - 1.0) > 0.01)
                     _webView.ZoomFactor = _pendingZoom;
 
-                // Subscribe AFTER the restore above, so applying a saved zoom is not mistaken for the
-                // user zooming and echoed straight back to the container as a fresh change.
-                _webView.ZoomFactorChanged += (s, ev) => ZoomChanged?.Invoke(this, _webView.ZoomFactor);
-
                 // Flush queued navigation
                 if (!string.IsNullOrEmpty(_pendingUrl))
                 {
@@ -161,7 +138,6 @@ namespace MultiTerminal.Controls
                     TitleChanged?.Invoke(this, EventArgs.Empty);
                 }
             }
-            AfterPageLoad?.Invoke(this);
         }
 
         /// <summary>

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Threading.Tasks;
+using MultiTerminal.Conversation;
 using MultiTerminal.MCPServer.Models;
 using MultiTerminal.Services;
 using MultiTerminal.Services.Presence;
@@ -16,7 +17,7 @@ namespace MultiTerminal.MCPServer.Services
     /// Routes messages between terminals and maintains message queues.
     /// Supports SQLite persistence for reliable delivery with retry.
     /// </summary>
-    public class MessageBroker : IDisposable, IRemoteModeSink, ITaskServiceHost, IProfileServiceHost, IGlossBackfillHost
+    public class MessageBroker : IDisposable, IRemoteModeSink, ITaskServiceHost, IProfileServiceHost
     {
         private bool _isDisposed;
 
@@ -205,69 +206,27 @@ namespace MultiTerminal.MCPServer.Services
 
         /// <summary>
         /// Raised when a Claude Code Notification hook delivers a runtime notification.
-        /// Payload is a dictionary with: id, notification_type, raw_type, tool_use_id, title,
-        /// message, agent_name, session_id, cwd, created_at.
-        /// <para>
-        /// Raised on EVERY notification, whether or not it was persisted. See the remarks on
-        /// <see cref="RecordNotification"/> — this event is a live signal, not a history feed.
-        /// </para>
+        /// Payload is a dictionary with: id, notification_type, title, message, agent_name, session_id, cwd, created_at.
         /// </summary>
         public event EventHandler<Dictionary<string, object>> NotificationReceived;
-
-        /// <summary>
-        /// Which agent sessions are blocked on the owner, and for how long (task 2289bb8a).
-        /// Fed from <see cref="RecordNotification"/>; read by the attention panel.
-        /// </summary>
-        public AgentAttentionService AgentAttention { get; } = new AgentAttentionService();
 
         /// <summary>
         /// Record and broadcast a Claude Code runtime notification.
         /// Called from NotificationsController when the Notification hook POSTs.
         /// </summary>
-        /// <remarks>
-        /// <para>
-        /// PERSISTENCE AND THE EVENT ARE DELIBERATELY DECOUPLED (task 2289bb8a item 1).
-        /// The event fires unconditionally; only the DB write obeys <paramref name="persist"/>.
-        /// </para>
-        /// <para>
-        /// It used to be the other way round: the caller skipped this method entirely when the
-        /// persist gate was closed, so the event fired only when remote mode was ON or the push was
-        /// explicit. That was safe precisely because NotificationReceived had no subscribers — the
-        /// old comment at the call site said so. The attention rail is the first subscriber, and it
-        /// needs the signal in exactly the case the gate excluded: the owner sitting AT THE DESK
-        /// with remote mode off, which is the normal case. Left as it was, the rail would have been
-        /// silent whenever it mattered and correct only while the owner was away.
-        /// </para>
-        /// <para>
-        /// <paramref name="rawType"/> falls back to <paramref name="notificationType"/> when absent.
-        /// The Notification hook lives in a SEPARATE repository (ClarionLive/multiterminal-marketplace)
-        /// and is not upgraded in lockstep with this app, so an older hook that sends only the mapped
-        /// type still yields a usable value here instead of a null the subscriber has to special-case.
-        /// </para>
-        /// </remarks>
         public string RecordNotification(string notificationType, string title, string message,
-            string sessionId, string agentName, string cwd,
-            string rawType = null, string toolUseId = null, bool persist = true)
+            string sessionId, string agentName, string cwd)
         {
-            string id = null;
-            if (persist)
+            if (TaskDb == null)
             {
-                if (TaskDb == null)
-                {
-                    DebugLogService?.Warning("MessageBroker", "RecordNotification called before TaskDb initialized — notification not persisted");
-                }
-                else
-                {
-                    id = TaskDb.SaveNotificationEvent(notificationType, title, message, sessionId, agentName, cwd);
-                }
+                DebugLogService?.Warning("MessageBroker", "RecordNotification called before TaskDb initialized — notification not persisted");
+                return null;
             }
-
+            string id = TaskDb.SaveNotificationEvent(notificationType, title, message, sessionId, agentName, cwd);
             var payload = new Dictionary<string, object>
             {
                 ["id"] = id,
                 ["notification_type"] = notificationType,
-                ["raw_type"] = string.IsNullOrWhiteSpace(rawType) ? notificationType : rawType,
-                ["tool_use_id"] = toolUseId,
                 ["title"] = title,
                 ["message"] = message,
                 ["agent_name"] = agentName,
@@ -275,11 +234,6 @@ namespace MultiTerminal.MCPServer.Services
                 ["cwd"] = cwd,
                 ["created_at"] = DateTime.UtcNow.ToString("o")
             };
-            // Update attention state BEFORE the event goes out, so any subscriber that reads
-            // AgentAttention in its handler sees the notification it was just told about rather
-            // than the state from one notification ago.
-            AgentAttention.ApplyNotification(payload);
-
             RaiseSafe(NotificationReceived, payload);
             return id;
         }
@@ -308,99 +262,6 @@ namespace MultiTerminal.MCPServer.Services
         /// Returns: Task<bool> indicating whether delivery actually completed successfully
         /// </summary>
         public Func<string, string, string, string, Task<bool>> OnMessageDelivery { get; set; }
-
-        /// <summary>
-        /// Terminals' Claude Code cross-session messaging ingress (ticket 0ff1b520, items 3 and 4).
-        /// </summary>
-        /// <remarks>
-        /// Owned here because two unrelated consumers need the SAME instance and the broker is the
-        /// object they already share: the REST layer WRITES it (the SessionStart hook posts a
-        /// terminal's credentials to <c>MessagingController</c>) while <c>MainForm</c>'s delivery
-        /// callback READS it. Registering the type with the REST container instead would hand the
-        /// controller its own empty store, and every native delivery would silently miss — a failure
-        /// that looks exactly like "no credentials yet", which is the normal state.
-        /// Contents are in memory only and never persisted; see <see cref="MessagingCredentialStore"/>.
-        /// </remarks>
-        public MessagingCredentialStore MessagingCredentials { get; } = new MessagingCredentialStore();
-
-        /// <summary>
-        /// Raised after a terminal's native messaging ingress is stored (ticket 0ff1b520, item 15). The
-        /// argument is the terminal NAME and nothing else: a <c>string</c> cannot carry the socket or the
-        /// token, so no subscriber can log a credential it was never handed.
-        /// </summary>
-        /// <remarks>
-        /// Exists so MainForm's Oracle bootstrap has a trigger that does not depend on the channel
-        /// server reporting a port, which stops happening once the channel is retired.
-        /// </remarks>
-        public event EventHandler<string> MessagingCredentialsStored;
-
-        /// <summary>Raises <see cref="MessagingCredentialsStored"/>. Called by <c>POST /api/messaging/credentials</c> after a successful store.</summary>
-        public void NotifyMessagingCredentialsStored(string terminalName)
-            => RaiseSafe(MessagingCredentialsStored, terminalName);
-
-        /// <summary>
-        /// An agent wrote a project note (task 5d94ac91). Raised only after a successful
-        /// <see cref="WriteAgentProjectNote"/>, so an open Notes pane can show the note live. Not raised
-        /// for the Owner's own saves in the pane, which already shows them.
-        /// </summary>
-        public event EventHandler<ProjectNotesChangedEventArgs> ProjectNotesChanged;
-
-        /// <summary>
-        /// The one write path for agent-authored project notes: applies the ownership rules in
-        /// <see cref="TaskDatabase.WriteAgentNoteTab"/> and announces a successful write on
-        /// <see cref="ProjectNotesChanged"/>. <paramref name="projectKey"/> is a note-tab key as resolved by
-        /// <see cref="ProjectNoteKeys.TryResolve"/>. <paramref name="category"/> is optional: a name from the
-        /// shared category list, used only when the note is created; an unknown one files it under General
-        /// (task 9a4a9d5e).
-        /// </summary>
-        public AgentNoteWriteResult WriteAgentProjectNote(string projectKey, string tabName, string content, string agentName, AgentNoteWriteMode mode, string category = null)
-        {
-            var result = _taskDb.WriteAgentNoteTab(projectKey, tabName, content, agentName, mode, category);
-            if (result.Succeeded)
-            {
-                RaiseSafe(ProjectNotesChanged, new ProjectNotesChangedEventArgs(
-                    TaskDatabase.CanonicalNoteTabKey(projectKey), result.TabName, agentName?.Trim(), result.Outcome));
-            }
-            return result;
-        }
-
-        /// <summary>
-        /// A project's unread-note count may have changed because the Owner read, edited, renamed or
-        /// deleted a note in one pane (task c133b27d). Every Notes pane showing that project recounts, so
-        /// all terminals on it show the same badge. Agent writes are announced on
-        /// <see cref="ProjectNotesChanged"/> instead, which listeners also recount on.
-        /// </summary>
-        public event EventHandler<ProjectNoteReadStateChangedEventArgs> ProjectNoteReadStateChanged;
-
-        /// <summary>Raises <see cref="ProjectNoteReadStateChanged"/> for <paramref name="projectPath"/>, in its canonical key.</summary>
-        public void NotifyProjectNoteReadStateChanged(string projectPath)
-        {
-            if (string.IsNullOrEmpty(projectPath)) return;
-            RaiseSafe(ProjectNoteReadStateChanged, new ProjectNoteReadStateChangedEventArgs(TaskDatabase.CanonicalNoteTabKey(projectPath)));
-        }
-
-        /// <summary>
-        /// Raises <see cref="ProjectNoteReadStateChanged"/> for a tab the Owner renamed or deleted in one pane,
-        /// marked <see cref="ProjectNoteReadStateChangedEventArgs.TabsChanged"/> so the other panes refresh
-        /// their tab list too. Without it a pane kept the old name, and opening the note there marked
-        /// nothing read: the badge stayed stuck in every terminal.
-        /// </summary>
-        public void NotifyProjectNoteTabsChanged(string projectPath, string renamedFrom = null, string renamedTo = null)
-        {
-            if (string.IsNullOrEmpty(projectPath)) return;
-            RaiseSafe(ProjectNoteReadStateChanged, new ProjectNoteReadStateChangedEventArgs(
-                TaskDatabase.CanonicalNoteTabKey(projectPath), tabsChanged: true, renamedFrom, renamedTo));
-        }
-
-        /// <summary>
-        /// The shared note-category list changed: a category was added, renamed or deleted (task 9a4a9d5e).
-        /// The list is global, so EVERY Notes pane refreshes, whatever project it shows: a rename or delete
-        /// also changes the category shown on notes in other projects.
-        /// </summary>
-        public event EventHandler<EventArgs> NoteCategoriesChanged;
-
-        /// <summary>Raises <see cref="NoteCategoriesChanged"/>.</summary>
-        public void NotifyNoteCategoriesChanged() => RaiseSafe(NoteCategoriesChanged, EventArgs.Empty);
 
         /// <summary>
         /// Activity service for auto-updating terminal activity on task operations.
@@ -805,13 +666,9 @@ namespace MultiTerminal.MCPServer.Services
         // Callers must only invoke this AFTER a successful prune. Failed/
         // deferred prunes don't fire WorktreeReady (the worktree may still be
         // alive on disk and rebinding to repo root would yank the user off it).
-        private TaskDoneMergeOutcome PerformPostPruneMergeAndFireReady(string taskId, KanbanTask task, string projectPath, string worktreePath)
+        private void PerformPostPruneMergeAndFireReady(string taskId, KanbanTask task, string projectPath, string worktreePath)
         {
             string taskIdShort = taskId.Substring(0, Math.Min(8, taskId.Length));
-            // Task b88e7017: the outcome is RETURNED as well as logged. Every branch
-            // below assigns it before falling through to FireWorktreeReady, so a path
-            // that forgets is a compile error rather than a silent "✅ done".
-            TaskDoneMergeOutcome outcome;
             try
             {
                 var mergeResult = _merge.MergeForTaskAsync(taskId, projectPath, ResolveConfiguredTrunk(task)).GetAwaiter().GetResult();
@@ -836,16 +693,6 @@ namespace MultiTerminal.MCPServer.Services
                             : $"Merged task branch into {mergeResult.MergedInto} for '{task.Title}'; task branch deleted.",
                         RelatedId = taskId
                     });
-                    outcome = new TaskDoneMergeOutcome
-                    {
-                        Merged = true,
-                        NeedsAttention = false,
-                        MergedInto = mergeResult.MergedInto,
-                        BranchName = MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId),
-                        Message = cleanupPending
-                            ? $"Merged into {mergeResult.MergedInto}; branch cleanup pending (next janitor sweep)."
-                            : $"Merged into {mergeResult.MergedInto}; task branch deleted."
-                    };
                 }
                 else if (mergeResult.Success)
                 {
@@ -863,17 +710,6 @@ namespace MultiTerminal.MCPServer.Services
                         Content = $"Auto-merge skipped for '{task.Title}': {skipReason}",
                         RelatedId = taskId
                     });
-                    // A benign skip needs no attention: nothing landed because there
-                    // was nothing to land. Still reported, so "skipped" and "merged"
-                    // stay distinguishable to the caller (90c2acc6 Suspect A).
-                    outcome = new TaskDoneMergeOutcome
-                    {
-                        Merged = false,
-                        NeedsAttention = false,
-                        MergedInto = mergeResult.MergedInto,
-                        BranchName = MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId),
-                        Message = $"No merge needed — {skipReason}."
-                    };
                 }
                 else
                 {
@@ -890,33 +726,6 @@ namespace MultiTerminal.MCPServer.Services
                         Content = $"{conflictTag} for '{task.Title}'.{(string.IsNullOrEmpty(mergeReason) ? "" : $" Reason: {mergeReason}")} Task branch task/{taskIdShort} preserved with auto-committed changes; worktree dir was removed (necessary for the merge attempt). To resolve: run `git merge task/{taskIdShort}` in the main checkout, or re-create a worktree from the branch and re-mark the task done to retry. Janitor will keep flagging this each sweep until resolved.",
                         RelatedId = taskId
                     });
-                    // THE CASE THIS TICKET EXISTS FOR.
-                    //
-                    // Sanitized, NOT raw (pipeline Run 2, Codex security MEDIUM). The
-                    // first cut passed mergeResult.Stderr verbatim on the theory that
-                    // "the caller is the one who can act on it" — but the caller here
-                    // is an HTTP response, including the phone gateway, and raw git
-                    // stderr routinely names absolute paths and remotes. Run 1 applied
-                    // TruncateReason to the THROW arm because that is where the finding
-                    // pointed, and left this one raw; same defect class, adjacent line.
-                    outcome = new TaskDoneMergeOutcome
-                    {
-                        Merged = false,
-                        NeedsAttention = true,
-                        MergedInto = mergeResult.MergedInto,
-                        BranchName = MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId),
-                        // Carries the typed verdict, not just prose (pipeline Run 1,
-                        // code-reviewer MINOR): TrunkMismatchKind was introduced so
-                        // consumers could branch without string-matching, but it stopped
-                        // at the DTO boundary, leaving the MCP tool able to do exactly
-                        // the string-matching the enum exists to prevent.
-                        TrunkMismatch = mergeResult.TrunkMismatch == MultiTerminal.Services.TrunkMismatchKind.None
-                            ? null
-                            : mergeResult.TrunkMismatch.ToString(),
-                        Message = $"{conflictTag}: {mergeReason} "
-                            + $"Branch {MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId)} is preserved with its commits; the worktree directory was removed. "
-                            + "Nothing was lost, but the branch has NOT landed in trunk."
-                    };
                 }
             }
             catch (Exception ex)
@@ -930,23 +739,9 @@ namespace MultiTerminal.MCPServer.Services
                     Content = $"Auto-merge threw for '{task.Title}'. Reason: {TruncateReason(ex.Message)} Task branch task/{taskIdShort} preserved with auto-committed changes; worktree dir was removed (necessary for the merge attempt). To resolve: run `git merge task/{taskIdShort}` in the main checkout, or re-create a worktree from the branch and re-mark the task done to retry. Janitor will keep flagging this each sweep until resolved.",
                     RelatedId = taskId
                 });
-                outcome = new TaskDoneMergeOutcome
-                {
-                    Merged = false,
-                    NeedsAttention = true,
-                    BranchName = MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId),
-                    // TruncateReason, matching the sibling activity-feed line above
-                    // (pipeline Run 1, code-reviewer MINOR): raw exception text is
-                    // unbounded and often carries absolute paths and git internals, and
-                    // this string now travels to an MCP tool response rather than only
-                    // to the server log.
-                    Message = $"Auto-merge threw: {TruncateReason(ex.Message)} "
-                        + $"Branch {MultiTerminal.Services.WorktreeNaming.CanonicalBranch(taskId)} is preserved with its commits; it has NOT landed in trunk."
-                };
             }
 
             FireWorktreeReady(taskId, worktreePath, projectPath, task.Assignee);
-            return outcome;
         }
 
         /// <summary>
@@ -1124,7 +919,16 @@ namespace MultiTerminal.MCPServer.Services
         /// etc.). Returns empty when there's nothing to show.
         /// </summary>
         private static string TruncateReason(string reason)
-            => MultiTerminal.Services.WorktreeMergeService.SanitizeForCaller(reason);
+        {
+            if (string.IsNullOrWhiteSpace(reason)) return string.Empty;
+            string oneLine = reason.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            const int max = 240;
+            if (oneLine.Length > max)
+            {
+                oneLine = oneLine.Substring(0, max) + "…";
+            }
+            return oneLine;
+        }
 
         /// <summary>
         /// Fires BranchOutcomeUpdated. Called by BranchMetadataService after a successful
@@ -1594,29 +1398,6 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// The project's configured <c>git_default_branch</c> for a task, or <c>null</c>
-        /// when none is configured. Public counterpart of <see cref="ResolveConfiguredTrunk"/>
-        /// for the janitor's read-only pending-merge scan (task 0d7c3446).
-        /// </summary>
-        /// <remarks>
-        /// <para>The janitor needs the SAME trunk the merge path would use. Detection alone
-        /// resolves nothing on a repo with an unconventional trunk name or more than one
-        /// non-task branch — precisely the repos this configuration exists to serve — and a
-        /// scan that cannot resolve trunk skips every record and reports permanently partial.</para>
-        /// <para><b>Exceptions propagate, deliberately.</b> <see cref="ResolveConfiguredTrunk"/>
-        /// fails closed rather than swallowing a DB error to null, because a swallowed error
-        /// on the authoritative trust boundary silently downgrades to a heuristic. In the scan
-        /// this delegate runs inside the per-record try, so a throw counts that record as
-        /// SKIPPED and degrades the scan to partial — which is the same honest outcome.</para>
-        /// </remarks>
-        public string TryGetConfiguredTrunkForTask(string taskId)
-        {
-            if (string.IsNullOrEmpty(taskId)) return null;
-            var task = _taskService.GetTask(taskId);
-            return task == null ? null : ResolveConfiguredTrunk(task);
-        }
-
-        /// <summary>
         /// Phase 2 attribution overlays for the HUD Git tab — file-level agent +
         /// active-task linkage + pipeline status. Backed by <see cref="TaskDb"/>.
         /// Set via DI after broker is created.
@@ -1670,10 +1451,6 @@ namespace MultiTerminal.MCPServer.Services
             {
                 throw new InvalidOperationException($"Failed to create TaskDatabase: {ex.Message}", ex);
             }
-
-            // A closed pane's late rows are refused only while no LIVE terminal holds its name, asked
-            // at refusal time (task 891488b3). Only invoked post-construction, when rows arrive.
-            AgentAttention.LiveNameProbe = IsAgentNameHeldByLiveTerminal;
 
             // Route notable worktree events (e.g. a partial-prune strand,
             // task 248cc2ce) to the activity feed. The lambda captures `this`
@@ -1775,24 +1552,6 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// Null-safe leading slice of a message body, for log lines only.
-        /// </summary>
-        /// <remarks>
-        /// Three log sites used to inline <c>content.Substring(0, Math.Min(n, content.Length))</c>,
-        /// which NREs on a null body. On the send path that turned a caller's malformed request
-        /// into an opaque HTTP 500 (ticket f6800613). The send path now rejects null/empty before
-        /// logging, but routing this through one helper keeps a future log line from
-        /// reintroducing the same crash — the failure mode is a logging statement taking down a
-        /// request, which is never worth risking twice.
-        /// </remarks>
-        private static string Preview(string text, int max)
-        {
-            if (string.IsNullOrEmpty(text))
-                return string.Empty;
-            return text.Length <= max ? text : text.Substring(0, max);
-        }
-
-        /// <summary>
         /// Logs an error message to both Debug output and DebugLogService (if available).
         /// </summary>
         private void LogError(string message)
@@ -1869,7 +1628,7 @@ namespace MultiTerminal.MCPServer.Services
         object ITaskServiceHost.TaskWorktreeLock(string taskId) => TaskWorktreeLock(taskId);
         WorktreePruningEventArgs ITaskServiceHost.FireWorktreePruning(string taskId, string worktreePath, string repoRoot, string agentName)
             => FireWorktreePruning(taskId, worktreePath, repoRoot, agentName);
-        TaskDoneMergeOutcome ITaskServiceHost.PerformPostPruneMergeAndFireReady(string taskId, KanbanTask task, string projectPath, string worktreePath)
+        void ITaskServiceHost.PerformPostPruneMergeAndFireReady(string taskId, KanbanTask task, string projectPath, string worktreePath)
             => PerformPostPruneMergeAndFireReady(taskId, task, projectPath, worktreePath);
         bool ITaskServiceHost.CommitAndIntegrateHelpers(KanbanTask task, string repoRoot, out List<string> integratedBranches)
             => CommitAndIntegrateHelpers(task, repoRoot, out integratedBranches);
@@ -1906,101 +1665,13 @@ namespace MultiTerminal.MCPServer.Services
             }
         }
 
-        // Serializes the whole registration DECISION — every name/docId lookup, the gate (4) proof
-        // check, and the row mutation or mint that follows from it. One lock for all callers, because
-        // the decision is a check-then-act over shared state and the act is only correct if nothing
-        // moved in between.
-        //
-        // ⚠️ It used to say: "Only covers the narrow critical section where a racing launch could
-        // choose the same candidate suffix; the regular RegisterTerminal path is unaffected." That
-        // sentence WAS the defect, written down as a design note. RegisterTerminal is the path gate (4)
-        // guards, and it held no lock at all: two callers registering the same free name both read
-        // existingByName == null, both skipped the gate, and both TryAdd'd a row — because the mint is
-        // keyed on a fresh Guid, so TryAdd cannot collide and provides no mutual exclusion on the NAME.
-        // Delivery then resolves by FirstOrDefault-over-name and picks arbitrarily, while reporting
-        // success. Found independently by three pipeline gates (Run 5); the "fail-closed" duplicate-name
-        // rejection this ticket exists to add was not closed against a second process.
-        //
-        // ⚠️ THE LOCK MUST NOT COVER SIDE EFFECTS. RaiseSafe(TerminalRegistered, ...) fans out to
-        // WinForms handlers that marshal to the UI thread, and the profile calls write SQLite. Holding a
-        // process-wide lock across either is a deadlock: a handler waiting on the UI thread while the UI
-        // thread waits for this lock. All three gates recommended locking "from the lookup through the
-        // TryAdd", which taken literally spans exactly that. So the decision runs here and the side
-        // effects run in ApplyRegistrationSideEffects AFTER release — see RegisterTerminal.
-        //
-        // Monitor is reentrant, so RegisterTerminalUnique can keep holding this across
-        // FindUniqueCandidate + RegisterTerminal and get the atomic pair it always wanted; that pair is
-        // now genuinely atomic, because the inner call no longer runs unsynchronized.
-        private readonly object _registrationLock = new object();
-
-        // Corroboration ledger for refused channel-port reports (task c9285d2a item 10, cycle 1).
-        //
-        // WHY THIS EXISTS RATHER THAN A COUNTER ON THE INCUMBENT'S ROW. Run 4 established that a
-        // refusal cannot be attributed to the row it names — that is what a refusal IS — and narrowed
-        // the count with "and the incumbent holds no route". Live testing on 2026-09-09 showed the
-        // narrowing is not enough: a healthy terminal has NO route for the few seconds between its own
-        // register_terminal and its channel server's port report (measured 7.0s for an MT-launched
-        // terminal, 2.4s and 2.1s for adopted ones), and any stranger's name claim arriving in that
-        // window marked it dead. Permanently, because the reset needs an accepted port report and a
-        // healthy server's heartbeat is drift-gated so it never sends another one.
-        //
-        // The fix is to stop writing to the incumbent on a single refusal at all, and to discriminate
-        // on a property the two cases genuinely differ in rather than on a proxy:
-        //
-        //   the real condition REPEATS  — an old channel server whose reports are refused never gets
-        //                                 its port into the roster, so the drift gate never silences
-        //                                 it and it re-reports the SAME port every ~30s, indefinitely;
-        //   the false positive DOES NOT — a stranger's name claim is one-shot.
-        //
-        // So a refusal is recorded here, keyed on the (name, port) pair the caller presented, and only
-        // once the same pair has been refused CorroborationThreshold times inside the window does
-        // anything land on the row. (name, port) is a safe key without the pid: a port has one owning
-        // process, and an old channel server presents neither nonce nor pid, so the pid is exactly what
-        // is unavailable in the population this signal exists to detect.
-        //
-        // COST, stated honestly: the genuine signal is delayed by one heartbeat (~30s) rather than
-        // firing on the first refusal. That is the price of not crying dead on a terminal that is
-        // merely three seconds old, and it is the right trade — a health field that fires when nothing
-        // is wrong trains its reader to ignore it, which is worse than no field.
-        //
-        // Guarded by _registrationLock: every read and write below happens inside DecideRegistration,
-        // which the class contract requires to be called with that lock held. A plain Dictionary is
-        // therefore correct; a ConcurrentDictionary would not make the read-modify-write atomic anyway.
-        private readonly Dictionary<string, PortRefusalRecord> _portRefusalLedger =
-            new Dictionary<string, PortRefusalRecord>(StringComparer.OrdinalIgnoreCase);
-
-        /// <summary>Refusals must reach this count inside <see cref="ChannelPortRefusalWindow"/> before a row is marked.</summary>
-        private const int ChannelPortRefusalCorroborationThreshold = 2;
-
-        /// <summary>
-        /// How long a refusal stays eligible to corroborate a later one. Comfortably wider than the
-        /// channel server's ~30s re-report interval (so a genuinely skewed server corroborates on its
-        /// next heartbeat) and far narrower than MT's uptime (so two unrelated one-shot claims hours
-        /// apart never add up to a false verdict).
-        /// </summary>
-        private static readonly TimeSpan ChannelPortRefusalWindow = TimeSpan.FromMinutes(5);
-
-        /// <summary>
-        /// Maximum LIVE refusal records. Time-based expiry does not bound the working set — everything
-        /// created inside one window is live at once — so this is what actually bounds memory, and what
-        /// stops a caller-influenced key space from growing the dictionary that the refusal path walks
-        /// under the process-wide registration lock. Generous relative to any honest workload: it is
-        /// 100 ports x ~5 simultaneously-failing terminals, and real deployments run a handful.
-        /// </summary>
-        private const int ChannelPortRefusalLedgerCap = 512;
-
-        /// <summary>Longest name fragment used in a ledger key; the port is already range-checked, the name is not.</summary>
-        private const int LedgerKeyNameClamp = 128;
-
-        /// <summary>One (name, port) pair's refusal history inside the current window.</summary>
-        private sealed class PortRefusalRecord
-        {
-            public int Count { get; set; }
-
-            public DateTime FirstAtUtc { get; set; }
-
-            public DateTime LastAtUtc { get; set; }
-        }
+        // Lock used to make "probe for unique name + register" an atomic pair
+        // (see RegisterTerminalUnique). Only covers the narrow critical section
+        // where a racing launch could choose the same candidate suffix; the
+        // regular RegisterTerminal path is unaffected.
+        private readonly object _uniqueRegistrationLock = new object();
+        // Generated routing names are terminal identities, not new team profiles.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _transientRegistrationNames = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Returns a name safe to use for a fresh terminal registration.
@@ -2039,7 +1710,8 @@ namespace MultiTerminal.MCPServer.Services
             string docId = null,
             bool isTeamLead = false,
             int? channelPort = null,
-            string nonce = null)
+            string nonce = null,
+            bool requireExactName = false)
         {
             if (string.IsNullOrWhiteSpace(requested))
             {
@@ -2055,20 +1727,34 @@ namespace MultiTerminal.MCPServer.Services
                 return RegisterTerminal(requested, docId, isTeamLead, channelPort, nonce);
             }
 
-            // Decide under the lock, apply side effects after it. Calling RegisterTerminal here instead
-            // would LOOK fine — Monitor is reentrant so the inner lock succeeds — but reentrancy means
-            // the inner release does NOT release: RegisterTerminal's event dispatch and profile writes
-            // would run while this outer lock is still held, which is the exact deadlock the split was
-            // made to avoid. Reaching for DecideRegistration directly is what keeps the atomic
-            // find-candidate-then-register pair honest AND the side effects outside.
-            RegistrationOutcome outcome;
-            lock (_registrationLock)
+            lock (_uniqueRegistrationLock)
             {
+                // A launch may register again while its own document is already connected.
+                // Reuse it only with the original nonce; never weaken the exact-name claim path.
+                var own = !requireExactName && !string.IsNullOrEmpty(docId) && !string.IsNullOrEmpty(nonce)
+                    ? _terminals.Values.FirstOrDefault(t => t.IsConnected &&
+                        string.Equals(t.DocId, docId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(t.LaunchNonce, nonce, StringComparison.Ordinal) &&
+                        (string.Equals(t.Name, requested, StringComparison.OrdinalIgnoreCase) ||
+                         (t.Name.StartsWith(requested + "-", StringComparison.OrdinalIgnoreCase) &&
+                          int.TryParse(t.Name.Substring(requested.Length + 1), out _))))
+                    : null;
+                if (own != null)
+                {
+                    resolvedName = own.Name;
+                    return RegisterTerminal(resolvedName, docId, isTeamLead, channelPort, nonce);
+                }
                 resolvedName = FindUniqueCandidate(requested);
-                outcome = DecideRegistration(resolvedName, docId, isTeamLead, channelPort, nonce, null);
+                // Conversation names are stable task/message addresses. A failed claim must not create a suffixed terminal.
+                if (requireExactName &&
+                    (!string.Equals(resolvedName, requested, StringComparison.OrdinalIgnoreCase) ||
+                     (!string.IsNullOrEmpty(docId) && GetTerminal(docId) != null)))
+                    return new RegisterResult { Error = $"The conversation registration '{requested}' is already in use." };
+                if (!string.Equals(resolvedName, requested, StringComparison.OrdinalIgnoreCase) &&
+                    !_profileService.ContainsProfile(resolvedName))
+                    _transientRegistrationNames.TryAdd(resolvedName, 0);
+                return RegisterTerminal(resolvedName, docId, isTeamLead, channelPort, nonce);
             }
-
-            return ApplyRegistrationSideEffects(outcome);
         }
 
         /// <summary>
@@ -2099,426 +1785,6 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// Returns the name of the CONNECTED terminal registered from the given Claude Code process
-        /// id, or null when none is (task c9285d2a).
-        /// <para>This is how a channel server that started with no identity discovers the name its own
-        /// session has since claimed. It resolves on OwnerPid rather than anything the caller asserts
-        /// about itself, so a process can only ever find the row belonging to its own parent.</para>
-        /// <para>Returns the NAME only. The launch nonce is never exposed here — see
-        /// <see cref="TerminalInfo.LaunchNonce"/> for why disclosing it would collapse proof-of-origin
-        /// into a bearer token.</para>
-        /// </summary>
-        /// <remarks>
-        /// <para>DETERMINISM (pipeline Run 1). One Claude process can own SEVERAL connected rows — a
-        /// subagent shares its parent's MCP server process, and a rename creates a second row while the
-        /// first is still connected — and every row that session creates is stamped with the same pid.
-        /// <c>FirstOrDefault</c> over <c>ConcurrentDictionary.Values</c> has unspecified ordering, so an
-        /// unbound channel server could adopt the WRONG name and answer another agent's messages. This
-        /// method already documents that exact hazard for the "Unassigned" sentinel a few hundred lines
-        /// below; the lesson was learned here and originally not applied to this lookup.</para>
-        /// <para>So: temporary agent rows are excluded (they are never the session's real identity), the
-        /// newest row wins among what remains, and a genuine tie between two non-temporary rows returns
-        /// NULL rather than guessing. Refusing to answer keeps the channel server unbound, which is the
-        /// safe state — it registers no port and answers nothing.</para>
-        /// <para>LIVENESS: the pid must still name the process it was bound to. See
-        /// <see cref="TerminalInfo.OwnerStartTime"/>.</para>
-        /// </remarks>
-        public string GetTerminalNameByOwnerPid(int ownerPid)
-        {
-            if (ownerPid <= 0) return null;
-
-            var candidates = _terminals.Values
-                .Where(t => t.IsConnected
-                            && t.OwnerPid.HasValue
-                            && t.OwnerPid.Value == ownerPid
-                            && ResolveOwnerLiveness(t) != OwnerLiveness.Dead
-                            && !IsTemporaryAgent(t.Name)
-
-                            // "Unassigned" is the deliberate shared sentinel, never anyone's identity
-                            // (see RegisterTerminalUnique). Handing it back would let a channel server
-                            // bind the placeholder name and start answering for it.
-                            && !t.Name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase))
-
-                            // Ordered by when the OWNER was bound, not by LastActiveAt: the latter is
-                            // an activity clock that SendMessage/Broadcast/MarkAgentReady bump on the
-                            // sender's row, so "newest wins" could run backwards after ordinary
-                            // traffic and resolve to a stale identity.
-                .OrderByDescending(t => t.OwnerBoundAt ?? DateTime.MinValue)
-                .ToList();
-
-            if (candidates.Count == 0) return null;
-
-            // ⚠️ MORE THAN ONE CANDIDATE IS AMBIGUOUS, FULL STOP — it is not "ambiguous only when the
-            // timestamps happen to be equal" (Run 6, cross-model adversary HIGH).
-            //
-            // The previous cut returned null ONLY on an exact OwnerBoundAt tie and otherwise handed
-            // back the newest. Two rows bound at the same tick is a measure-zero event; two real rows
-            // under one owner pid with DIFFERENT bind times is the ordinary case — a rename leaves the
-            // old row still connected, and subagents share the parent's MCP server process. So the
-            // guard fired essentially never and the guess fired essentially always, which is the exact
-            // opposite of what item 9 SAID it did: "return null rather than guess if more than one
-            // non-temporary row remains". The code and its own stated rule had diverged.
-            //
-            // Why guessing is not an acceptable default here: delivery is keyed on NAME
-            // (multiterminal-channel.mjs isAddressedToMe), so a wrong answer does not degrade — it
-            // binds a channel server to somebody else's identity and silently delivers their messages
-            // to it. Refusing costs an unbound caller that retries on its next poll; guessing costs a
-            // misrouted conversation that nothing reports.
-            //
-            // The ordering above is now only for a deterministic, readable log line.
-            if (candidates.Count > 1)
-            {
-                string names = string.Join(", ", candidates.Select(c => $"'{c.Name}'"));
-                DebugLogService?.Warning("MessageBroker", $"GetTerminalNameByOwnerPid({ownerPid}): {candidates.Count} connected non-temporary rows share this owner pid ({names}). Refusing to guess — the caller stays unbound and will retry. Binding one of these would hand it another terminal's messages, because delivery is keyed on name.");
-                return null;
-            }
-
-            return candidates[0].Name;
-        }
-
-        /// <summary>
-        /// True when the row's <see cref="TerminalInfo.OwnerPid"/> still names the very process
-        /// incarnation it was bound to (task c9285d2a, pipeline Run 1).
-        /// <para>Two defects converge on this check. (1) An adopted row is NEVER marked disconnected —
-        /// its session has no docId for <c>UnregisterTerminal</c>, and the SessionEnd hook that would
-        /// POST /api/messaging/disconnect early-returns when MULTITERMINAL_NAME is unset, which is the
-        /// defining property of an adopted session. The liveness reaper (task d1151661) now disconnects
-        /// such a row, but only every ~30s and only when MainForm hosts it, so this check is still what
-        /// decides the name at registration time. Without it the row blocks the name until the next
-        /// sweep, or forever where no reaper runs, and gate (4) refuses the name's real owner on
-        /// their next session — the gate locking out exactly who it exists to protect. (2) Windows
-        /// recycles pids, so a bare integer match would let an unrelated process inherit a dead
-        /// session's claim.</para>
-        /// <para>Comparing the start time as well pins the pid to one incarnation. A row whose owner is
-        /// gone reports FALSE and is treated as unheld, which releases the name.</para>
-        /// </summary>
-        /// <remarks>
-        /// ⚠️ Run 2 correction: "cannot verify" is NOT "dead". The first cut collapsed every failure —
-        /// no such process, exited, AND access-denied — into a single false, so a `Win32Exception`
-        /// (MT unelevated while claude is elevated, a protected process, a cross-session pid) made a
-        /// LIVE owner read as a corpse and SILENTLY released its name to the next claimant. Three
-        /// states, not two: only <see cref="OwnerLiveness.Dead"/> releases a name.
-        /// </remarks>
-        private enum OwnerLiveness
-        {
-            /// <summary>The row names no owner at all — nothing holds it.</summary>
-            Unowned,
-
-            /// <summary>The pid names the very process incarnation it was bound to.</summary>
-            Alive,
-
-            /// <summary>The process is gone, or the pid was recycled onto a different one.</summary>
-            Dead,
-
-            /// <summary>
-            /// A process with that pid exists but its identity could not be confirmed (access denied).
-            /// The row stays HELD — releasing on an unverifiable read is how a live session loses its
-            /// name — but the degraded check falls back to bare pid equality so the legitimate owner,
-            /// who knows the pid, is not locked out either.
-            /// </summary>
-            Unknown,
-        }
-
-        /// <summary>
-        /// Records one refused port report and returns how many times this exact (name, port) pair has
-        /// been refused inside the current window — the caller compares that against
-        /// <see cref="ChannelPortRefusalCorroborationThreshold"/>. Task c9285d2a item 10, cycle 1.
-        /// </summary>
-        /// <remarks>
-        /// The window is measured from the FIRST refusal in the run, not the most recent, so a caller
-        /// retrying forever cannot hold a run open indefinitely by sliding the deadline ahead of itself.
-        /// A run that ages out simply starts a new one; nothing is lost, because the condition being
-        /// detected re-reports every ~30s and will re-corroborate almost immediately.
-        /// MUST be called with <see cref="_registrationLock"/> held.
-        /// </remarks>
-        private int RecordPortRefusal(string name, int port)
-        {
-            DateTime now = DateTime.UtcNow;
-            string key = LedgerKey(name, port);
-
-            if (!_portRefusalLedger.TryGetValue(key, out PortRefusalRecord record)
-                || now - record.FirstAtUtc > ChannelPortRefusalWindow)
-            {
-                record = new PortRefusalRecord { Count = 0, FirstAtUtc = now };
-                _portRefusalLedger[key] = record;
-            }
-
-            record.Count++;
-            record.LastAtUtc = now;
-
-            // ⚠️ BOUND THE LEDGER, AND DO NOT SCAN IT ON EVERY REFUSAL (Run 6, Codex security MEDIUM).
-            //
-            // The first cut called PrunePortRefusals on every single refusal, which walks the WHOLE
-            // dictionary — while holding _registrationLock, the process-wide lock that serializes every
-            // registration decision. Since the keys are built from caller-supplied name and port, a
-            // local caller could enumerate 8800-8899 across many names to grow the dictionary and make
-            // each subsequent refusal scan all of it, turning an unauthenticated local endpoint into
-            // lock-contention DoS against legitimate terminal registration and channel binding.
-            //
-            // Time-based expiry alone does not bound the WORKING SET: everything created inside a
-            // 5-minute window is live at once. So the cap is what bounds memory, and the scan now runs
-            // only when the cap is exceeded rather than on every call — expired records are inert in
-            // the meantime (a refusal landing on one resets it), so leaving them costs nothing but
-            // space we have already capped.
-            if (_portRefusalLedger.Count > ChannelPortRefusalLedgerCap)
-            {
-                PrunePortRefusals(now);
-
-                // Still over after dropping the expired ones: the pressure is live, not stale, which is
-                // the shape a deliberate flood takes. Evict oldest-first. That preferentially discards
-                // runs nearest to ageing out anyway, and a genuine dead channel re-reports every ~30s,
-                // so a wrongly-evicted real signal re-corroborates on its next heartbeat. Losing a
-                // health signal for one heartbeat is a far better failure than unbounded growth on the
-                // registration hot path.
-                if (_portRefusalLedger.Count > ChannelPortRefusalLedgerCap)
-                {
-                    EvictOldestPortRefusals(_portRefusalLedger.Count - ChannelPortRefusalLedgerCap);
-                }
-            }
-
-            return record.Count;
-        }
-
-        /// <summary>
-        /// Drops every refusal record for a name. Called when a port report is ACCEPTED, so recovery
-        /// clears the evidence and not merely the verdict. MUST be called with
-        /// <see cref="_registrationLock"/> held.
-        /// </summary>
-        private void ClearPortRefusals(string name)
-        {
-            string prefix = LedgerKeyPrefix(name);
-            var stale = _portRefusalLedger.Keys
-                .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            foreach (string key in stale)
-                _portRefusalLedger.Remove(key);
-        }
-
-        /// <summary>
-        /// The ledger key for one (name, port) pair: a bounded prefix of the name PLUS a hash of the
-        /// whole name, so the key is size-limited without becoming ambiguous.
-        /// </summary>
-        /// <remarks>
-        /// ⚠️ THE HASH IS NOT DECORATION — truncation alone was a false-corroboration path (Run 6,
-        /// cross-model adversary). Clamping to a prefix made two distinct names sharing that prefix
-        /// share one record, so terminal A's FIRST refusal could serve as terminal B's CORROBORATING
-        /// SECOND and mark B dead off a single one-shot refusal. The comment here previously called that
-        /// collision "acceptable for a health counter"; it is not, because it manufactures exactly the
-        /// false positive the corroboration rule exists to prevent — the defect item 10 was sent back to
-        /// coding for in the first place. Registration names arrive from an unauthenticated local
-        /// endpoint, so colliding names are a thing a caller can choose, not merely an unlucky accident.
-        /// The prefix is retained only so the key stays readable in a debugger.
-        /// </remarks>
-        private static string LedgerKey(string name, int port) => $"{LedgerNameIdentity(name)}|{port}";
-
-        /// <summary>
-        /// The prefix matching every key for a name. MUST derive the identity identically to
-        /// <see cref="LedgerKey"/> — a prefix built differently would match nothing, silently leaving a
-        /// recovered terminal's history behind and letting it corroborate against a later refusal.
-        /// </summary>
-        private static string LedgerKeyPrefix(string name) => LedgerNameIdentity(name) + "|";
-
-        /// <summary>Bounded, collision-resistant identity for a terminal name.</summary>
-        private static string LedgerNameIdentity(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return string.Empty;
-
-            string prefix = name.Length <= LedgerKeyNameClamp ? name : name.Substring(0, LedgerKeyNameClamp);
-
-            // Short names are already unambiguous; skip the hash so the common key stays exactly the
-            // readable "Alice|8801" it was.
-            if (name.Length <= LedgerKeyNameClamp) return prefix;
-
-            using var sha = System.Security.Cryptography.SHA256.Create();
-            byte[] digest = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(name));
-            return prefix + "#" + Convert.ToHexString(digest, 0, 8);
-        }
-
-        /// <summary>
-        /// Drops the <paramref name="count"/> oldest records by <see cref="PortRefusalRecord.FirstAtUtc"/>.
-        /// Only ever called when the ledger is over <see cref="ChannelPortRefusalLedgerCap"/> AFTER
-        /// expiry pruning, i.e. when the pressure is live rather than stale. MUST be called with
-        /// <see cref="_registrationLock"/> held.
-        /// </summary>
-        private void EvictOldestPortRefusals(int count)
-        {
-            if (count <= 0) return;
-
-            var oldest = _portRefusalLedger
-                .OrderBy(kv => kv.Value.FirstAtUtc)
-                .Take(count)
-                .Select(kv => kv.Key)
-                .ToList();
-
-            foreach (string key in oldest)
-                _portRefusalLedger.Remove(key);
-
-            DebugLogService?.Warning("MessageBroker", $"Port-refusal ledger hit its cap of {ChannelPortRefusalLedgerCap} live records; evicted {oldest.Count} oldest. Either many terminals are genuinely failing to bind at once, or something is generating refusals deliberately. task c9285d2a");
-        }
-
-        /// <summary>
-        /// Discards records whose window has closed, so the ledger cannot grow without bound on a
-        /// long-lived MT. Cheap: it runs only on the refusal path, which is rare by construction.
-        /// MUST be called with <see cref="_registrationLock"/> held.
-        /// </summary>
-        private void PrunePortRefusals(DateTime now)
-        {
-            var expired = _portRefusalLedger
-                .Where(kv => now - kv.Value.FirstAtUtc > ChannelPortRefusalWindow)
-                .Select(kv => kv.Key)
-                .ToList();
-
-            foreach (string key in expired)
-                _portRefusalLedger.Remove(key);
-        }
-
-        /// <summary>
-        /// Classifies whether the row's <see cref="TerminalInfo.OwnerPid"/> still names the process
-        /// incarnation it was bound to (task c9285d2a).
-        /// <para>Two defects converge on this check. (1) Nothing explicitly disconnects an adopted row —
-        /// its session has no docId for <c>UnregisterTerminal</c>, and the SessionEnd hook that would
-        /// POST /api/messaging/disconnect early-returns when MULTITERMINAL_NAME is unset, which is the
-        /// defining property of an adopted session. The liveness reaper (task d1151661) disconnects
-        /// it only on its next ~30s sweep, and only when MainForm hosts it. Every read in between
-        /// still depends on this check, and without it gate (4) refuses the name's real owner on
-        /// their next session — the gate locking out exactly who it exists to protect. (2) Windows
-        /// recycles pids, so a bare integer match would let an unrelated process inherit a dead
-        /// session's claim.</para>
-        /// <para>Since task d1151661 this verdict also drives WRITES: <see cref="GetTerminals"/> hides a
-        /// Dead row and <see cref="ReapDeadOwnerTerminals"/> disconnects it. So a live owner misread as
-        /// Dead is no longer only hidden; it is torn down.</para>
-        /// </summary>
-        private OwnerLiveness ResolveOwnerLiveness(TerminalInfo terminal)
-        {
-            // Snapshot both halves ONCE. The pair is written non-atomically by the rebind path
-            // (OwnerPid, then OwnerStartTime) on a row already published in _terminals, under
-            // _registrationLock — which this reader does not take. Before task d1151661 that tear was
-            // observed only by DecideRegistration, which DOES hold the lock, so it was unobservable;
-            // putting liveness on a read path made this the sole observer. Re-reading the fields
-            // separately could pair a new pid with the previous owner's start time and report a LIVE
-            // row as Dead for one frame. Read-side only: nothing here changes the write path.
-            int? ownerPid = terminal?.OwnerPid;
-            DateTime? ownerStart = terminal?.OwnerStartTime;
-
-            if (ownerPid == null) return OwnerLiveness.Unowned;
-
-            // A pid is only ever bound together with a verified start time (see the stamp sites), so a
-            // row carrying a pid without one predates that rule. Unverifiable, not provably gone.
-            if (ownerStart == null) return OwnerLiveness.Unknown;
-
-            switch (ReadProcessStartTime(ownerPid.Value, out DateTime startTime))
-            {
-                case ProcessProbe.NotRunning:
-                    return OwnerLiveness.Dead;
-
-                case ProcessProbe.Unreadable:
-                    // Rate-limited per (name, pid). Since task d1151661 this runs on a UI read path
-                    // (the roster, the panels) rather than only at registration, and Unknown's own
-                    // documented trigger — MT unelevated while claude is elevated — is a PERSISTENT
-                    // condition, not a blip. Unthrottled it is a continuous write-to-disk stream that
-                    // would bury everything else in the log.
-                    WarnUnreadableOwnerOnce(terminal);
-                    return OwnerLiveness.Unknown;
-
-                default:
-                    return startTime == ownerStart.Value
-                        ? OwnerLiveness.Alive
-                        : OwnerLiveness.Dead;   // pid recycled onto a different process
-            }
-        }
-
-        /// <summary>Last time an Unreadable-owner warning was emitted, keyed by name + pid.</summary>
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _unreadableOwnerWarnedAt
-            = new System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-
-        private static readonly TimeSpan UnreadableOwnerWarnInterval = TimeSpan.FromMinutes(1);
-
-        /// <summary>
-        /// Emit the "owner liveness is UNKNOWN" warning at most once a minute per (name, pid).
-        /// <para>The condition it reports is persistent, and since d1151661 the probe sits on a read
-        /// path that fires per panel refresh and per activity event, so the honest choice is to keep
-        /// the signal and drop the repetition.</para>
-        /// </summary>
-        private void WarnUnreadableOwnerOnce(TerminalInfo terminal)
-        {
-            string key = $"{terminal?.Name}|{terminal?.OwnerPid}";
-            DateTime now = DateTime.UtcNow;
-
-            // AddOrUpdate rather than GetOrAdd-then-indexer: the latter is a read-modify-write that
-            // lets two concurrent refreshes both claim the token. Harmless for a log throttle, but
-            // saying so deliberately costs nothing and the file's own _portRefusalLedger sets that
-            // discipline 300 lines up.
-            bool warn = false;
-            _unreadableOwnerWarnedAt.AddOrUpdate(
-                key,
-                _ => { warn = true; return now; },
-                (_, last) =>
-                {
-                    if (now - last < UnreadableOwnerWarnInterval) return last;
-                    warn = true;
-                    return now;
-                });
-            if (!warn) return;
-
-            DebugLogService?.Warning("MessageBroker", $"Owner liveness for '{terminal?.Name}' (pid {terminal?.OwnerPid}) is UNKNOWN — the start time could not be read. Keeping the name held and falling back to bare pid equality; a name is not released on an unverifiable read. (Further identical warnings suppressed for {UnreadableOwnerWarnInterval.TotalSeconds:F0}s.)");
-        }
-
-        /// <summary>Outcome of probing a pid for its start time.</summary>
-        private enum ProcessProbe
-        {
-            /// <summary>Start time read successfully.</summary>
-            Read,
-
-            /// <summary>No process with that id is running.</summary>
-            NotRunning,
-
-            /// <summary>A process may exist but its start time could not be read (access denied).</summary>
-            Unreadable,
-        }
-
-        /// <summary>
-        /// Probes a pid's start time, distinguishing "no such process" from "cannot read it".
-        /// Conflating those two is what let an access-denied read silently release a live name.
-        /// </summary>
-        private static ProcessProbe ReadProcessStartTime(int pid, out DateTime startTime)
-        {
-            startTime = default;
-            if (pid <= 0) return ProcessProbe.NotRunning;
-
-            try
-            {
-                using var process = System.Diagnostics.Process.GetProcessById(pid);
-                startTime = process.StartTime;
-                return ProcessProbe.Read;
-            }
-            catch (ArgumentException)
-            {
-                // No process with that id is running.
-                return ProcessProbe.NotRunning;
-            }
-            catch (InvalidOperationException)
-            {
-                // The process exited between lookup and read.
-                return ProcessProbe.NotRunning;
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                // Access denied — a process with this pid may well be alive; we simply cannot confirm
-                // which one. Never treat this as death: that is how a live session loses its name.
-                return ProcessProbe.Unreadable;
-            }
-        }
-
-        /// <summary>
-        /// Reads a process's start time for BINDING (as opposed to verification). Returns false when
-        /// the value could not be established, in which case the caller must NOT bind the pid at all —
-        /// a pid stored without a verified start time is an identity nobody can check later.
-        /// </summary>
-        internal static bool TryGetProcessStartTime(int pid, out DateTime startTime)
-            => ReadProcessStartTime(pid, out startTime) == ProcessProbe.Read;
-
-        /// <summary>
         /// Register a terminal with the broker.
         /// <para>Documented write-path bypass (P5 / 1df2a534): this registration orchestration writes
         /// profiles in-place (SaveProfile across several branches — docId match, name match, rename,
@@ -2528,31 +1794,7 @@ namespace MultiTerminal.MCPServer.Services
         /// (and UnregisterTerminal) to the write path and REMOVES it from the allowlist as its close
         /// condition, so the exception set shrinks rather than accretes.</para>
         /// </summary>
-        public RegisterResult RegisterTerminal(string name, string docId = null, bool isTeamLead = false, int? channelPort = null, string nonce = null, int? ownerPid = null)
-        {
-            RegistrationOutcome outcome;
-            lock (_registrationLock)
-            {
-                outcome = DecideRegistration(name, docId, isTeamLead, channelPort, nonce, ownerPid);
-            }
-
-            // Deliberately OUTSIDE the lock — see _registrationLock's remarks. Event dispatch reaches
-            // WinForms handlers and the profile calls write SQLite; either under a process-wide lock is
-            // a deadlock waiting for the UI thread.
-            return ApplyRegistrationSideEffects(outcome);
-        }
-
-        /// <summary>
-        /// The registration DECISION and row mutation, with every side effect deferred to the returned
-        /// outcome. MUST be called with <see cref="_registrationLock"/> held — that is what makes the
-        /// lookup-then-mutate pair atomic, which is the entire point of gate (4).
-        /// </summary>
-        /// <remarks>
-        /// Split out of <see cref="RegisterTerminal"/> in Run 5 so the lock can cover the check-then-act
-        /// without also covering event dispatch and DB writes. Nothing in here may raise an event, touch
-        /// <c>_profileService</c>, or call <c>ActivityService</c>; put it on the outcome instead.
-        /// </remarks>
-        private RegistrationOutcome DecideRegistration(string name, string docId, bool isTeamLead, int? channelPort, string nonce, int? ownerPid)
+        public RegisterResult RegisterTerminal(string name, string docId = null, bool isTeamLead = false, int? channelPort = null, string nonce = null)
         {
             LogInfo($"RegisterTerminal ENTRY: name='{name}', docId='{docId ?? "null"}', channelPort={channelPort?.ToString() ?? "null"}, noncePresented={!string.IsNullOrEmpty(nonce)}, stack={new System.Diagnostics.StackTrace(1, false).GetFrame(0)?.GetMethod()?.Name ?? "?"}");
 
@@ -2600,11 +1842,12 @@ namespace MultiTerminal.MCPServer.Services
                     if (!isUnassignedPlaceholder)
                     {
                         DebugLogService?.Warning("MessageBroker", $"DocId collision rejected: '{name}' tried to claim DocId '{docId}' owned by '{existingByDocId.Name}'. Issuing fresh registration.");
+                        LogInfo($"SWAPDIAG REGISTER-OUTCOME=hijack-reject incoming name='{name}' docId='{docId}' wasOwnedBy='{existingByDocId.Name}' => docId cleared, fresh registration"); // task ab32897c diag; remove after root cause
                     }
                     else
                     {
                         DebugLogService?.Warning("MessageBroker", $"Placeholder adoption rejected: '{name}' presented a non-matching launch nonce for DocId '{docId}'. A foreign registration cannot claim this placeholder. Issuing fresh registration.");
-                        LogInfo($"REGISTER-OUTCOME=nonce-reject incoming name='{name}' docId='{docId}' placeholder='{existingByDocId.Name}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
+                        LogInfo($"SWAPDIAG REGISTER-OUTCOME=nonce-reject incoming name='{name}' docId='{docId}' placeholder='{existingByDocId.Name}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
                     }
                     docId = null; // Clear the stolen docId so it falls through to fresh registration below
                     existingByDocId = null;
@@ -2616,6 +1859,7 @@ namespace MultiTerminal.MCPServer.Services
                 string newName = name;
 
                 DebugLogService?.Info("MessageBroker", $"Terminal renaming: {oldName} → {newName} (DocId: {docId})");
+                LogInfo($"SWAPDIAG REGISTER-OUTCOME=rename '{oldName}'→'{newName}' on DocId='{docId}' (placeholder adopted incoming name). This is the prime swap suspect if DocId belongs to the OTHER doc. task ab32897c"); // remove after root cause
 
                 // Update terminal name and channel port
                 existingByDocId.Name = newName;
@@ -2628,20 +1872,64 @@ namespace MultiTerminal.MCPServer.Services
                 }
                 existingByDocId.IsConnected = true;
 
-                // Profile transitions and the TerminalRegistered re-raise are DEFERRED to
-                // ApplyRegistrationSideEffects — they must not run under _registrationLock.
-                return new RegistrationOutcome
+                // Handle profile transitions
+                try
                 {
-                    Kind = RegistrationOutcomeKind.DocIdRename,
-                    Row = existingByDocId,
-                    OldName = oldName,
-                    Name = newName,
-                    IsTeamLead = isTeamLead,
-                    Result = new RegisterResult
+                    // Mark OLD profile offline (write path: clone→persist→swap; no-op if not cached)
+                    if (_profileService.MutateProfile(oldName, p =>
                     {
-                        Success = true,
-                        TerminalId = existingByDocId.Id
+                        p.IsOnline = false;
+                        p.UpdatedAt = DateTime.UtcNow;
+                    }) != null)
+                    {
+                        DebugLogService?.Info("MessageBroker", $"Marked old profile offline: {oldName}");
                     }
+
+                    // Mark NEW profile online (or create if doesn't exist)
+                    // Skip profile creation for temporary agents (e.g. "Agent Alice")
+                    if (!IsTemporaryAgent(newName) && !ConversationSession.IsRegistrationName(newName) && !_transientRegistrationNames.ContainsKey(newName))
+                    {
+                        if (_profileService.ContainsProfile(newName))
+                        {
+                            _profileService.MutateProfile(newName, p =>
+                            {
+                                p.IsOnline = true;
+                                p.UpdatedAt = DateTime.UtcNow;
+                            });
+                            DebugLogService?.Info("MessageBroker", $"Marked new profile online: {newName}");
+                        }
+                        else
+                        {
+                            // Create new profile online (persist-first via the write path)
+                            _profileService.InsertProfile(new TeamMemberProfile
+                            {
+                                Id = newName,
+                                DisplayName = newName,
+                                IsOnline = true, // Online because registration is happening
+                                IsTeamLead = isTeamLead,
+                                CreatedAt = DateTime.UtcNow,
+                                UpdatedAt = DateTime.UtcNow
+                            });
+                            DebugLogService?.Info("MessageBroker", $"Created new profile online: {newName}");
+                        }
+                    }
+                    else
+                    {
+                        DebugLogService?.Warning("MessageBroker", $"Skipping profile creation for temporary agent: {newName}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DebugLogService?.Error("MessageBroker", $"Failed to handle profile transitions: {ex.Message}");
+                }
+
+                // Re-raise event so MainForm updates tab title
+                RaiseSafe(TerminalRegistered, existingByDocId);
+
+                return new RegisterResult
+                {
+                    Success = true,
+                    TerminalId = existingByDocId.Id
                 };
                 } // end else (Unassigned rename)
             }
@@ -2704,163 +1992,9 @@ namespace MultiTerminal.MCPServer.Services
                 && !string.Equals(nonce, existingByName.LaunchNonce, StringComparison.Ordinal))
             {
                 DebugLogService?.Warning("MessageBroker", $"Placeholder same-name attach rejected: '{name}' presented a non-matching launch nonce for seeded DocId '{existingByName.DocId}'. Issuing fresh registration.");
-                LogInfo($"REGISTER-OUTCOME=nonce-reject-samename incoming name='{name}' docId='{docId ?? "null"}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
+                LogInfo($"SWAPDIAG REGISTER-OUTCOME=nonce-reject-samename incoming name='{name}' docId='{docId ?? "null"}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
                 docId = null;
                 existingByName = null;
-            }
-
-            // (4) PROOF-OF-ORIGIN FOR A REAL NAME (c9285d2a — Owner-requested duplicate rejection).
-            //     Gates (1)-(3) all concern the "Unassigned" sentinel; (3) says so itself — "Real-named
-            //     rows never reach here". So a REAL name arriving here is reused with NO origin check,
-            //     and that is the hole: a foreign register_terminal("Alice") carrying no docId and no
-            //     nonce falls straight into the reuse branch below and OVERWRITES Alice's ChannelPort,
-            //     silently taking delivery of her pushed messages. Name is the only thing channel
-            //     delivery is keyed on (multiterminal-channel.mjs isAddressedToMe), so this is
-            //     impersonation, not merely a bookkeeping collision.
-            //
-            //     Require the registrant to present the row's seeded nonce. Both legitimate callers
-            //     already can: mcp/index.js echoes MULTITERMINAL_LAUNCH_NONCE (:3197), and the channel
-            //     server's own port report now echoes it too. THAT SECOND ONE IS LOAD-BEARING — the
-            //     port report and its 30s drift heartbeat arrive here as a same-name registration with
-            //     no docId, so shipping this gate without the plugin-side echo would refuse every port
-            //     registration and kill push delivery for every terminal, while polling kept working
-            //     and hid it.
-            //
-            //     FAIL-OPEN when the row carries no seeded nonce, matching the (3) precedent: such a row
-            //     predates the gate and refusing it would lock out a terminal that never had a nonce to
-            //     present. Rows for DISCONNECTED terminals never reach here at all (the existingByName
-            //     lookup filters on IsConnected), so a name is released on disconnect rather than burned.
-            //     "Unassigned" is exempt — it is a deliberate shared sentinel (see RegisterTerminalUnique).
-            //     ADOPTED ROWS (c9285d2a item 2): a terminal MT did not launch has no nonce to
-            //     present, so the nonce clause alone would leave it on the unseeded fail-open path
-            //     forever. Its two processes — the MCP server that serves register_terminal and the
-            //     channel server that reports the port — share no secret, but they ARE siblings under
-            //     one claude.exe, so OwnerPid is the one thing both can state and a stranger cannot
-            //     state truthfully. Either proof admits the caller. See TerminalInfo.OwnerPid for why
-            //     this is deliberately weaker than the nonce and why that is acceptable here.
-            //     ⚠️ PIPELINE RUN 1 CORRECTION — the pid is DISCOVERY, NOT AUTHORIZATION (Owner ruling).
-            //     The first cut OR'd the pid proof with the nonce proof and stamped an OwnerPid on
-            //     EVERY registration, MT-launched included. That did not "give adopted rows a check
-            //     where they had none" — it gave every row a SECOND, weaker key, so presenting a
-            //     terminal's pid claimed its name without the nonce, and the reuse branch below then
-            //     repointed its ChannelPort. GET /api/messaging/channel-identity?ppid= made the pid
-            //     sweepable rather than guessable, so the nonce arm was bypassable in seconds.
-            //     Now: the pid proves origin ONLY for a row that has NO nonce — an adopted session,
-            //     which genuinely has nothing else. A row holding a nonce is held by that nonce alone.
-            OwnerLiveness ownerLiveness = ResolveOwnerLiveness(existingByName);
-
-            bool nonceProves = !string.IsNullOrEmpty(existingByName?.LaunchNonce)
-                               && string.Equals(nonce, existingByName.LaunchNonce, StringComparison.Ordinal);
-
-            // Alive proves identity outright. Unknown (start time unreadable) degrades to bare pid
-            // equality rather than refusing: the row stays held against a stranger who does not know
-            // the pid, and its real owner — who does — still gets in. Dead proves nothing, because the
-            // process being compared against no longer exists.
-            bool pidProves = ownerPid.HasValue
-                             && string.IsNullOrEmpty(existingByName?.LaunchNonce)
-                             && existingByName?.OwnerPid != null
-                             && existingByName.OwnerPid.Value == ownerPid.Value
-                             && (ownerLiveness == OwnerLiveness.Alive || ownerLiveness == OwnerLiveness.Unknown);
-
-            //     A row is only HELD if someone is still there to hold it. A nonce-bearing row is held
-            //     by its (immortal) nonce; a pid-only row is held only while its owning process lives.
-            //     That second clause is what stops gate (4) locking out its own owner: nothing
-            //     explicitly disconnects an adopted session (no docId for UnregisterTerminal, and the
-            //     SessionEnd hook early-returns without MULTITERMINAL_NAME). The liveness reaper
-            //     (d1151661) disconnects it only on its next ~30s sweep, so without this clause the
-            //     row would refuse the same person's next shell until then, or for MT's whole uptime
-            //     where no reaper runs. A dead owner means the name is free.
-            // Only DEAD releases a name. Unknown keeps the row held — releasing on a read we could not
-            // perform is how a live session silently loses its name to whoever asks next.
-            bool existingCarriesProof = !string.IsNullOrEmpty(existingByName?.LaunchNonce)
-                                        || ownerLiveness == OwnerLiveness.Alive
-                                        || ownerLiveness == OwnerLiveness.Unknown;
-
-            if (existingByName != null
-                && !name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase)
-                && existingCarriesProof
-                && !nonceProves
-                && !pidProves)
-            {
-                bool heldByNonce = !string.IsNullOrEmpty(existingByName.LaunchNonce);
-                string expected = heldByNonce ? "its launch nonce" : "the owning process id it was registered from";
-                DebugLogService?.Warning("MessageBroker", $"Duplicate name rejected: '{name}' is held by a connected terminal and the registrant did not present {expected}. Refusing the claim.");
-
-                // Item 10 — make a dead channel say so.
-                //
-                // ⚠️ RUN 4 CORRECTION, found by four gates independently. The first cut counted every
-                // refusal that CARRIED a port, on the reasoning that a port means "port report" and no
-                // port means "name claim". That reasoning is wrong, and the comment defending it was
-                // the confident kind: it distinguishes WHAT KIND of refusal this was, not WHOSE report
-                // was refused — and a refusal is BY DEFINITION the case where the broker could not
-                // attribute the report to this row. So the count landed on `existingByName`, the
-                // INCUMBENT, who may be a perfectly healthy terminal that merely shares the name the
-                // refused caller wanted. `registerPortOnce` sends name AND port together, so this needs
-                // no impostor: a second shell claiming a live name is enough. list_terminals then told
-                // every agent that a WORKING terminal's push was dead and it needed restarting, while
-                // the genuinely broken row read clean.
-                //
-                // The extra conjunct is the whole claim, stated honestly: only a row that HAS NO ROUTE
-                // can be provably dead. A row holding a live port is not, whoever else was refused.
-                // It also closes the "never clears" half — the reset needs an accepted port report, but
-                // the channel server's heartbeat is drift-gated (multiterminal-channel.mjs: it returns
-                // early when the roster already shows its port), so a healthy terminal never re-reports
-                // and a false count would have been permanent for MT's whole uptime. With this guard a
-                // row that holds a port cannot accrue one in the first place.
-                //
-                // Nothing else reports this. The row stays IsConnected, and get_messages polling keeps
-                // working because polling never uses the port, so the terminal looks fine in exactly
-                // the place anyone would check. The recorded count is what turns a silent failure into
-                // one a person or an agent can see (surfaced by list_terminals).
-                // ⚠️ RUN 4's GUARD WAS NECESSARY BUT NOT SUFFICIENT — item 10, cycle 1. Keeping
-                // "the incumbent holds no route" is still right: the terminal this signal describes has
-                // no route BECAUSE its own reports are being refused, and a row holding a live port is
-                // demonstrably not dead whoever else was refused. But that conjunct alone still marks a
-                // healthy terminal during the seconds before its first port report lands. Corroboration
-                // is the second half: only a REPEATED refusal of the same (name, port) can be the
-                // terminal's own server retrying, because a stranger's claim does not come back.
-                //
-                // Both conjuncts are load-bearing and neither subsumes the other. Drop the route check
-                // and a persistent impostor marks a port-holding incumbent; drop corroboration and a
-                // one-shot claim marks a three-second-old terminal.
-                if (channelPort.HasValue && existingByName.ChannelPort == null)
-                {
-                    int corroborated = RecordPortRefusal(name, channelPort.Value);
-
-                    if (corroborated >= ChannelPortRefusalCorroborationThreshold)
-                    {
-                        existingByName.ChannelPortRefusalCount = corroborated;
-                        existingByName.LastChannelPortRefusalAt = DateTime.UtcNow;
-                        DebugLogService?.Warning("MessageBroker", $"CHANNEL PORT REPORT REFUSED for '{name}' (port {channelPort.Value}, refusal #{corroborated} within {ChannelPortRefusalWindow.TotalMinutes:0}min): push delivery is DEAD for this terminal and polling will hide it. The same port has now been refused repeatedly, which a one-off name claim cannot produce — this is the terminal's own channel server, and it predates the launch-nonce echo (plugin 7875686). Restart that terminal. task c9285d2a");
-                    }
-                    else
-                    {
-                        // Deliberately NOT a verdict, and deliberately not written to the row. One
-                        // refusal is indistinguishable from a stranger arriving during a healthy
-                        // terminal's startup window, so the only honest thing to say is what happened.
-                        DebugLogService?.Info("MessageBroker", $"Channel port report for '{name}' (port {channelPort.Value}) refused, refusal {corroborated} of {ChannelPortRefusalCorroborationThreshold} needed before this counts as a dead channel. Not attributed to '{name}' yet — a single refusal cannot distinguish this terminal's own stale channel server from someone else claiming its name. task c9285d2a");
-                    }
-                }
-                LogInfo($"REGISTER-OUTCOME=duplicate-name-reject incoming name='{name}' docId='{docId ?? "null"}' noncePresented={!string.IsNullOrEmpty(nonce)} ownerPidPresented={ownerPid.HasValue} rowHeldBy={(heldByNonce ? "nonce" : "livePid")} => refused"); // task c9285d2a
-
-                // No side effects on the refusal path — nothing was registered, so nothing to raise or
-                // profile. The counter increment above is a plain field write on a row we hold the lock
-                // for, which is also what makes it atomic now (it was a lost-update race before Run 5).
-                return new RegistrationOutcome
-                {
-                    Kind = RegistrationOutcomeKind.Refused,
-                    Result = new RegisterResult
-                    {
-                        Success = false,
-
-                        // The likeliest real-world trigger is NOT an impostor — it is this terminal's own
-                        // channel server running a build that predates the nonce echo (plugin 7875686).
-                        // Telling that caller to "pick a different name" sends it chasing a collision that
-                        // does not exist: it IS the terminal holding the name.
-                        Error = $"The name '{name}' is already in use by a connected terminal. Pick a different name, or disconnect the terminal currently holding it. "
-                                + "(If this IS your own terminal's channel server, it is running a build older than the one that echoes the launch nonce — restart the terminal.)"
-                    }
-                };
             }
 
             if (existingByName != null)
@@ -2875,26 +2009,6 @@ namespace MultiTerminal.MCPServer.Services
                     if (existingByName.ChannelPort != channelPort.Value)
                         LogInfo($"CHANNEL_PORT CHANGE (name path): '{existingByName.Name}' {existingByName.ChannelPort} → {channelPort.Value}");
                     existingByName.ChannelPort = channelPort.Value;
-
-                    // A port report got through, so whatever was refusing has stopped (item 10). The row
-                    // survives a channel-server restart via the name-match path, so without this reset a
-                    // terminal that RECOVERED would carry its old refusal count forever and keep reading
-                    // as broken — a health signal that cannot go back to healthy is just a second way to
-                    // be wrong. The count therefore means "consecutive refusals since delivery last
-                    // worked", and non-zero means the channel is dead RIGHT NOW.
-                    if (existingByName.ChannelPortRefusalCount > 0)
-                    {
-                        DebugLogService?.Info("MessageBroker", $"Channel port report for '{existingByName.Name}' accepted after {existingByName.ChannelPortRefusalCount} refusal(s); push delivery is live again. task c9285d2a");
-                        existingByName.ChannelPortRefusalCount = 0;
-                        existingByName.LastChannelPortRefusalAt = null;
-                    }
-
-                    // Clear the corroboration history too, unconditionally — not just when the row was
-                    // already marked (item 10, cycle 1). A partial tally that survives a successful
-                    // report is a half-armed trap: one refusal recorded before recovery would pair with
-                    // one unrelated claim afterwards and produce a verdict neither event justified.
-                    // Recovery must reset the evidence, not only the conclusion.
-                    ClearPortRefusals(existingByName.Name);
                 }
 
                 // Update DocId if provided AND existing DocId is empty (don't overwrite valid pre-registration)
@@ -2905,180 +2019,64 @@ namespace MultiTerminal.MCPServer.Services
                 // Seed the launch nonce if not already bound (fd3437e6) — mirrors the DocId
                 // set-if-empty rule so a pre-registration that reuses a shared "Unassigned" row
                 // still records its proof-of-origin, but never overwrites an established nonce.
-                //
-                // ⚠️ Run 2: NOT onto a row that has been owned by a pid. Seeding here is a capture
-                // primitive, because a nonce — unlike a pid — is never checked for liveness and never
-                // expires. So after an adopted session exits and its name is released, any local
-                // process could POST that name with a nonce of its own choosing, and the row became
-                // PERMANENTLY nonce-held: pidProves is disabled for nonce-bearing rows, so the real
-                // owner could never reclaim it for the rest of MT's uptime. That is the same
-                // permanent-lockout class the liveness change was written to remove, re-entered
-                // through the door next to it.
-                //
-                // The rule: seed only when the caller PROVED it owns this row, or when the row is the
-                // shared "Unassigned" sentinel — which is the fd3437e6 case this seeding was written
-                // for (a pre-registration promoting the placeholder it was handed).
-                //
-                // Keying it on "has the row ever had a pid" is NOT enough, and the test caught that:
-                // a dead pid is never bound at all (a pid is stored only with a verified start time),
-                // so a row whose owner has died looks exactly like a placeholder that never had one.
-                // Proof-or-sentinel is the property that actually distinguishes the two.
-                //
-                // The cost is that a legacy real-name row carrying no nonce stays unprotected instead
-                // of being upgraded by the next registrant. That is the status quo before this ticket,
-                // not a regression — and it is strictly better than the alternative, where an unproven
-                // caller can make its claim permanent.
-                bool callerMayBindNonce = nonceProves
-                                          || pidProves
-                                          || name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase);
-
                 if (!string.IsNullOrEmpty(nonce) && string.IsNullOrEmpty(existingByName.LaunchNonce))
                 {
-                    if (callerMayBindNonce)
+                    existingByName.LaunchNonce = nonce;
+                }
+                LogInfo($"SWAPDIAG REGISTER-OUTCOME=name-match '{name}' incomingDocId='{docId ?? "null"}' deliveredDocId='{existingByName.DocId ?? "null"}' (existing row reused; delivered docId is what MainForm binds on). task ab32897c"); // remove after root cause
+                // Always re-raise event so MainForm updates its mapping
+                RaiseSafe(TerminalRegistered, existingByName);
+
+                // Auto-create profile if it doesn't exist, then set online
+                // Skip creating profiles for "Unassigned" and temporary agents (e.g. "Agent Alice")
+                try
+                {
+                    if (!name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase) && !IsTemporaryAgent(name) && !ConversationSession.IsRegistrationName(name) && !_transientRegistrationNames.ContainsKey(name))
                     {
-                        existingByName.LaunchNonce = nonce;
+                        if (!_profileService.ContainsProfile(name))
+                        {
+                            // Persist-first auto-create (offline; set online below)
+                            _profileService.InsertProfile(new TeamMemberProfile
+                            {
+                                Id = name,
+                                DisplayName = name,
+                                IsOnline = false,  // Start offline, will be set online below
+                                IsTeamLead = isTeamLead,
+                                CreatedAt = DateTime.UtcNow,
+                                UpdatedAt = DateTime.UtcNow
+                            });
+                            DebugLogService?.Info("MessageBroker", $"Auto-created profile for terminal: {name}");
+                        }
+                        else if (isTeamLead)
+                        {
+                            // Update existing profile's IsTeamLead flag (write path: clone→persist→swap)
+                            _profileService.MutateProfile(name, p => p.IsTeamLead = true);
+                        }
+
+                        // Set profile online now that terminal is registering
+                        SetProfileOnline(name);
+
+                        // Trigger status bar refresh after profile update
+                        ActivityService?.UpdateActivity(name, "idle", "Connected");
                     }
                     else
                     {
-                        LogInfo($"REGISTER-OUTCOME=nonce-seed-refused name='{name}' — the caller proved nothing about this row, so its nonce is not seeded. A seeded nonce is never liveness-checked and never expires, so seeding here would hold the name permanently against its real owner. task c9285d2a");
+                        DebugLogService?.Warning("MessageBroker", $"Skipping profile creation for placeholder/agent: {name}");
                     }
                 }
-
-                // Set-if-unowned for the owning pid (c9285d2a). A LIVE owner's pid is never repointed —
-                // that is what stops a later caller taking an established row for itself. But "unowned"
-                // has to include a row whose recorded owner is DEAD, not just one that never had a pid.
-                //
-                // Run 2 caught the half-fix here. Making a corpse row release its NAME (see
-                // OwnerProcessStillAlive) let the next session register — and then this guard, testing
-                // only `OwnerPid == null`, refused to rebind, because the corpse's pid is non-null. So
-                // the second adopted session under a name got a successful registration whose row still
-                // pointed at a dead process: GetTerminalNameByOwnerPid returned null for the new pid,
-                // channel-identity?ppid= 404'd, and — since an adopted session has no
-                // MULTITERMINAL_NAME, which is the whole premise — its channel server had no other way
-                // to learn its name and never bound. Push delivery dead, registration reporting success.
-                // The row also carried no live proof from then on, so the protection lasted exactly one
-                // session.
-                //
-                // Rebinding a dead-owner row is safe precisely BECAUSE it is dead: such a row already
-                // grants no protection (existingCarriesProof is false for it, so the gate fail-opens
-                // for everyone), and stamping the new live owner RESTORES protection rather than
-                // weakening it. A row with a live owner still cannot be repointed.
-                bool rowIsUnowned = ownerLiveness == OwnerLiveness.Unowned || ownerLiveness == OwnerLiveness.Dead;
-                if (ownerPid.HasValue && rowIsUnowned)
+                catch (Exception ex)
                 {
-                    // "A previous owner existed and is gone" — NOT merely "this row had no owner".
-                    // Getting that distinction wrong cost a live regression: `OwnerPid != ownerPid`
-                    // is true for a null OwnerPid, so an UNOWNED row was treated as an ownership
-                    // change and had its port cleared. Rows in exactly that state are ordinary —
-                    // a channel server reports its port with no ownerPid (any session started
-                    // before the plugin sent one), and spawned-agent/Oracle rows carry no pid — so a
-                    // healthy terminal lost its push routing on its own next registration.
-                    bool previousOwnerDied = ownerLiveness == OwnerLiveness.Dead;
-
-                    // Bind the pid ONLY with a verified start time. A pid stored without one is an
-                    // identity nobody can check later: it reads as Unknown forever, which keeps the
-                    // name held on a claim we can never confirm. Better to record no owner at all.
-                    bool rebindSucceeded = false;
-                    if (TryGetProcessStartTime(ownerPid.Value, out DateTime reusedOwnerStart))
-                    {
-                        existingByName.OwnerPid = ownerPid.Value;
-                        existingByName.OwnerStartTime = reusedOwnerStart;
-                        existingByName.OwnerBoundAt = DateTime.UtcNow;
-                        rebindSucceeded = true;
-                    }
-                    else
-                    {
-                        // ⚠️ MAKE "STAYS UNOWNED" TRUE (d1151661 pipeline Run 3, adversary M2). The log
-                        // line below always said so, but the DEAD owner's pid and start time were left
-                        // on the row. The session just admitted here is live, yet the row kept reading
-                        // Dead: item 0 hid it from the Terminals list, and the reaper disconnected it on
-                        // every sweep while its heartbeat re-registered it. Clearing the identity makes
-                        // the row Unowned: listed, never reaped, and no weaker at gate (4), which was
-                        // already fail-open for a Dead pid-only row and holds a nonce row by its nonce.
-                        existingByName.OwnerPid = null;
-                        existingByName.OwnerStartTime = null;
-                        existingByName.OwnerBoundAt = null;
-                        DebugLogService?.Warning("MessageBroker", $"Not binding owner pid {ownerPid.Value} to '{name}': its start time could not be read, and a pid without one cannot be verified later. The row stays unowned rather than held by an unverifiable claim.");
-                    }
-
-                    // ⚠️ Run 2: a new owner must not inherit the old one's ROUTING. The reuse branch
-                    // only touches ChannelPort when the caller supplies one, and the real rebind
-                    // caller never does — mcp/index.js deliberately omits channelPort because the
-                    // channel server reports its own. So without this, the row ended up with the new
-                    // session's OwnerPid and the DEAD session's port. Ports are a small recycled range
-                    // (8800-8899) handed out to whatever is free, so that stale port may already
-                    // belong to a different live terminal's channel server — which does not enforce
-                    // the envelope's `to` field. The POST returns 200, delivery is marked done, and
-                    // one agent's messages land in another's session with nothing reporting it.
-                    // DisconnectTerminalByName nulls the port for exactly this reason; an ownership
-                    // change is the adopted-row analogue of that disconnect.
-                    //
-                    // Two conditions, and each one is load-bearing:
-                    //   previousOwnerDied  — a row that never had an owner has not changed hands, and
-                    //                        clearing its port kills a healthy terminal's push.
-                    //   !channelPort       — this same call supplying a port already replaces it.
-                    // Note this is NOT "the pid differs": the same-pid heartbeat never reaches here
-                    // (a live owner makes rowIsUnowned false), so an equality test was never what
-                    // distinguished the cases.
-                    //
-                    // ⚠️ Run 3b finding (a): `rebindSucceeded` used to be a third conjunct, on the
-                    // reasoning that clearing the port when the new pid could not be bound "leaves the
-                    // row with neither owner nor delivery". It is gone, because a dead session's port
-                    // is NOT delivery. The old owner being Dead is what makes its port stale, and that
-                    // fact does not depend on whether the NEW owner could be identified — the two are
-                    // independent, and conflating them meant an unreadable start time silently
-                    // preserved routing that was already known-invalid. Worse, IsReady stayed true
-                    // alongside it, so the row advertised a handshake that died with the old session.
-                    // The real choice was never "delivery vs no delivery"; it was "an honest absence
-                    // of routing vs a false appearance of it", and the appearance is precisely what
-                    // stops anyone noticing. Recovery does not depend on this conjunct either: the
-                    // channel server's 30s heartbeat re-registers on drift, and that — not a retained
-                    // stale number — is what restores a real port.
-                    if (previousOwnerDied && !channelPort.HasValue && existingByName.ChannelPort != null)
-                    {
-                        // ownerRebound distinguishes the two ways to reach this line. false means the
-                        // new pid's start time was unreadable, so the row is now BOTH unowned and
-                        // unrouted — the state the old conjunct was hiding, and the one worth seeing
-                        // in a log when someone asks why push went quiet.
-                        LogInfo($"CHANNEL_PORT CLEARED (owner change): '{existingByName.Name}' {existingByName.ChannelPort} → null; the previous owner is gone and its port may since have been re-issued. ownerRebound={rebindSucceeded}. task c9285d2a");
-                        existingByName.ChannelPort = null;
-                        existingByName.IsReady = false;   // the handshake belonged to the old session
-                    }
+                    DebugLogService?.Error("MessageBroker", $"Failed to create/update profile: {ex.Message}");
                 }
-                // The TerminalRegistered re-raise, the profile auto-create/online work and the message
-                // queue are DEFERRED to ApplyRegistrationSideEffects — none of them may run under
-                // _registrationLock. The row mutation above is finished, so releasing here is safe.
-                return new RegistrationOutcome
+
+                // Ensure message queue exists (may be missing after disconnect/reconnect)
+                _messageQueues.TryAdd(existingByName.Id, new BlockingCollection<Message>());
+
+                return new RegisterResult
                 {
-                    Kind = RegistrationOutcomeKind.Reused,
-                    Row = existingByName,
-                    Name = name,
-                    IsTeamLead = isTeamLead,
-                    Result = new RegisterResult
-                    {
-                        Success = true,
-                        TerminalId = existingByName.Id
-                    }
+                    Success = true,
+                    TerminalId = existingByName.Id
                 };
-            }
-
-            // Resolve the owner ONCE. A pid is bound only together with a verified start time: stored
-            // without one it can never be checked again, so it would hold the name on a claim nobody
-            // can confirm (it reads as Unknown forever). If the start time is unreadable, the row
-            // records no owner at all — which leaves the name claimable rather than stuck.
-            int? boundOwnerPid = null;
-            DateTime? boundOwnerStart = null;
-            if (ownerPid.HasValue)
-            {
-                if (TryGetProcessStartTime(ownerPid.Value, out DateTime freshOwnerStart))
-                {
-                    boundOwnerPid = ownerPid.Value;
-                    boundOwnerStart = freshOwnerStart;
-                }
-                else
-                {
-                    DebugLogService?.Warning("MessageBroker", $"Not binding owner pid {ownerPid.Value} to new terminal '{name}': its start time could not be read, so the pid could never be verified later. The row records no owner.");
-                }
             }
 
             var terminal = new TerminalInfo
@@ -3091,239 +2089,69 @@ namespace MultiTerminal.MCPServer.Services
                 // Bind the launch nonce (fd3437e6): for an MT-seeded "Unassigned" placeholder this is
                 // the authoritative proof-of-origin value; for any other fresh registration it records
                 // what the registrant presented. Either way it's what a later adoption must match.
-                LaunchNonce = nonce,
-
-                // Records which Claude Code process this registration came from, so the terminal's
-                // OTHER child process (the channel server) can prove it belongs to the same session.
-                // Paired with the process's start time so the pid names one incarnation and not merely
-                // a number Windows may later reissue (see TerminalInfo.OwnerStartTime).
-                OwnerPid = boundOwnerPid,
-                OwnerStartTime = boundOwnerStart,
-                OwnerBoundAt = boundOwnerPid.HasValue ? DateTime.UtcNow : (DateTime?)null
+                LaunchNonce = nonce
             };
             LogInfo($"NEW TERMINAL: '{name}' id={id} channelPort={channelPort?.ToString() ?? "null"} docId={docId ?? "null"}");
 
             if (_terminals.TryAdd(id, terminal))
             {
-                // Queue creation, the TerminalRegistered raise and the profile work are DEFERRED to
-                // ApplyRegistrationSideEffects. The name is claimed the moment TryAdd returns while we
-                // still hold _registrationLock, which is what makes gate (4) above binding against a
-                // concurrent registrant rather than advisory.
-                return new RegistrationOutcome
+                _messageQueues.TryAdd(id, new BlockingCollection<Message>());
+                RaiseSafe(TerminalRegistered, terminal);
+
+                // Auto-create profile if it doesn't exist, then set online
+                // Skip creating profiles for "Unassigned" and temporary agents (e.g. "Agent Alice")
+                try
                 {
-                    Kind = RegistrationOutcomeKind.Minted,
-                    Row = terminal,
-                    Name = name,
-                    IsTeamLead = isTeamLead,
-                    Result = new RegisterResult
+                    if (!name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase) && !IsTemporaryAgent(name) && !ConversationSession.IsRegistrationName(name) && !_transientRegistrationNames.ContainsKey(name))
                     {
-                        Success = true,
-                        TerminalId = id
-                    }
-                };
-            }
-
-            return new RegistrationOutcome
-            {
-                Kind = RegistrationOutcomeKind.MintFailed,
-                Result = new RegisterResult
-                {
-                    Success = false,
-                    Error = "Failed to register terminal"
-                }
-            };
-        }
-
-        /// <summary>What <see cref="DecideRegistration"/> concluded, and what still has to happen for it.</summary>
-        private enum RegistrationOutcomeKind
-        {
-            /// <summary>An "Unassigned" placeholder was adopted under a real name.</summary>
-            DocIdRename,
-
-            /// <summary>Gate (4) refused the claim. Nothing was registered; there is nothing to do.</summary>
-            Refused,
-
-            /// <summary>An existing connected row was reused and updated.</summary>
-            Reused,
-
-            /// <summary>A fresh row was created and added to <c>_terminals</c>.</summary>
-            Minted,
-
-            /// <summary><c>_terminals.TryAdd</c> failed — should be unreachable, the id is a fresh Guid.</summary>
-            MintFailed
-        }
-
-        /// <summary>
-        /// The decision, plus everything <see cref="ApplyRegistrationSideEffects"/> needs to finish the
-        /// job once <see cref="_registrationLock"/> has been released.
-        /// </summary>
-        private sealed class RegistrationOutcome
-        {
-            public RegistrationOutcomeKind Kind { get; set; }
-
-            /// <summary>The registration result to hand back to the caller. Never null.</summary>
-            public RegisterResult Result { get; set; }
-
-            /// <summary>The row to raise <c>TerminalRegistered</c> for; null on the refusal paths.</summary>
-            public TerminalInfo Row { get; set; }
-
-            /// <summary>Profile name to bring online / create. Null when there is no profile work.</summary>
-            public string Name { get; set; }
-
-            /// <summary>Rename only: the profile to mark offline.</summary>
-            public string OldName { get; set; }
-
-            public bool IsTeamLead { get; set; }
-        }
-
-        /// <summary>
-        /// Runs the effects of a registration decision — event dispatch, profile writes, message queue —
-        /// AFTER <see cref="_registrationLock"/> has been released.
-        /// </summary>
-        /// <remarks>
-        /// Separated in Run 5. These must never run under the registration lock: <c>RaiseSafe</c> reaches
-        /// WinForms handlers that marshal to the UI thread, and the profile calls write SQLite. A
-        /// process-wide lock held across either deadlocks against any thread that takes the lock from the
-        /// UI thread. Per-branch ORDER is preserved exactly as it was before the split — the rename path
-        /// did its profile transitions before raising, the reuse/mint paths raise first.
-        /// </remarks>
-        private RegisterResult ApplyRegistrationSideEffects(RegistrationOutcome outcome)
-        {
-            switch (outcome.Kind)
-            {
-                case RegistrationOutcomeKind.DocIdRename:
-                    ApplyRenameProfileTransition(outcome.OldName, outcome.Name, outcome.IsTeamLead);
-
-                    // Re-raise event so MainForm updates tab title
-                    RaiseSafe(TerminalRegistered, outcome.Row);
-                    break;
-
-                case RegistrationOutcomeKind.Reused:
-                    // Always re-raise event so MainForm updates its mapping
-                    RaiseSafe(TerminalRegistered, outcome.Row);
-                    ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead);
-
-                    // Ensure message queue exists (may be missing after disconnect/reconnect)
-                    _messageQueues.TryAdd(outcome.Row.Id, new BlockingCollection<Message>());
-                    break;
-
-                case RegistrationOutcomeKind.Minted:
-                    _messageQueues.TryAdd(outcome.Row.Id, new BlockingCollection<Message>());
-                    RaiseSafe(TerminalRegistered, outcome.Row);
-                    ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead);
-                    break;
-
-                case RegistrationOutcomeKind.Refused:
-                case RegistrationOutcomeKind.MintFailed:
-                    // Nothing was registered, so there is nothing to raise or persist.
-                    break;
-            }
-
-            return outcome.Result;
-        }
-
-        /// <summary>
-        /// Auto-create the profile if absent, then bring it online. Shared by the reuse and mint paths,
-        /// which carried two near-identical copies of this block before Run 5.
-        /// </summary>
-        private void ApplyRegistrationProfile(string name, bool isTeamLead)
-        {
-            // Skip creating profiles for "Unassigned" and temporary agents (e.g. "Agent Alice")
-            try
-            {
-                if (!name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase) && !IsTemporaryAgent(name))
-                {
-                    if (!_profileService.ContainsProfile(name))
-                    {
-                        // Persist-first auto-create (offline; set online below)
-                        _profileService.InsertProfile(new TeamMemberProfile
+                        if (!_profileService.ContainsProfile(name))
                         {
-                            Id = name,
-                            DisplayName = name,
-                            IsOnline = false,  // Start offline, will be set online below
-                            IsTeamLead = isTeamLead,
-                            CreatedAt = DateTime.UtcNow,
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                        DebugLogService?.Info("MessageBroker", $"Auto-created profile for terminal: {name}");
-                    }
-                    else if (isTeamLead)
-                    {
-                        // Update existing profile's IsTeamLead flag (write path: clone→persist→swap)
-                        _profileService.MutateProfile(name, p => p.IsTeamLead = true);
-                    }
-
-                    // Set profile online now that terminal is registering
-                    SetProfileOnline(name);
-
-                    // Trigger status bar refresh after profile update
-                    ActivityService?.UpdateActivity(name, "idle", "Connected");
-                }
-                else
-                {
-                    DebugLogService?.Warning("MessageBroker", $"Skipping profile creation for placeholder/agent: {name}");
-                }
-            }
-            catch (Exception ex)
-            {
-                DebugLogService?.Error("MessageBroker", $"Failed to create/update profile: {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// Move the profile online-ness from the placeholder's old name to the adopted real name.
-        /// </summary>
-        private void ApplyRenameProfileTransition(string oldName, string newName, bool isTeamLead)
-        {
-            try
-            {
-                // Mark OLD profile offline (write path: clone→persist→swap; no-op if not cached)
-                if (_profileService.MutateProfile(oldName, p =>
-                {
-                    p.IsOnline = false;
-                    p.UpdatedAt = DateTime.UtcNow;
-                }) != null)
-                {
-                    DebugLogService?.Info("MessageBroker", $"Marked old profile offline: {oldName}");
-                }
-
-                // Mark NEW profile online (or create if doesn't exist)
-                // Skip profile creation for temporary agents (e.g. "Agent Alice")
-                if (!IsTemporaryAgent(newName))
-                {
-                    if (_profileService.ContainsProfile(newName))
-                    {
-                        _profileService.MutateProfile(newName, p =>
+                            // Persist-first auto-create (offline; set online below)
+                            _profileService.InsertProfile(new TeamMemberProfile
+                            {
+                                Id = name,
+                                DisplayName = name,
+                                IsOnline = false,  // Start offline, will be set online below
+                                IsTeamLead = isTeamLead,
+                                CreatedAt = DateTime.UtcNow,
+                                UpdatedAt = DateTime.UtcNow
+                            });
+                            DebugLogService?.Info("MessageBroker", $"Auto-created profile for terminal: {name}");
+                        }
+                        else if (isTeamLead)
                         {
-                            p.IsOnline = true;
-                            p.UpdatedAt = DateTime.UtcNow;
-                        });
-                        DebugLogService?.Info("MessageBroker", $"Marked new profile online: {newName}");
+                            // Update existing profile's IsTeamLead flag (write path: clone→persist→swap)
+                            _profileService.MutateProfile(name, p => p.IsTeamLead = true);
+                        }
+
+                        // Set profile online now that terminal is registering
+                        SetProfileOnline(name);
+
+                        // Trigger status bar refresh after profile update
+                        ActivityService?.UpdateActivity(name, "idle", "Connected");
                     }
                     else
                     {
-                        // Create new profile online (persist-first via the write path)
-                        _profileService.InsertProfile(new TeamMemberProfile
-                        {
-                            Id = newName,
-                            DisplayName = newName,
-                            IsOnline = true, // Online because registration is happening
-                            IsTeamLead = isTeamLead,
-                            CreatedAt = DateTime.UtcNow,
-                            UpdatedAt = DateTime.UtcNow
-                        });
-                        DebugLogService?.Info("MessageBroker", $"Created new profile online: {newName}");
+                        DebugLogService?.Warning("MessageBroker", $"Skipping profile creation for placeholder/agent: {name}");
                     }
                 }
-                else
+                catch (Exception ex)
                 {
-                    DebugLogService?.Warning("MessageBroker", $"Skipping profile creation for temporary agent: {newName}");
+                    DebugLogService?.Error("MessageBroker", $"Failed to create/update profile: {ex.Message}");
                 }
+
+                return new RegisterResult
+                {
+                    Success = true,
+                    TerminalId = id
+                };
             }
-            catch (Exception ex)
+
+            return new RegisterResult
             {
-                DebugLogService?.Error("MessageBroker", $"Failed to handle profile transitions: {ex.Message}");
-            }
+                Success = false,
+                Error = "Failed to register terminal"
+            };
         }
 
         /// <summary>
@@ -3381,94 +2209,23 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         public void UnregisterTerminal(string terminalId)
         {
-            // ⚠️ THE LOOKUP AND THE MUTATION MUST BE ATOMIC AGAINST REGISTRATION (Run 6, debugger HIGH).
-            // 4c3f60d added _registrationLock to fix a check-then-act on IsConnected/ChannelPort — and
-            // enrolled only the REGISTRATION writers. This method mutates the same fields, so the race
-            // it was meant to close stayed open from the other side. See DisconnectTerminalByName for
-            // the full interleaving; it applies here too, minus the port clear.
-            //
-            // Side effects stay OUTSIDE the lock for the same reason as ApplyRegistrationSideEffects:
-            // RaiseSafe reaches WinForms handlers that marshal to the UI thread, and SetProfileOffline
-            // writes SQLite. Holding a process-wide lock across either is a deadlock.
-            TerminalInfo terminal;
-            bool wasConnected = false;
-            MessagingCredential credentialAtTeardown = null;
-
-            lock (_registrationLock)
+            // Look up by dictionary key first, then fall back to DocId
+            if (!_terminals.TryGetValue(terminalId, out var terminal))
             {
-                // Look up by dictionary key first, then fall back to DocId.
-                //
-                // ⚠️ PREFER THE CONNECTED ROW (d1151661 pipeline Run 3, debugger). Rows are never
-                // removed, so one docId can own a disconnected row AND a live one. That happens when
-                // a tab's session was reaped or /quit and a new session registered from the same tab.
-                // An unordered FirstOrDefault could pick the corpse and leave the live row connected
-                // after its tab closed.
-                if (!_terminals.TryGetValue(terminalId, out terminal))
-                {
-                    terminal = _terminals.Values
-                        .Where(t => !string.IsNullOrEmpty(t.DocId)
-                                    && t.DocId.Equals(terminalId, StringComparison.OrdinalIgnoreCase))
-                        .OrderByDescending(t => t.IsConnected)
-                        .FirstOrDefault();
-                }
-
-                if (terminal != null)
-                {
-                    wasConnected = terminal.IsConnected;
-                    terminal.IsConnected = false;
-
-                    // ⚠️ CLEAR THE ROUTE TOO — the two teardown paths used to disagree (Run 6 debugger,
-                    // MEDIUM). DisconnectTerminalByName nulls the port "to prevent delivery to a dead
-                    // channel server"; this path did not, and rows are never removed from _terminals,
-                    // so a closed tab left a row holding a port from the recycled 8800-8899 range. A
-                    // later name-match registration that presents no port revives that row and inherits
-                    // it, and the owner-change port clear only fires when previousOwnerDied — false for
-                    // a row that never bound an owner pid. Net effect: the exact misdelivery the other
-                    // path's comment says the null exists to prevent.
-                    //
-                    // There is no reason a UI-side teardown may keep a route that a session-end teardown
-                    // may not: in both cases the session owning that channel server is going away. A
-                    // terminal that comes back gets a port from its own channel server's next report,
-                    // which is the only source that can prove the port is live.
-                    terminal.ChannelPort = null;
-                    credentialAtTeardown = SnapshotMessagingCredential(terminal.Name);
-                }
+                terminal = _terminals.Values.FirstOrDefault(t =>
+                    !string.IsNullOrEmpty(t.DocId) &&
+                    t.DocId.Equals(terminalId, StringComparison.OrdinalIgnoreCase));
             }
 
-            // ⚠️ AN ALREADY-DISCONNECTED ROW GETS NO SECOND TEARDOWN (d1151661 pipeline Run 3,
-            // debugger). Its teardown already ran, whether reaper, /quit, or the other of the two
-            // tab-close paths that both land here. Repeating it is not idempotent, because both
-            // effects below are keyed by NAME. After the reaper freed a dead Diana's name and Diana
-            // relaunched elsewhere, closing the old tab evicted the live Diana's Attention card and
-            // marked her profile offline, which hides her from GetTerminals.
-            if (terminal != null && wasConnected)
+            if (terminal != null)
             {
-                // Read BEFORE the liveness check below, so a same-name terminal that starts between
-                // that check and the close mark voids the mark instead of being suppressed by it
-                // (task 891488b3; see AgentAttentionService._startTokens).
-                long attentionStartToken = AgentAttention.GetStartToken(terminal.Name);
-
+                terminal.IsConnected = false;
+                _transientRegistrationNames.TryRemove(terminal.Name, out _);
                 RaiseSafe(TerminalDisconnected, terminal);
 
                 // Set profile offline through the write path: DB flag + coherent cache swap + broadcast,
                 // with its own error handling (ProfileService logs + returns a result, never throws here).
-                // Name-keyed, so only when no other live row holds the name.
-                if (!IsAgentNameHeldByLiveTerminal(terminal.Name))
-                {
-                    _profileService.SetProfileOffline(terminal.Name);
-                    ClearTornDownMessagingCredential(terminal.Name, credentialAtTeardown);
-
-                    // This method is MultiTerminal tearing the terminal down (tab close, close_helper,
-                    // Dispose, process exit, Launch-as), so rows its session still has in flight are
-                    // late: stop them bringing its Attention card back (task 891488b3). Deliberately
-                    // not in DisconnectTerminalByName, which the SessionEnd hook also calls on /clear
-                    // while the pane and its agent carry on.
-                    if (!IsTemporaryAgent(terminal.Name)
-                        && !terminal.Name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase))
-                    {
-                        AgentAttention.NoteTerminalClosed(terminal.Name, attentionStartToken);
-                    }
-                }
+                _profileService.SetProfileOffline(terminal.Name);
             }
         }
 
@@ -3478,60 +2235,19 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         public bool DisconnectTerminalByName(string name)
         {
-            // ⚠️ THE LOOKUP AND THE MUTATION MUST BE ATOMIC AGAINST REGISTRATION (Run 6, debugger HIGH).
-            //
-            // Both sides arrive over REST on independent thread-pool threads, and the pairing happens at
-            // EVERY SESSION END: the SessionEnd hook POSTs /api/messaging/disconnect while the channel
-            // server's 30s drift heartbeat POSTs /api/messaging/register. Unsynchronized, the losing
-            // interleaving was:
-            //
-            //   1. DecideRegistration reads existingByName — the row is connected.
-            //   2. It spends the window in ResolveOwnerLiveness / TryGetProcessStartTime, each of which
-            //      enumerates the system process table. This is the SAME wide window the 16-racer test
-            //      documents; under any real contention the racers land inside it.
-            //   3. THIS METHOD sets IsConnected = false and ChannelPort = null.
-            //   4. Registration resumes and writes IsConnected = true and ChannelPort = <its port>.
-            //
-            // The row then reads connected while holding the port of a channel server that has exited.
-            // Ports 8800-8899 are recycled, so that number may already belong to a DIFFERENT live
-            // terminal whose channel server does not check the envelope's `to` field — one agent's
-            // messages land in another's session with nothing reporting it. That is precisely the
-            // outcome the `ChannelPort = null` below exists to prevent, so the race defeated the one
-            // line written to stop it. And because the row is nonce-bearing, existingCarriesProof stays
-            // true, so gate (4) then refuses the name's real owner for MT's whole uptime.
-            //
-            // Side effects stay OUTSIDE the lock (RaiseSafe marshals to the UI thread; SetProfileOffline
-            // writes SQLite) — the same decide/apply split as DecideRegistration.
-            TerminalInfo terminal;
-            MessagingCredential credentialAtTeardown;
-
-            lock (_registrationLock)
-            {
-                credentialAtTeardown = SnapshotMessagingCredential(name);
-                terminal = _terminals.Values.FirstOrDefault(t =>
-                    t.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && t.IsConnected);
-
-                if (terminal != null)
-                {
-                    terminal.IsConnected = false;
-                    terminal.ChannelPort = null; // Clear stale port to prevent delivery to dead channel server
-                }
-            }
+            var terminal = _terminals.Values.FirstOrDefault(t =>
+                t.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && t.IsConnected);
 
             if (terminal != null)
             {
+                terminal.IsConnected = false;
+                _transientRegistrationNames.TryRemove(terminal.Name, out _);
+                terminal.ChannelPort = null; // Clear stale port to prevent delivery to dead channel server
                 RaiseSafe(TerminalDisconnected, terminal);
             }
 
-            // Update profile status even if no terminal row was found in memory — unless another live
-            // row still carries the name (d1151661 pipeline Run 3). This method can only take the FIRST
-            // connected match, so with two same-name rows the other one is still there, and a
-            // name-keyed offline write would hide it.
-            if (!IsAgentNameHeldByLiveTerminal(name))
-            {
-                SetProfileOffline(name);
-                ClearTornDownMessagingCredential(name, credentialAtTeardown);
-            }
+            // Always update profile status (even if terminal not found in memory)
+            SetProfileOffline(name);
 
             DebugLogService?.Info("MessageBroker", $"DisconnectTerminalByName: {name} (terminal found: {terminal != null})");
             return true;
@@ -3605,70 +2321,7 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// Resolves a presented launch nonce to the CONNECTED terminal that holds it, or null
-        /// (task b42b1883, item 2).
-        ///
-        /// <para>Used by the GitHub token mint endpoint as both the authentication check and the
-        /// attribution: MT's REST API is loopback and unauthenticated by design, so without this any
-        /// local process could ask for a bot token. The nonce is per-launch, injected into the
-        /// terminal's environment, and already redacted from the debug log — existing machinery rather
-        /// than a second secret.</para>
-        ///
-        /// <para><b>⚠️ An empty or missing nonce matches NOTHING, and that guard is the whole method.</b>
-        /// Rows legitimately carry an empty <c>LaunchNonce</c> — a terminal MT did not launch has no
-        /// nonce to seed — so a naive equality test would let a caller presenting <c>""</c> match every
-        /// one of them and mint under the first. The check is "does this SECRET identify a terminal",
-        /// never "do these two values happen to be equal".</para>
-        ///
-        /// <para>Ordinal comparison rather than a fixed-time one is deliberate. The threat model here is
-        /// a local process, and a local process that could mount a timing attack against this could
-        /// equally read the nonce out of the target terminal's environment — constant-time comparison
-        /// would imply a guarantee the surrounding design does not make.</para>
-        /// </summary>
-        public TerminalInfo GetConnectedTerminalByLaunchNonce(string nonce)
-        {
-            if (string.IsNullOrEmpty(nonce)) return null;
-
-            return _terminals.Values.FirstOrDefault(t =>
-                t != null
-                && t.IsConnected
-                && !string.IsNullOrEmpty(t.LaunchNonce)
-                && string.Equals(t.LaunchNonce, nonce, StringComparison.Ordinal));
-        }
-
-        /// <summary>
-        /// The connected row for the PANE this launch nonce belongs to: like
-        /// <see cref="GetConnectedTerminalByLaunchNonce"/>, but only rows that carry a DocId.
-        ///
-        /// <para><b>Why a second method (task 7f389704, pipeline debugger).</b> Everything in a pane shares
-        /// its environment, so a subagent or a re-registration under another name presents the pane's
-        /// DocId AND nonce. The broker rejects the DocId claim and mints a fresh row with DocId cleared,
-        /// but that row still records the nonce it was shown. Two connected rows then share one nonce,
-        /// and the unfiltered lookup's FirstOrDefault over a ConcurrentDictionary returns either. For a
-        /// caller that needs the pane (spawn attribution, close_helper, job collection) the DocId-less
-        /// row is the wrong answer, and it failed those callers closed at random.</para>
-        ///
-        /// <para>Not folded into the original method: its other caller, the GitHub token mint, uses the
-        /// row for attribution too, and changing which row it attributes to is outside this ticket.</para>
-        /// </summary>
-        public TerminalInfo GetConnectedPaneByLaunchNonce(string nonce)
-        {
-            if (string.IsNullOrEmpty(nonce)) return null;
-
-            return _terminals.Values.FirstOrDefault(t =>
-                t != null
-                && t.IsConnected
-                && !string.IsNullOrEmpty(t.DocId)
-                && !string.IsNullOrEmpty(t.LaunchNonce)
-                && string.Equals(t.LaunchNonce, nonce, StringComparison.Ordinal));
-        }
-
-        /// <summary>
-        /// Get all registered terminals that are reachable: connected, not a temporary subagent,
-        /// with an online profile, and whose owner process is not PROVABLY dead. The Dead-only rule
-        /// (and why Unknown must stay listed) is explained inline below.
-        /// <para>This is the UI-LISTING view. It is the wrong accessor for "is this name taken" —
-        /// see <see cref="GetAllConnectedTerminals"/> and the note at MainForm.PreRegisterTerminal.</para>
+        /// Get all registered terminals that are online (both connected and have online profiles).
         /// </summary>
         public List<TerminalInfo> GetTerminals()
         {
@@ -3680,22 +2333,8 @@ namespace MultiTerminal.MCPServer.Services
                 // Exclude temporary subagents (e.g. "Agent Alice") from terminal listings
                 if (IsTemporaryAgent(t.Name)) return false;
 
-                // A row whose owner process is PROVABLY gone is a ghost until the liveness reaper's
-                // next sweep (~30s; none at all where MainForm does not host it). An adopted session
-                // has no docId for UnregisterTerminal and no MULTITERMINAL_NAME for the SessionEnd
-                // hook's disconnect POST, so this read-time filter is what keeps the Owner from
-                // seeing terminals that have quit during that window (task d1151661; the same
-                // population documented on ResolveOwnerLiveness).
-                //
-                // ⚠️ Dead ONLY. Unknown and Unowned MUST stay listed. Collapsing "cannot verify"
-                // into "gone" is the Run 2 defect recorded in ResolveOwnerLiveness's own remarks: a
-                // Win32Exception — MT unelevated while claude is elevated, a protected process, a
-                // cross-session pid — makes a LIVE owner read as a corpse. Hiding those would erase
-                // live terminals from the roster and leave them unmessageable, which is strictly
-                // worse than the ghost this filter removes.
-                // Ordered LAST among the cheap predicates: this one enumerates the process table,
-                // so a row the free string check would reject anyway must not pay for a probe.
-                if (ResolveOwnerLiveness(t) == OwnerLiveness.Dead) return false;
+                // Conversation registrations are routable without a matching saved profile.
+                if (ConversationSession.IsRegistrationName(t.Name)) return true;
 
                 // Check if profile exists and is online
                 if (_profileService.TryGetProfile(t.Name, out var profile))
@@ -3706,336 +2345,6 @@ namespace MultiTerminal.MCPServer.Services
                 // If no profile exists, allow (backwards compatibility)
                 return true;
             }).ToList();
-        }
-
-        /// <summary>
-        /// The names of agents that are actually REACHABLE right now, case-insensitive.
-        ///
-        /// <para>"Online" had two meanings and they disagreed. <see cref="GetTerminals"/> answers it
-        /// from live terminals; four other sites answered it from <c>profile.IsOnline</c>, a stored
-        /// flag that is set on registration and cleared by an explicit disconnect. For a session that
-        /// simply died, only the liveness reaper clears it, ~30s later at best. Until then those sites
-        /// reported corpses as online — including
-        /// <c>GET /api/team/roster</c>, which backs the <c>get_team_roster</c> MCP tool. That is the
-        /// tool AGENTS use to decide who to talk to, so the stale flag was not merely cosmetic: it
-        /// invited an agent to message a terminal that no longer exists (task d1151661).</para>
-        ///
-        /// <para>Two endpoints in <c>TeamController</c> alone disagreed — <c>/api/team/profiles</c>
-        /// derived it from live terminals while <c>/api/team/roster</c> read the flag. This exists so
-        /// there is ONE answer to "is X online" rather than four copies free to drift again.</para>
-        ///
-        /// <para>Derived, never stored: it inherits every filter <see cref="GetTerminals"/> applies,
-        /// owner-liveness included, so it cannot fall out of date the way the flag did.</para>
-        /// </summary>
-        public HashSet<string> GetOnlineAgentNames() => GetOnlineAgentNames(GetTerminals());
-
-        /// <summary>
-        /// The projection half of <see cref="GetOnlineAgentNames()"/>, over a list the caller already
-        /// holds.
-        /// <para>Callers that also need the terminal rows themselves must use this overload rather
-        /// than calling both, and not for cost alone: two calls are two INDEPENDENT SNAPSHOTS, so a
-        /// terminal dying between them lands in one and not the other. That renders a single payload
-        /// carrying two different answers to "is this agent online" — which is the exact defect this
-        /// helper exists to remove.</para>
-        /// <para>⚠️ PRECONDITION: <paramref name="reachableTerminals"/> MUST be a
-        /// <see cref="GetTerminals"/> result. This method PROJECTS, it does not filter — the liveness
-        /// guarantee lives in the argument, not here. Passing
-        /// <see cref="GetAllConnectedTerminals"/> compiles perfectly and reports dead owners and
-        /// temporary "Agent *" subagents as online, which is precisely the defect this helper was
-        /// added to remove.</para>
-        /// </summary>
-        public HashSet<string> GetOnlineAgentNames(IEnumerable<TerminalInfo> reachableTerminals)
-        {
-            return new HashSet<string>(
-                (reachableTerminals ?? Enumerable.Empty<TerminalInfo>())
-                    .Select(t => t?.Name)
-                    .Where(n => !string.IsNullOrEmpty(n)),
-                StringComparer.OrdinalIgnoreCase);
-        }
-
-        /// <summary>
-        /// True when some connected row whose owner is not provably Dead carries
-        /// <paramref name="name"/>. This is the ONE rule every name-keyed teardown effect checks
-        /// first (task d1151661, pipeline Run 3).
-        /// <para>Rows are keyed by terminal id, but three teardown effects are keyed by NAME: marking the
-        /// profile offline, the Attention rail's card eviction (<c>NoteTerminalGone(name)</c>), and, on
-        /// a pane close, the Attention close mark (<c>NoteTerminalClosed</c>, task 891488b3). So a
-        /// teardown of ONE row applied to the whole name signs out every same-name terminal. Freed names
-        /// made that routine: the reaper releases a dead Diana's name, the Owner relaunches Diana
-        /// elsewhere, then closes the old tab. Without this check, that close would hide the live
-        /// Diana and delete her card.</para>
-        /// <para>Row-keyed effects are NOT gated by this: <see cref="TerminalDisconnected"/> still fires
-        /// for the row, because the Office panel removes characters by terminal id.</para>
-        /// <para>Call it after the row being torn down has been marked disconnected, so that row does
-        /// not count. A row revived in the meantime DOES count, which is correct: it is live.</para>
-        /// </summary>
-        public bool IsAgentNameHeldByLiveTerminal(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return false;
-
-            return _terminals.Values.Any(t =>
-                t.IsConnected
-                && string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)
-                && ResolveOwnerLiveness(t) != OwnerLiveness.Dead);
-        }
-
-        /// <summary>
-        /// A connected row whose owner read as <c>Dead</c>, together with the owner identity it was
-        /// judged against. <see cref="TryReapDeadOwner"/> refuses to act unless the row still carries
-        /// that exact identity.
-        /// </summary>
-        internal readonly record struct DeadOwnerCandidate(TerminalInfo Terminal, int? OwnerPid, DateTime? OwnerStartTime);
-
-        /// <summary>
-        /// Turns every provably-Dead owner into a real disconnect, and returns the names released.
-        /// Called on a timer by <see cref="TerminalLivenessReaper"/> (task d1151661 item 3).
-        /// <para><see cref="GetTerminals"/> already HIDES these rows, but hiding is a read-time answer and
-        /// five consumers never ask it — Attention, Office, the Tasks panel, the Dashboard header and
-        /// Chat all react to <see cref="TerminalDisconnected"/>, which only an explicit teardown raises.
-        /// A session that simply died raised nothing, so its Attention card stayed until MT restarted.
-        /// Found in Owner testing: a force-killed Diana left the Terminals list and kept her card.</para>
-        /// <para>⚠️ Dead ONLY, the same rule as <see cref="GetTerminals"/>: an Unknown owner is a live
-        /// terminal we could not probe, and Unowned rows (gateway, spawned agents) can never be probed.</para>
-        /// </summary>
-        public IReadOnlyList<string> ReapDeadOwnerTerminals()
-        {
-            var released = new List<string>();
-            foreach (DeadOwnerCandidate candidate in FindDeadOwnerCandidates())
-            {
-                if (TryReapDeadOwner(candidate)) released.Add(candidate.Terminal.Name);
-            }
-
-            return released;
-        }
-
-        /// <summary>
-        /// Phase one of <see cref="ReapDeadOwnerTerminals"/>: probe WITHOUT the registration lock, since
-        /// every probe enumerates the process table and the lock serializes every registration.
-        /// </summary>
-        internal List<DeadOwnerCandidate> FindDeadOwnerCandidates()
-        {
-            var candidates = new List<DeadOwnerCandidate>();
-            foreach (TerminalInfo terminal in _terminals.Values)
-            {
-                if (!terminal.IsConnected) continue;
-
-                // Snapshot the pair BEFORE probing, for the same torn-write reason ResolveOwnerLiveness
-                // gives. Snapshotting after would let a rebind landing mid-probe hand phase two a
-                // live owner's identity stamped with a dead owner's verdict.
-                int? ownerPid = terminal.OwnerPid;
-                DateTime? ownerStart = terminal.OwnerStartTime;
-
-                // ⚠️ The ONLY eligibility rule, deliberately. No separate "skip rows without a pid or
-                // start time" guard: that would decide Unowned and Unknown BEFORE this line, so the
-                // tests for those states would stay green even with this predicate weakened to
-                // `== Alive`. They must go through the same three-state classification that decides
-                // Dead.
-                if (ResolveOwnerLiveness(terminal) != OwnerLiveness.Dead) continue;
-
-                // The probe read the row's fields again. If they moved, the verdict belongs to a
-                // different owner than the one snapshotted — skip; the next sweep judges it afresh.
-                if (terminal.OwnerPid != ownerPid || terminal.OwnerStartTime != ownerStart) continue;
-
-                candidates.Add(new DeadOwnerCandidate(terminal, ownerPid, ownerStart));
-            }
-
-            return candidates;
-        }
-
-        /// <summary>
-        /// Phase two: tear down ONE row, only if it is still exactly the row that was judged dead.
-        /// <para>⚠️ ROW-TARGETED, NOT <see cref="DisconnectTerminalByName"/>. That method takes the
-        /// FIRST connected row with the name, so if a new session registered the same name in between,
-        /// it would disconnect the LIVE session instead of the dead one. The relaunch that makes this
-        /// real is ordinary: the Owner restarts an agent in the same tab under the same name.</para>
-        /// <para>A name-match registration REUSES the row object and rebinds its owner, so the row
-        /// reference alone does not prove identity. Inside the lock the row must still be connected
-        /// AND carry the snapshotted (pid, start time). No reprobe is needed: a process that has
-        /// exited cannot come back with the same pid AND the same start time.</para>
-        /// <para>Side effects run AFTER the lock, as in the other two teardown paths
-        /// (<c>_registrationLock</c> is a leaf lock: RaiseSafe marshals to the UI thread, and
-        /// SetProfileOffline writes SQLite).</para>
-        /// </summary>
-        /// <returns>True if this call released the row.</returns>
-        internal bool TryReapDeadOwner(DeadOwnerCandidate candidate)
-        {
-            TerminalInfo terminal = candidate.Terminal;
-            if (terminal == null) return false;
-            MessagingCredential credentialAtTeardown;
-
-            lock (_registrationLock)
-            {
-                if (!terminal.IsConnected
-                    || terminal.OwnerPid != candidate.OwnerPid
-                    || terminal.OwnerStartTime != candidate.OwnerStartTime)
-                {
-                    return false;
-                }
-
-                terminal.IsConnected = false;
-                terminal.ChannelPort = null;
-                credentialAtTeardown = SnapshotMessagingCredential(terminal.Name);
-            }
-
-            // A registration can revive the row in the gap since release. Firing a disconnect for a
-            // terminal that is connected again would drop a live agent's Attention card and hide it
-            // from GetTerminals through its offline profile — so re-check. This narrows the gap
-            // to the few instructions before the raise; DisconnectTerminalByName has the same gap.
-            if (terminal.IsConnected) return false;
-
-            RaiseSafe(TerminalDisconnected, terminal);
-
-            // Name-keyed, so only if no live row still carries the name. No by-reference exclusion
-            // of this row: if it was revived after the check above, it is live and must count
-            // (security Run 3 LOW 1).
-            bool nameStillLive = IsAgentNameHeldByLiveTerminal(terminal.Name);
-            if (!nameStillLive)
-            {
-                _profileService.SetProfileOffline(terminal.Name);
-                if (ReapClearsMessagingCredentials)
-                    ClearTornDownMessagingCredential(terminal.Name, credentialAtTeardown);
-            }
-
-            DebugLogService?.Info("MessageBroker", $"Reaped '{terminal.Name}': owner pid {candidate.OwnerPid} is dead, so it is disconnected and TerminalDisconnected was raised (profile offline: {!nameStillLive}). task d1151661");
-            return true;
-        }
-
-        /// <summary>
-        /// The credential held for <paramref name="name"/> at the moment a teardown decides to act.
-        /// Called under <c>_registrationLock</c>, beside the <c>IsConnected = false</c> write.
-        /// </summary>
-        private MessagingCredential SnapshotMessagingCredential(string name)
-            => MessagingCredentials.TryGet(name, out MessagingCredential credential) ? credential : null;
-
-        /// <summary>
-        /// Drops a torn-down terminal's native messaging ingress (ticket 0ff1b520, item 14). Before this,
-        /// only <c>POST /api/messaging/disconnect</c> cleared it, so a crashed, reaped or closed terminal
-        /// left a live token for a dead pipe in memory until MT restarted, and <c>HasSessionRoute</c>
-        /// went on reporting a route that could not deliver.
-        /// <para>Callers invoke this inside the same <c>!IsAgentNameHeldByLiveTerminal</c> guard as the
-        /// offline write, because the store is keyed by NAME exactly like the profile: if another live
-        /// row carries the name, the credential is that session's.</para>
-        /// <para>⚠️ Compare-and-clear, not <see cref="MessagingCredentialStore.Clear"/>. The snapshot is
-        /// taken under the lock when the teardown decides; this runs after it, with the event raise and
-        /// the SQLite write in between. A same-name session whose SessionStart hook stores its ingress
-        /// in that gap replaces the entry, so the clear misses it rather than cutting the new session
-        /// off. NOT covered, because name is the only key: a new session that stores BEFORE the
-        /// teardown decides and has not registered a live row yet. Telling those apart needs the Claude
-        /// session id on the terminal row, which nothing records today.</para>
-        /// </summary>
-        private void ClearTornDownMessagingCredential(string name, MessagingCredential snapshot)
-        {
-            if (snapshot != null) MessagingCredentials.ClearIfCurrent(name, snapshot);
-        }
-
-        // ─── Credential-post proof (ticket 9a731cda item 3) ─────────────────────────────────────
-
-        /// <summary>
-        /// Whether <see cref="TryStoreMessagingCredentials"/> demands proof of origin from the poster.
-        /// True in production; only the test assembly can turn it off.
-        /// </summary>
-        /// <remarks>
-        /// A property rather than nothing, so that the <c>ca-embedded-v1</c> capability
-        /// (<see cref="CaEmbeddedCapabilityProvider"/>) reads the switch this check branches on, and
-        /// switching the check off withdraws the capability. It does NOT stop the capability outliving
-        /// a deleted check: remove the branch and this stays true. What catches that is the behaviour
-        /// tests with the switch on (CredentialPostProofTests' pid-mismatch facts);
-        /// <c>Proof_switched_off_admits_a_mismatched_owner_pid</c> pins that the switch gates the check.
-        /// </remarks>
-        public bool CredentialPostProofEnforced { get; internal set; } = true;
-
-        /// <summary>
-        /// Whether <see cref="TryReapDeadOwner"/> clears the reaped terminal's messaging credentials.
-        /// True in production; only the test assembly can turn it off. Read by
-        /// <see cref="CaEmbeddedCapabilityProvider"/> for the same reason, and with the same limit, as
-        /// <see cref="CredentialPostProofEnforced"/>: deleting the clear leaves this true, and it is the
-        /// reap-clears facts in MessagingCredentialTeardownTests, not the capability, that catch it.
-        /// <c>Reap_clearing_switched_off_leaves_the_credentials</c> pins that the switch gates the clear.
-        /// </summary>
-        public bool ReapClearsMessagingCredentials { get; internal set; } = true;
-
-        /// <summary>
-        /// The liveness reaper MainForm started, if any. Set by MainForm after <c>Start()</c>; null in a
-        /// host that never starts one. Read by <see cref="CaEmbeddedCapabilityProvider"/>, which asks
-        /// the instance whether it is running rather than assuming it is.
-        /// </summary>
-        public TerminalLivenessReaper LivenessReaper { get; set; }
-
-        /// <summary>
-        /// Stores a terminal's messaging credentials only if the poster proves it belongs to the
-        /// terminal that currently holds <paramref name="name"/> (ticket 9a731cda item 3).
-        /// </summary>
-        /// <remarks>
-        /// <para>The decision and the store happen together under <c>_registrationLock</c>, the lock
-        /// registration and every teardown take to decide. Deciding under it and storing after it would
-        /// let a rebind or a teardown land between the check and the write.</para>
-        /// <para>Rules, applied to every CONNECTED row carrying the name (OrdinalIgnoreCase, untrimmed,
-        /// as everywhere else in the broker) whose owner is not provably Dead:</para>
-        /// <list type="bullet">
-        /// <item>No such row: refused. A credential stored for a name nobody holds would route to
-        /// whoever registers that name next.</item>
-        /// <item>Row holds a launch nonce: a presented nonce must match it. An OMITTED nonce is
-        /// accepted, because the deployed plugin SessionStart hook sends none; closing that is ticket
-        /// c032a177 section D.</item>
-        /// <item>Row has a bound owner pid and no nonce (the shape gate (4)'s pidProves accepts): the
-        /// presented owner pid must be present and equal.</item>
-        /// <item>Row with neither: accepted, as before this ticket.</item>
-        /// </list>
-        /// <para>Dead-owner rows are skipped, as gate (4) releases them: the process they would be
-        /// compared against no longer exists. A name held only by such a row counts as not held.</para>
-        /// <para>When two live rows share the name, every one must admit the poster. Admitting on any
-        /// one would let the weakest row's rule decide for the stronger one.</para>
-        /// </remarks>
-        public CredentialPostVerdict TryStoreMessagingCredentials(
-            MessagingCredentialStore store, string name, string sessionId, string socket, string token, int? ownerPid, string nonce)
-        {
-            ArgumentNullException.ThrowIfNull(store);
-
-            lock (_registrationLock)
-            {
-                CredentialPostVerdict verdict = AuthorizeCredentialPostLocked(name, ownerPid, nonce);
-                if (verdict != CredentialPostVerdict.Accepted) return verdict;
-
-                return store.Store(name, sessionId, socket, token)
-                    ? CredentialPostVerdict.Accepted
-                    : CredentialPostVerdict.Invalid;
-            }
-        }
-
-        private CredentialPostVerdict AuthorizeCredentialPostLocked(string name, int? ownerPid, string nonce)
-        {
-            if (string.IsNullOrEmpty(name)) return CredentialPostVerdict.NotConnected;
-
-            List<TerminalInfo> holders = _terminals.Values
-                .Where(t => t.IsConnected
-                            && string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)
-                            && ResolveOwnerLiveness(t) != OwnerLiveness.Dead)
-                .ToList();
-
-            if (holders.Count == 0) return CredentialPostVerdict.NotConnected;
-            if (!CredentialPostProofEnforced) return CredentialPostVerdict.Accepted;
-
-            foreach (TerminalInfo row in holders)
-            {
-                if (!string.IsNullOrEmpty(row.LaunchNonce))
-                {
-                    if (!string.IsNullOrEmpty(nonce)
-                        && !string.Equals(nonce, row.LaunchNonce, StringComparison.Ordinal))
-                    {
-                        return CredentialPostVerdict.NonceMismatch;
-                    }
-
-                    continue;
-                }
-
-                if (row.OwnerPid != null
-                    && (ownerPid == null || ownerPid.Value != row.OwnerPid.Value))
-                {
-                    return CredentialPostVerdict.OwnerPidMismatch;
-                }
-            }
-
-            return CredentialPostVerdict.Accepted;
         }
 
         /// <summary>
@@ -4169,30 +2478,7 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         public async Task<SendResult> SendMessage(string fromTerminalId, string toTerminalIdOrName, string content, string priority = null)
         {
-            // GH#7 follow-up (ticket f6800613): an empty body used to sail straight through.
-            // It was persisted with content='' and reported Success=true AND Delivered=true,
-            // while every render path then mangled it — the channel server's
-            // `msg.message || msg.content || body` chain treats "" as falsy and dumps the RAW
-            // envelope JSON at the recipient, and the inbox hook silently drops it with no
-            // trace. A NULL body was worse: it NRE'd on the log line below, surfacing to the
-            // caller as an opaque HTTP 500.
-            //
-            // Reject both here rather than in the controller: this is the single choke point
-            // every sender funnels through (REST, MCP tool, reply path), and Success=false
-            // already renders as the honest "❌ NOT sent — <error>. Nothing was queued; nothing
-            // will retry." text in mcp/index.js (:2933) that ticket 405273fd shipped. Returning
-            // 400 from the controller instead would also cut across /api/messaging/send's
-            // 200-on-rejection behavior, which is deliberately deferred scope (ticket a1c75a33).
-            if (string.IsNullOrWhiteSpace(content))
-            {
-                return new SendResult
-                {
-                    Success = false,
-                    Error = "Message body is empty — nothing to send"
-                };
-            }
-
-            LogTrace($"SendMessage ENTRY: from={fromTerminalId}, to={toTerminalIdOrName}, priority={priority ?? "normal"}, content={Preview(content, 50)}...");
+            LogTrace($"SendMessage ENTRY: from={fromTerminalId}, to={toTerminalIdOrName}, priority={priority ?? "normal"}, content={content.Substring(0, Math.Min(50, content.Length))}...");
 
             var fromTerminal = GetTerminal(fromTerminalId);
             if (fromTerminal == null)
@@ -4240,7 +2526,7 @@ namespace MultiTerminal.MCPServer.Services
             };
 
             // Log message ID for debugging (searchable format)
-            LogInfo($"MESSAGE SENT → [MSG-ID: {message.Id}] from [{fromTerminal.Name}] to [{toTerminal.Name}] | Content: {Preview(content, 80)}...");
+            LogInfo($"MESSAGE SENT → [MSG-ID: {message.Id}] from [{fromTerminal.Name}] to [{toTerminal.Name}] | Content: {content.Substring(0, Math.Min(80, content.Length))}...");
 
             // Add to recipient's queue (ensure queue exists — may be missing after reconnect)
             var queue = _messageQueues.GetOrAdd(toTerminal.Id, _ => new BlockingCollection<Message>());
@@ -4358,8 +2644,7 @@ namespace MultiTerminal.MCPServer.Services
                 return new SendResult
                 {
                     Success = true,
-                    MessageId = message.Id,
-                    Delivered = true
+                    MessageId = message.Id
                 };
             }
             else
@@ -4383,14 +2668,10 @@ namespace MultiTerminal.MCPServer.Services
                 }
             }
 
-            // Accepted-and-queued, NOT confirmed delivered: persisted + in-memory queued +
-            // Tier-3 retrying (and possibly inbox-file buffered by the MainForm callback).
-            // Delivered=false lets the sender-side tool say "queued" instead of lying "sent".
             return new SendResult
             {
                 Success = true,
-                MessageId = message.Id,
-                Delivered = false
+                MessageId = message.Id
             };
         }
 
@@ -4646,8 +2927,7 @@ namespace MultiTerminal.MCPServer.Services
             return new SendResult
             {
                 Success = true,
-                MessageId = message.Id,
-                Delivered = deliverySuccess
+                MessageId = message.Id
             };
         }
 
@@ -5024,8 +3304,7 @@ namespace MultiTerminal.MCPServer.Services
             return new SendResult
             {
                 Success = true,
-                MessageId = message.Id,
-                Delivered = deliverySuccess
+                MessageId = message.Id
             };
         }
 
@@ -5153,8 +3432,7 @@ namespace MultiTerminal.MCPServer.Services
             return new SendResult
             {
                 Success = true,
-                MessageId = message.Id,
-                Delivered = deliverySuccess
+                MessageId = message.Id
             };
         }
 
@@ -5303,8 +3581,7 @@ namespace MultiTerminal.MCPServer.Services
             return new SendResult
             {
                 Success = true,
-                MessageId = message.Id,
-                Delivered = deliverySuccess
+                MessageId = message.Id
             };
         }
 
@@ -5695,8 +3972,10 @@ namespace MultiTerminal.MCPServer.Services
         /// Implements stack behavior: when a task is marked "done" and was active,
         /// auto-resume the most recently paused task for that assignee.
         /// </summary>
-        public UpdateTaskStatusResult UpdateTaskStatus(string taskId, string status)
-            => _taskService.UpdateTaskStatus(taskId, status);
+        public UpdateTaskStatusResult UpdateTaskStatus(string taskId, string status,
+            string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null)
+            => _taskService.UpdateTaskStatus(taskId, status, expectedProjectId: expectedProjectId,
+                expectedAssignee: expectedAssignee, expectedUpdatedAt: expectedUpdatedAt);
 
         /// <summary>
         /// Move a task to a new position in the kanban. Handles both same-column
@@ -5756,82 +4035,6 @@ namespace MultiTerminal.MCPServer.Services
             => _taskService.AppendChecklistItems(taskId, itemsJson);
 
         /// <summary>
-        /// Write the plain-language gloss onto ONE checklist item and nothing else (task a455e295).
-        /// See <see cref="TaskService.SetChecklistItemGloss"/> — this is the write path a background
-        /// backfill agent must use, because a full-array replace from a stale snapshot silently
-        /// reverts any transition made while the agent was thinking.
-        /// </summary>
-        public SetChecklistItemGlossResult SetChecklistItemGloss(string taskId, int itemIndex, ChecklistItemGloss gloss)
-            => _taskService.SetChecklistItemGloss(taskId, itemIndex, gloss);
-
-        // ---- Gloss backfill (task a455e295) ----
-
-        /// <summary>
-        /// Starts the background agent that writes missing checklist glosses. Set by MainForm, which
-        /// owns process spawning — the same DI-set-collaborator shape as
-        /// <c>SpawnService.OnSpawnAgentRequested</c>. Left null in headless/test hosts, where the
-        /// backfill simply reports that it cannot spawn instead of pretending it wrote anything.
-        /// </summary>
-        public Func<string, string, Task<(bool success, string error)>> GlossWriterSpawner { get; set; }
-
-        private GlossBackfillService _glossBackfill;
-        private readonly object _glossBackfillLock = new object();
-
-        private GlossBackfillService GlossBackfill
-        {
-            get
-            {
-                // Lazy: reading the env config at construction would run before MainForm has had a
-                // chance to set GlossWriterSpawner, and the ctor logs what it resolved.
-                if (_glossBackfill == null)
-                {
-                    lock (_glossBackfillLock)
-                    {
-                        _glossBackfill ??= new GlossBackfillService(this);
-                    }
-                }
-
-                return _glossBackfill;
-            }
-        }
-
-        void ITaskServiceHost.RequestGlossBackfill(string taskId, string reason)
-        {
-            try
-            {
-                var task = _taskService.GetTask(taskId);
-                if (task != null)
-                {
-                    GlossBackfill.RequestBackfill(task, reason);
-                }
-            }
-            catch (Exception ex)
-            {
-                // Sits on a committed write path — it does not get to throw. See the interface docs.
-                DebugLogService?.Warning("GlossBackfill", $"RequestGlossBackfill({taskId}) failed: {ex.Message}");
-            }
-        }
-
-        DateTime IGlossBackfillHost.UtcNow => DateTime.UtcNow;
-
-        string IGlossBackfillHost.GetEnvironmentVariable(string name) => Environment.GetEnvironmentVariable(name);
-
-        void IGlossBackfillHost.LogInfo(string message) => DebugLogService?.Info("GlossBackfill", message);
-
-        void IGlossBackfillHost.LogWarning(string message) => DebugLogService?.Warning("GlossBackfill", message);
-
-        async Task<(bool success, string error)> IGlossBackfillHost.SpawnGlossWriterAsync(string taskId, string prompt)
-        {
-            var spawner = GlossWriterSpawner;
-            if (spawner == null)
-            {
-                return (false, "No gloss-writer spawner is registered (MainForm not initialized).");
-            }
-
-            return await spawner(taskId, prompt).ConfigureAwait(false);
-        }
-
-        /// <summary>
         /// Update a task's implementation checklist JSON.
         /// </summary>
         public UpdateTaskResult UpdateTaskImplementationChecklist(string taskId, string implementationChecklistJson)
@@ -5859,8 +4062,8 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Update a task's assignee (without complex stack logic - simple assignment change).
         /// </summary>
-        public UpdateTaskResult UpdateTaskAssignee(string taskId, string assignee)
-            => _taskService.UpdateTaskAssignee(taskId, assignee);
+        public UpdateTaskResult UpdateTaskAssignee(string taskId, string assignee, string expectedProjectId = null, DateTime? expectedUpdatedAt = null)
+            => _taskService.UpdateTaskAssignee(taskId, assignee, expectedProjectId, expectedUpdatedAt);
 
         // =============================================
         // Kanban Workflow: Enhanced Checklist Operations
@@ -6039,8 +4242,9 @@ namespace MultiTerminal.MCPServer.Services
         /// <param name="response">Response: 'still_relevant', 'will_close', or 'reprioritize'.</param>
         /// <param name="terminalName">Terminal name responding to the notification.</param>
         /// <returns>Result indicating success or failure.</returns>
-        public RespondStaleResult RespondToStale(string taskId, string response, string terminalName)
-            => _taskService.RespondToStale(taskId, response, terminalName);
+        public RespondStaleResult RespondToStale(string taskId, string response, string terminalName,
+            string expectedProjectId, string expectedAssignee, DateTime? expectedUpdatedAt)
+            => _taskService.RespondToStale(taskId, response, terminalName, expectedProjectId, expectedAssignee, expectedUpdatedAt);
 
         /// <summary>
         /// Get helpers for a task.
@@ -6069,15 +4273,9 @@ namespace MultiTerminal.MCPServer.Services
         /// ProjectService.SaveProject) AND the portable .claude/project.json, fires
         /// ProjectsUpdated, and records a "project created" activity event.
         ///
-        /// Duplicate detection (task 9f95ab0c): a folder already holds a project when it has a
-        /// .claude/project.json OR a database row points at it (normalized path, see
-        /// <see cref="FindExistingProjectAtPath"/>). With allowReuseExisting=false (the default, and what
-        /// the New Project dialog and POST /api/projects use) that is a clean error carrying
-        /// <see cref="CreateProjectResult.ExistingProjectId"/>. With allowReuseExisting=true the existing
-        /// project is ADOPTED — registered with the broker under its own id — and its name, description,
-        /// createdAt and team lead are never overwritten; <paramref name="name"/> and
-        /// <paramref name="description"/> are ignored for it. Renaming is a separate, explicit
-        /// <see cref="UpdateProject"/>.
+        /// Duplicate detection: if allowReuseExisting=false (the default for CREATE
+        /// intent), an existing .claude/project.json at the path returns a clean error.
+        /// Set allowReuseExisting=true to preserve the legacy sync-existing-by-ID behavior.
         /// </summary>
         public CreateProjectResult CreateProject(
             string name,
@@ -6095,324 +4293,36 @@ namespace MultiTerminal.MCPServer.Services
                 return new CreateProjectResult { Success = false, Error = "Project name is required" };
             }
 
-            CreateProjectResult result = null;
-            ActivityEvent activity = null;
-            lock (_projectCreateLock)
+            // Check if a .claude/project.json already exists at the path
+            string existingProjectId = null;
+            if (!string.IsNullOrEmpty(path) && ProjectService != null)
             {
-                string lockError = RunUnderCrossSessionCreateMutex(() =>
+                try
                 {
-                    var existing = FindExistingProjectAtPath(path);
-                    TestHookAfterFolderCheck?.Invoke();
-
-                    if (existing.Exists)
+                    var existing = ProjectService.LoadProject(path);
+                    if (existing != null)
                     {
                         if (!allowReuseExisting)
                         {
-                            string reason = ExistingProjectDetector.DescribeProblem(existing)
-                                ?? $"A project already exists at path '{path}' (id: {existing.ProjectId}, name: '{existing.ProjectName}'). Use update_project to modify it.";
-                            result = new CreateProjectResult
+                            return new CreateProjectResult
                             {
                                 Success = false,
-                                FolderOccupied = true,
-                                ExistingProjectId = existing.ProjectId,
-                                Error = reason,
+                                Error = $"A project already exists at path '{path}' (id: {existing.Id}). Use update_project to modify it.",
                             };
-                            return;
                         }
-                        result = AdoptExistingProjectLocked(existing, createdBy, out activity);
+                        existingProjectId = existing.Id;
+                        LogInfo($"Found existing project at {path}, syncing to database (ID: {existingProjectId})");
                     }
-                    else
-                    {
-                        result = CreateNewProjectLocked(name, description, createdBy, path, teamLead, defaultTerminal,
-                            projectType, currentVersion, out activity);
-                    }
-                });
-                if (lockError != null)
-                    return new CreateProjectResult { Success = false, Error = lockError };
-            }
-
-            // Events are raised outside the lock: a subscriber that calls back into the broker must not
-            // be able to deadlock against a create on another thread.
-            RaiseProjectChangeEvents(activity);
-            return result;
-        }
-
-        /// <summary>
-        /// "Open existing" from New Project (task 9f95ab0c): make sure the broker and the database know
-        /// the project already at <paramref name="path"/>, under its own id, without changing it. Refuses
-        /// a free folder, and any folder whose project cannot safely be opened
-        /// (<see cref="ExistingProjectMatch.Problem"/>).
-        /// </summary>
-        public CreateProjectResult RegisterExistingProject(string path, string createdBy)
-        {
-            CreateProjectResult result = null;
-            ActivityEvent activity = null;
-            lock (_projectCreateLock)
-            {
-                string lockError = RunUnderCrossSessionCreateMutex(() =>
+                }
+                catch
                 {
-                    var existing = FindExistingProjectAtPath(path);
-                    result = existing.Exists
-                        ? AdoptExistingProjectLocked(existing, createdBy, out activity)
-                        : new CreateProjectResult { Success = false, Error = $"There is no project at '{path}'." };
-                });
-                if (lockError != null)
-                    return new CreateProjectResult { Success = false, Error = lockError };
-            }
-
-            RaiseProjectChangeEvents(activity);
-            return result;
-        }
-
-        private void RaiseProjectChangeEvents(ActivityEvent activity)
-        {
-            if (activity == null)
-                return;
-            BroadcastProjectUpdate();
-            RecordActivity(activity);
-        }
-
-        /// <summary>
-        /// Compensating delete for a create whose caller failed AFTER <see cref="CreateProject"/> succeeded
-        /// (written for the Project Manager's rich save, task 9f95ab0c Run 3; no production caller since that
-        /// dialog was retired in e20e2ce0), so a retry starts clean. ID-bound: removes
-        /// the row and cache entry with exactly this id, and the folder's project.json only if it carries
-        /// this id. Returns null when done (or when there was nothing with that id), else why it could not.
-        /// </summary>
-        /// <param name="projectId">The id the create returned. The folder is never taken from the caller: it is
-        /// the one the create recorded (<see cref="_createdProjectFolders"/>), else the row's. When the row is
-        /// already gone (an earlier undo removed it but failed to delete project.json), the recorded folder is
-        /// how this undo finishes that delete.</param>
-        public string UndoProjectCreate(string projectId)
-        {
-            if (string.IsNullOrWhiteSpace(projectId))
-                return "There is no project id to roll back.";
-
-            // No-throw (Run 4): the caller is a dialog's button handler, where an escaping exception crashes
-            // the app. Every failure inside (database read or delete, mutex wait or release) becomes the
-            // returned error, and the dialog keeps the id so the user can retry the undo.
-            string error = null;
-            MultiTerminal.Models.Project removed = null;
-            try
-            {
-                lock (_projectCreateLock)
-                {
-                    string lockError = RunUnderCrossSessionCreateMutex(() =>
-                    {
-                        TestHookBeforeUndo?.Invoke(projectId);
-                        var rich = _projectDb.GetRichProject(projectId);
-                        _projects.TryGetValue(projectId, out var cached);
-                        _createdProjectFolders.TryGetValue(projectId, out var createdFolder);
-                        if (rich == null && cached == null)
-                        {
-                            // Row already gone (Run 5): finish a project.json delete an earlier undo could not
-                            // do, in the folder the create wrote (Run 6: never a caller-supplied folder).
-                            error = DeleteProjectJsonIfOwned(projectId, createdFolder);
-                            if (error == null)
-                                _createdProjectFolders.TryRemove(projectId, out _);
-                            return;
-                        }
-                        string path = createdFolder ?? rich?.Path ?? cached?.Path;
-                        error = RollBackCreatedProject(projectId, path);
-                        if (error == null)
-                        {
-                            _createdProjectFolders.TryRemove(projectId, out _);
-                            removed = rich ?? new MultiTerminal.Models.Project { Id = projectId, Name = cached?.Name, Path = path };
-                        }
-                    });
-                    if (lockError != null)
-                        return lockError;
+                    // No existing project, will create new
                 }
             }
-            catch (Exception ex)
-            {
-                LogError($"UndoProjectCreate {projectId} failed: {ex.Message}");
-                return $"Rolling back project {projectId} failed: {ex.Message}";
-            }
 
-            if (removed != null)
-            {
-                // The same notifications a normal removal raises (ProjectService.UnregisterProject), so
-                // CodeGraphWatcher stops watching the folder. Each step is attempted on its own (Run 5), and a
-                // notification failure does not turn the undo into a failure: the data IS removed.
-                try
-                {
-                    foreach (var failure in ProjectService?.NotifyProjectRemoved(removed) ?? Array.Empty<Exception>())
-                        LogError($"UndoProjectCreate {projectId}: a removal subscriber failed: {failure.Message}");
-                }
-                catch (Exception ex)
-                {
-                    LogError($"UndoProjectCreate {projectId}: removal notifications failed: {ex.Message}");
-                }
-                try
-                {
-                    BroadcastProjectUpdate();
-                }
-                catch (Exception ex)
-                {
-                    LogError($"UndoProjectCreate {projectId}: ProjectsUpdated broadcast failed: {ex.Message}");
-                }
-            }
-            return error;
-        }
-
-        /// <summary>Test seam (InternalsVisibleTo): runs first inside the undo's critical section.</summary>
-        internal Action<string> TestHookBeforeUndo { get; set; }
-
-        /// <summary>
-        /// Test seam (InternalsVisibleTo): replaces the database row delete in the create rollback, so a test
-        /// can make it fail.
-        /// </summary>
-        internal Func<string, bool> TestHookDeleteProjectRow { get; set; }
-
-        /// <summary>
-        /// Runs <paramref name="body"/> holding the per-user, cross-session project-create mutex (second
-        /// layer of the create lock, see <see cref="_projectCreateLock"/>). Returns null when the body ran,
-        /// or the refusal: any failure to open or acquire the mutex fails closed, because the body is a
-        /// check-then-write that is only correct when no other MultiTerminal process runs it concurrently.
-        /// No explicit ACL: another local user who pre-creates this per-SID name with a hostile DACL can only
-        /// make creates refuse (an accepted, fail-closed denial of service; no data is touched).
-        /// Called with _projectCreateLock held (lock order: in-process lock, then mutex, everywhere), and
-        /// held only for the short critical section. A Mutex is thread-affine; the body is synchronous.
-        /// </summary>
-        private string RunUnderCrossSessionCreateMutex(Action body)
-        {
-            const string busy = "Another MultiTerminal instance is creating a project; try again.";
-            System.Threading.Mutex mutex = null;
-            try
-            {
-                try
-                {
-                    mutex = new System.Threading.Mutex(false, ProjectCreateMutexName);
-                }
-                catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException
-                                           || ex is System.Threading.WaitHandleCannotBeOpenedException || ex is ArgumentException)
-                {
-                    LogError($"Project create: opening mutex '{ProjectCreateMutexName}' failed: {ex.Message}");
-                    return $"{busy} (The cross-session project lock could not be opened: {ex.Message})";
-                }
-
-                bool acquired;
-                try
-                {
-                    acquired = mutex.WaitOne(ProjectCreateMutexTimeout);
-                }
-                catch (System.Threading.AbandonedMutexException)
-                {
-                    // The previous holder died mid-create. This thread owns the mutex now, and the body's folder
-                    // check runs regardless, so whatever that create left behind is seen as occupied.
-                    DebugLogService?.Warning("MessageBroker", $"Project create: mutex '{ProjectCreateMutexName}' was abandoned by its previous holder; continuing");
-                    acquired = true;
-                }
-
-                if (!acquired)
-                    return busy;
-
-                try
-                {
-                    body();
-                }
-                finally
-                {
-                    mutex.ReleaseMutex();
-                }
-                return null;
-            }
-            finally
-            {
-                mutex?.Dispose();
-            }
-        }
-
-        /// <summary>
-        /// Name of the cross-session create mutex: Global (spans console and RDP sessions) and per user
-        /// (the database and %APPDATA% are per user). Test seam (InternalsVisibleTo): tests use a unique name.
-        /// </summary>
-        internal string ProjectCreateMutexName { get; set; } = DefaultProjectCreateMutexName();
-
-        /// <summary>Bounded wait for the create mutex; a timeout refuses the create. Test seam.</summary>
-        internal TimeSpan ProjectCreateMutexTimeout { get; set; } = TimeSpan.FromSeconds(10);
-
-        private static string DefaultProjectCreateMutexName()
-        {
-            string sid = null;
-            try
-            {
-                sid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
-            }
-            catch (System.Security.SecurityException)
-            {
-                // Fall through to the user-name form below.
-            }
-            return @"Global\MultiTerminal.ProjectCreate." + (sid ?? Environment.UserDomainName + "." + Environment.UserName);
-        }
-
-        /// <summary>
-        /// Serializes every check-then-write on project folders: <see cref="CreateProject"/> and
-        /// <see cref="RegisterExistingProject"/> hold it from <see cref="FindExistingProjectAtPath"/> to the
-        /// last write, so two creates on one folder cannot both see it free (pipeline Run 1 on 9f95ab0c).
-        /// One global lock is fine: creates are rare and human-paced.
-        ///
-        /// What it covers: the paths that CREATE a project in a folder all run through this broker,
-        /// in-process: the start-screen New Project dialog (MainForm) and POST /api/projects (so the
-        /// create_project MCP tool). (The Project Manager dialog's New Project also came here from Run 2
-        /// until the dialog was retired in e20e2ce0.) ProjectService.RegisterProject now has no callers; the
-        /// ProjectRegistered sync hook that adopts its output still runs through CreateProject. Paths that
-        /// are NOT covered, and why that is safe: ChangelogService/VersioningService and the edit dialogs
-        /// re-save an already registered project under its own id; MainForm's auto-registration of a
-        /// discovered folder re-saves that folder's OWN project.json, and since Run 2 skips it when the id
-        /// is registered at another folder (ProjectService.AutoRegisterDiscoveredProject).
-        ///
-        /// Two layers. This object serializes creates within one process. Across processes it is NOT
-        /// enough: SingleInstanceGuard (Local\MultiTerminal.SingleInstance) allows one MultiTerminal per
-        /// Windows SESSION, and one user can run a console and an RDP session at once, sharing the per-user
-        /// database and the same folders (Run 3 corrected Run 2's claim that single-instance made this
-        /// safe). So the critical section also holds a per-user, cross-session named mutex
-        /// (Global\MultiTerminal.ProjectCreate.&lt;user SID&gt;, see
-        /// <see cref="RunUnderCrossSessionCreateMutex"/>); failing to get it refuses the create. Lock order
-        /// is always this object, then the mutex. NOT a unique index on projects.path: the live database
-        /// already holds a same-path pair ("Testing" d08313df and "mt-stress-fixture" 25760f44), so that
-        /// migration would fail on existing data.
-        /// </summary>
-        private readonly object _projectCreateLock = new object();
-
-        /// <summary>
-        /// Project id -> the folder <see cref="CreateProject"/> actually wrote that project's project.json to
-        /// (canonical: a worktree path is stored as its repo root). <see cref="UndoProjectCreate"/> takes its
-        /// folder ONLY from here or the row (Run 6): never from a caller, whose dialog fields stay editable
-        /// after a failed save, so a caller-supplied folder could name a different folder holding a copied
-        /// project.json with the same id. In memory: an entry is removed when its undo completes; the rest are
-        /// one short string per project created this session.
-        /// </summary>
-        private readonly ConcurrentDictionary<string, string> _createdProjectFolders = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
-
-        /// <summary>
-        /// Test seam (InternalsVisibleTo): runs inside <see cref="_projectCreateLock"/> between the folder
-        /// check and the first write, so a test can hold two creates at exactly the racy point.
-        /// </summary>
-        internal Action TestHookAfterFolderCheck { get; set; }
-
-        /// <summary>
-        /// Test seam (InternalsVisibleTo): looks for the folder's .claude/project.json. Production uses the
-        /// real file system probe, which reports Indeterminate when it cannot look.
-        /// </summary>
-        internal Func<string, ProjectFileState> ProjectFileProbe { get; set; } = ExistingProjectDetector.ProbeProjectFile;
-
-        private CreateProjectResult CreateNewProjectLocked(
-            string name,
-            string description,
-            string createdBy,
-            string path,
-            string teamLead,
-            string defaultTerminal,
-            string projectType,
-            string currentVersion,
-            out ActivityEvent activity)
-        {
-            activity = null;
             var project = new Project
             {
-                Id = Guid.NewGuid().ToString("N").Substring(0, 8),
+                Id = existingProjectId ?? Guid.NewGuid().ToString("N").Substring(0, 8),
                 Name = name,
                 Description = description,
                 CreatedBy = createdBy,
@@ -6448,182 +4358,27 @@ namespace MultiTerminal.MCPServer.Services
                     if (!string.IsNullOrEmpty(createdBy)) fileProject.CreatedBy = createdBy;
                     ProjectService.SaveProject(fileProject);
                     LogInfo($"Created/updated project file at {path}/.claude/project.json");
-                    _createdProjectFolders[project.Id] = fileProject.Path; // canonical (repo root for a worktree)
                 }
-                catch (Exception ex)
-                {
-                    // No half-made project (Run 2): a database row whose folder has no project.json would be
-                    // a second identity for the folder the next time anyone writes one. The rollback removes
-                    // the row and cache entry, and a project.json only if it parses with this create's id.
-                    // A half-written file that does not parse is LEFT in place: the folder then reads as
-                    // occupied (unreadable project.json), which is the safe direction. fileProject.Path is
-                    // the folder SaveProject actually wrote (a worktree path becomes its repo root).
-                    LogError($"CreateProject: writing {path}/.claude/project.json failed, rolling back {project.Id}: {ex.Message}");
-                    string rollbackError = RollBackCreatedProject(project.Id, fileProject?.Path ?? path);
-                    return new CreateProjectResult
-                    {
-                        Success = false,
-                        Error = $"Failed to write .claude/project.json: {ex.Message}. The project was not created."
-                            + (rollbackError == null ? "" : $" Rolling it back also failed: {rollbackError}"),
-                    };
-                }
+                catch (Exception ex) { LogError($"Failed to save project file: {ex.Message}"); }
             }
 
-            activity = new ActivityEvent
+            BroadcastProjectUpdate();
+
+            // Record activity for the feed
+            RecordActivity(new ActivityEvent
             {
                 Terminal = createdBy ?? "System",
                 Type = "project",
                 Action = "created",
                 Content = $"Created project: {name}",
                 RelatedId = project.Id
-            };
+            });
 
             return new CreateProjectResult
             {
                 Success = true,
                 ProjectId = project.Id,
                 CreatedFileProject = fileProject,
-            };
-        }
-
-        /// <summary>
-        /// The project already living at <paramref name="path"/>, if any (task 9f95ab0c): a
-        /// .claude/project.json in the folder (its EXISTENCE, parsed or not), or a database row whose
-        /// path is the same folder (full path, trailing separators ignored, case-insensitive). A worktree
-        /// folder is checked as its repo root, because that is where
-        /// <see cref="Services.ProjectService.SaveProject"/> would actually put the project (task 19d0d867).
-        /// </summary>
-        public ExistingProjectMatch FindExistingProjectAtPath(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-                return ExistingProjectMatch.None;
-
-            string folder = WorktreeLayout.TryResolveStableProjectPath(path, null, out var stable) ? stable : path;
-
-            // Occupancy is the file's existence, and "could not look" counts as occupied. LoadProject returns
-            // null for a damaged, empty, id-less or locked file (Run 1), and File.Exists answers false on an
-            // access error (Run 2); neither may read as "empty folder".
-            var fileState = ProjectFileProbe(folder);
-            MultiTerminal.Models.Project projectJson = null;
-            if (fileState == ProjectFileState.Present)
-            {
-                try
-                {
-                    projectJson = ProjectService?.LoadProject(folder);
-                }
-                catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is IOException || ex is UnauthorizedAccessException)
-                {
-                    LogError($"FindExistingProjectAtPath: reading project.json at '{folder}' failed: {ex.Message}");
-                }
-            }
-
-            // The database, not the _projects cache, is read first: rows written behind the broker's back
-            // (the start screen's SaveRichProject, the project settings form, migrations) reach the cache only
-            // on restart.
-            List<(string Id, string Name, string Path)> rows;
-            try
-            {
-                rows = _projectDb.GetAllProjects().Select(p => (p.Id, p.Name, p.Path)).ToList();
-            }
-            catch (Exception ex)
-            {
-                LogError($"FindExistingProjectAtPath: database read failed, using the cache: {ex.Message}");
-                rows = _projects.Values.Select(p => (p.Id, p.Name, p.Path)).ToList();
-            }
-
-            return ExistingProjectDetector.Detect(folder, fileState, projectJson, rows);
-        }
-
-        /// <summary>
-        /// Shared by the allowReuseExisting arm of <see cref="CreateProject"/> and
-        /// <see cref="RegisterExistingProject"/>; the caller holds <see cref="_projectCreateLock"/>. Makes
-        /// sure the broker and the database know the project already at the folder, under its own id,
-        /// WITHOUT writing over any of its fields: a folder with only a project.json gets a database row
-        /// copied from the file; a folder that already has a row is left exactly as it is. Refuses
-        /// whenever the id and the folder do not belong together, so it can never register, open or hand
-        /// a rename target that lives somewhere else.
-        /// </summary>
-        private CreateProjectResult AdoptExistingProjectLocked(ExistingProjectMatch existing, string createdBy, out ActivityEvent activity)
-        {
-            activity = null;
-            string id = existing.ProjectId;
-
-            CreateProjectResult Refuse(string error) => new CreateProjectResult
-            {
-                Success = false,
-                FolderOccupied = true,
-                ExistingProjectId = id,
-                Error = error,
-            };
-
-            string problem = ExistingProjectDetector.DescribeProblem(existing);
-            if (problem != null)
-                return Refuse(problem);
-
-            // Defence in depth for the cases Detect already reports: the id must be one of this folder's
-            // rows when the folder has rows, and an existing row for the id must live at this folder.
-            if (existing.DatabaseIds.Count > 0 && !existing.DatabaseIds.Contains(id, StringComparer.Ordinal))
-                return Refuse(ExistingProjectDetector.DescribeIdConflict(id, existing.DatabaseIds));
-
-            var rich = _projectDb.GetRichProject(id);
-            Project cachedRow = null;
-            bool registered = rich != null || _projects.TryGetValue(id, out cachedRow);
-            string registeredPath = rich != null ? rich.Path : cachedRow?.Path;
-            if (registered && !ExistingProjectDetector.PathsEqual(registeredPath, existing.ProjectPath))
-                return Refuse($"Project {id} is registered at '{registeredPath}', not at '{existing.ProjectPath}'.");
-
-            // A row written behind the broker's back (e.g. the start screen) is not cached until restart, and
-            // UpdateProject (the Rename path) refuses ids it has not cached.
-            if (rich != null && cachedRow == null)
-                CacheProjectRowFromDb(id);
-
-            var fileProject = existing.ProjectJson;
-            if (fileProject != null && !string.Equals(fileProject.Id, id, StringComparison.Ordinal))
-                fileProject = null;
-
-            if (!registered)
-            {
-                if (fileProject == null)
-                    return Refuse($"Project {id} at '{existing.ProjectPath}' could not be read.");
-
-                var row = new Project
-                {
-                    Id = id,
-                    Name = string.IsNullOrWhiteSpace(fileProject.Name) ? System.IO.Path.GetFileName(existing.ProjectPath) : fileProject.Name,
-                    Description = fileProject.Description,
-                    CreatedBy = string.IsNullOrEmpty(fileProject.CreatedBy) ? createdBy : fileProject.CreatedBy,
-                    CreatedAt = fileProject.CreatedAt == default ? DateTime.UtcNow : fileProject.CreatedAt,
-                    Path = existing.ProjectPath,
-                };
-                try
-                {
-                    InsertProjectInternal(row);
-                    _projectDb.SaveRichProject(fileProject); // brand-new row: fills the rich columns from the file
-                }
-                catch (Exception ex)
-                {
-                    LogError($"AdoptExistingProject: failed to register {id}: {ex.Message}");
-                    return new CreateProjectResult { Success = false, ExistingProjectId = id, Error = $"Failed to persist project: {ex.Message}" };
-                }
-
-                activity = new ActivityEvent
-                {
-                    Terminal = createdBy ?? "System",
-                    Type = "project",
-                    Action = "registered",
-                    Content = $"Registered existing project: {row.Name}",
-                    RelatedId = id
-                };
-                LogInfo($"Registered existing project at {existing.ProjectPath} (ID: {id}) without changing it");
-                rich = _projectDb.GetRichProject(id);
-            }
-
-            return new CreateProjectResult
-            {
-                Success = true,
-                ProjectId = id,
-                ExistingProjectId = id,
-                CreatedFileProject = rich ?? fileProject,
             };
         }
 
@@ -6796,10 +4551,6 @@ namespace MultiTerminal.MCPServer.Services
                 return new UpdateProjectResult { Success = false, Error = $"Failed to persist project update: {ex.Message}" };
             }
 
-            // The folder's project.json carries the name and description too; a DB-only rename left the
-            // two disagreeing (task 9f95ab0c — Alice had to hand-edit the file after restoring TestB).
-            SyncProjectJsonNameAndDescription(projectId, name, description);
-
             BroadcastProjectUpdate();
 
             // Record activity for the feed
@@ -6819,8 +4570,8 @@ namespace MultiTerminal.MCPServer.Services
 
         /// <summary>
         /// Canonical project-delete path. Every surface (REST DELETE /api/projects/{id}, the
-        /// delete_project MCP tool, the Home card and Browse All trash, and the project settings
-        /// form's Danger zone) routes here so a project is removed consistently:
+        /// delete_project MCP tool, the Project Manager dialog's callers, and the projects-pane
+        /// delete) routes here so a project is removed consistently:
         ///  - unregistered via <see cref="Services.ProjectService.UnregisterProject"/> — the only
         ///    removal that fires ProjectRemoved/RegistryChangedExternally (so CodeGraphWatcher drops
         ///    the root's FileSystemWatcher) AND deletes .claude/project.json when asked;
@@ -6968,46 +4719,6 @@ namespace MultiTerminal.MCPServer.Services
             RaiseSafe(ProjectsUpdated, projects);
         }
 
-        /// <summary>
-        /// Raises <see cref="ProjectsUpdated"/> for a project change written outside the broker: the project
-        /// settings form saves through <c>ProjectSettingsService</c> (ticket e20e2ce0), which writes the
-        /// project tables directly and then calls this so listeners refresh.
-        /// </summary>
-        public void NotifyProjectsChanged() => BroadcastProjectUpdate();
-
-        /// <summary>
-        /// The project settings form committed a new name and/or description to the project row itself
-        /// (ticket e20e2ce0), inside its own transaction. This brings the broker's cached project, the folder's
-        /// project.json and the activity feed in line with the STORED row. It writes nothing to the database,
-        /// so it can never put back an older name than the row holds. Does not broadcast (the caller notifies
-        /// once for the whole save). Returns false when the broker does not cache this project.
-        /// The activity entry describes what THIS save did (<paramref name="committedName"/>, null when it
-        /// changed only the description), not what the row holds when read: a rename that landed elsewhere
-        /// in between is adopted into the cache but not attributed to the settings form.
-        /// </summary>
-        public bool AdoptProjectNameFromDatabase(string projectId, string previousName, string committedName, string updatedBy)
-        {
-            if (string.IsNullOrWhiteSpace(projectId) || !_projects.ContainsKey(projectId))
-                return false;
-
-            RecacheProjectRowFromDb(projectId);
-            if (!_projects.TryGetValue(projectId, out var stored))
-                return false;
-
-            SyncProjectJsonNameAndDescription(projectId, stored.Name, stored.Description ?? string.Empty);
-            RecordActivity(new ActivityEvent
-            {
-                Terminal = updatedBy ?? "System",
-                Type = "project",
-                Action = "updated",
-                Content = committedName != null && !string.Equals(previousName, committedName, StringComparison.Ordinal)
-                    ? $"Renamed project: '{previousName}' -> '{committedName}'"
-                    : $"Updated project: {committedName ?? previousName}",
-                RelatedId = projectId
-            });
-            return true;
-        }
-
         // Project write path (P5 / 1df2a534) — same ordering rule as the task write path: clone → mutate
         // the clone → persist → swap into the cache ONLY on persist success, so a DB failure never leaves
         // the _projects cache ahead of the DB. Neither helper broadcasts (the caller decides). See the
@@ -7026,99 +4737,6 @@ namespace MultiTerminal.MCPServer.Services
             return updated;
         }
 
-        // Best-effort: the database row is the record, so a file write failure is logged, not returned.
-        private void SyncProjectJsonNameAndDescription(string projectId, string name, string description)
-        {
-            if (ProjectService == null || (string.IsNullOrWhiteSpace(name) && description == null))
-                return;
-            if (!_projects.TryGetValue(projectId, out var cached) || string.IsNullOrEmpty(cached.Path))
-                return;
-
-            try
-            {
-                if (!ProjectService.UpdateProjectJsonNameAndDescription(cached.Path, projectId, name, description))
-                    LogInfo($"UpdateProject: no project.json for {projectId} at '{cached.Path}' (absent or another id); renamed in the database only");
-            }
-            catch (Exception ex)
-            {
-                LogError($"UpdateProject: project.json sync failed for {projectId} at '{cached.Path}': {ex.Message}");
-            }
-        }
-
-        // Write-path helper: undoes a create, ID-bound. Removes the row and cache entry with this id, and the
-        // folder's project.json only when it parses with this id (a file with another id, or one that does not
-        // parse, is left in place: the folder then reads as occupied, the safe direction). Called with the
-        // create lock held. Returns null on success, else what could not be removed.
-        private string RollBackCreatedProject(string projectId, string path)
-        {
-            var failures = new List<string>();
-            try
-            {
-                if (TestHookDeleteProjectRow != null)
-                    TestHookDeleteProjectRow(projectId);
-                else
-                    _projectDb.DeleteProject(projectId);
-                if (_projectDb.GetRichProject(projectId) != null)
-                    throw new InvalidOperationException("the row is still there after the delete");
-                _projects.TryRemove(projectId, out _);
-            }
-            catch (Exception ex)
-            {
-                // The row is the record. With it still present, removing project.json would leave a row
-                // whose folder no longer names it, so the file is left alone (Run 4 ordering).
-                LogError($"Project create rollback: removing row {projectId} failed: {ex.Message}");
-                return $"database row {projectId}: {ex.Message}";
-            }
-
-            string jsonError = DeleteProjectJsonIfOwned(projectId, path);
-            if (jsonError != null)
-                failures.Add(jsonError);
-
-            return failures.Count == 0 ? null : string.Join("; ", failures);
-        }
-
-        // Deletes <path>/.claude/project.json only when it parses with this id (a file with another id, or one
-        // that does not parse, is left: the folder then reads as occupied). Null on success or nothing to do.
-        private string DeleteProjectJsonIfOwned(string projectId, string path)
-        {
-            if (string.IsNullOrEmpty(path))
-                return null;
-            try
-            {
-                string json = System.IO.Path.Combine(path, ".claude", "project.json");
-                // CA3003: the create's own folder (from the create, the row it wrote, or the dialog that made it).
-#pragma warning disable CA3003
-                if (File.Exists(json) && ProjectService?.LoadProject(path)?.Id == projectId)
-                    File.Delete(json);
-#pragma warning restore CA3003
-                return null;
-            }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
-            {
-                LogError($"Project create rollback: removing {path}/.claude/project.json failed: {ex.Message}");
-                return $"{path}\\.claude\\project.json: {ex.Message}";
-            }
-        }
-
-        // Named census bypass: seeds ONE row FROM the database into the cache (the single-row form of
-        // LoadPersistedProjects). Not a mutation.
-        private void CacheProjectRowFromDb(string projectId)
-        {
-            var row = _projectDb.GetAllProjects().FirstOrDefault(p => string.Equals(p.Id, projectId, StringComparison.Ordinal));
-            if (row != null)
-                _projects.TryAdd(row.Id, row);
-        }
-
-        // Named census bypass (ticket e20e2ce0): REPLACES one cached row with the database row, for a change the
-        // project settings form committed itself. Seeds FROM the database, like CacheProjectRowFromDb; not a
-        // mutation. A row that no longer exists leaves the cache as it was.
-        private void RecacheProjectRowFromDb(string projectId)
-        {
-            var row = _projectDb.GetAllProjects().FirstOrDefault(p => string.Equals(p.Id, projectId, StringComparison.Ordinal));
-            if (row != null)
-                _projects[row.Id] = row;
-        }
-
         private Project InsertProjectInternal(Project project)
         {
             _projectDb.SaveProject(project);   // persist FIRST
@@ -7135,11 +4753,11 @@ namespace MultiTerminal.MCPServer.Services
         // delegations — controllers/panels are untouched. The terminal-registration region reaches the
         // relocated cache through _profileService's read accessors (TryGetProfile/ContainsProfile) plus its
         // public write path (MutateProfile/InsertProfile) — persist-first since e1643ccc, no cache-only bypass.
-        public CreateProfileResult CreateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null)
-            => _profileService.CreateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead);
+        public CreateProfileResult CreateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null)
+            => _profileService.CreateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead, preferredReasoningEffort);
 
-        public UpdateProfileResult UpdateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null)
-            => _profileService.UpdateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead);
+        public UpdateProfileResult UpdateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null)
+            => _profileService.UpdateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead, preferredReasoningEffort);
 
         public GetProfileResult GetProfile(string id) => _profileService.GetProfile(id);
 
@@ -7606,7 +5224,7 @@ namespace MultiTerminal.MCPServer.Services
                     _messageHistory.RemoveAt(0);
             }
 
-            LogInfo($"TEAM MSG [{teamName ?? "?"}] {sender} → {recipient}: {Preview(content, 50)}...");
+            LogInfo($"TEAM MSG [{teamName ?? "?"}] {sender} → {recipient}: {content.Substring(0, Math.Min(50, content.Length))}...");
             RaiseSafe(MessageSent, message);
         }
 
@@ -7747,21 +5365,12 @@ namespace MultiTerminal.MCPServer.Services
             {
                 var messages = _taskDb.GetInboxMessages(userId, unreadOnly, limit);
                 var unreadCount = _taskDb.GetInboxUnreadCount(userId);
-
-                // TotalCount is the size of the INBOX, not of this page. It used to be
-                // `messages.Count`, which made it a synonym for "rows returned" and left callers
-                // with no way to tell a complete list from a capped one — the panel's
-                // "showing N of M" line compared M against N and got two copies of the same
-                // number, so it never fired. UnreadCount was always a real COUNT; this makes the
-                // two fields mean the same KIND of thing.
-                var totalCount = _taskDb.GetInboxTotalCount(userId);
-
                 return new GetInboxResult
                 {
                     Success = true,
                     Messages = messages,
                     UnreadCount = unreadCount,
-                    TotalCount = totalCount
+                    TotalCount = messages.Count
                 };
             }
             catch (Exception ex)
@@ -7864,7 +5473,7 @@ namespace MultiTerminal.MCPServer.Services
         /// (task be599e08). Best-effort: the event is raised synchronously, but delivery/injection
         /// is the subscriber's responsibility — a missing terminal is a no-op, not an error here.
         /// </summary>
-        public (bool success, string error) RequestTerminalInject(string agentName, string sessionId, string text, string kind = "clear-trigger", bool continueAfterCompact = false)
+        public (bool success, string error) RequestTerminalInject(string agentName, string sessionId, string text, string kind = "clear-trigger")
         {
             if (string.IsNullOrWhiteSpace(agentName))
                 return (false, "agentName is required");
@@ -7876,60 +5485,7 @@ namespace MultiTerminal.MCPServer.Services
                 AgentName = agentName,
                 SessionId = sessionId,
                 Text = text,
-                Kind = string.IsNullOrEmpty(kind) ? "clear-trigger" : kind,
-                ContinueAfterCompact = continueAfterCompact
-            });
-
-            return (true, null);
-        }
-
-        /// <summary>
-        /// The plugin's PreCompact hook reports that a compaction is starting in <paramref name="agentName"/>'s
-        /// pane <paramref name="docId"/>, with Claude Code's <paramref name="trigger"/> ("manual" or "auto")
-        /// (ticket c0ebcfd4). SessionStart(compact) does not say which, and only a manual compaction may
-        /// claim the pane's armed continue request. Raises <see cref="TerminalInjectRequested"/> with Kind
-        /// <c>"compact-starting"</c> and the trigger in <see cref="TerminalInjectEventArgs.Text"/>.
-        /// </summary>
-        public (bool success, string error) RequestCompactStarting(string agentName, string docId, string trigger)
-        {
-            if (string.IsNullOrWhiteSpace(agentName))
-                return (false, "agentName is required");
-            if (string.IsNullOrWhiteSpace(docId))
-                return (false, "docId is required");
-            if (!string.Equals(trigger, "manual", StringComparison.Ordinal) && !string.Equals(trigger, "auto", StringComparison.Ordinal))
-                return (false, "trigger must be 'manual' or 'auto'");
-
-            RaiseSafe(TerminalInjectRequested, new TerminalInjectEventArgs
-            {
-                AgentName = agentName,
-                DocId = docId,
-                Text = trigger,
-                Kind = "compact-starting"
-            });
-
-            return (true, null);
-        }
-
-        /// <summary>
-        /// The plugin's SessionStart(compact) hook reports that <paramref name="agentName"/>'s pane
-        /// <paramref name="docId"/> finished compacting (ticket c0ebcfd4). Raises
-        /// <see cref="TerminalInjectRequested"/> with Kind <c>"compact-continue"</c>; MainForm types a
-        /// continue prompt only if that exact pane armed one when it submitted an agent-requested
-        /// <c>/compact</c>, so a compaction nobody asked MT to follow up is a no-op.
-        /// </summary>
-        public (bool success, string error) RequestCompactContinue(string agentName, string sessionId, string docId)
-        {
-            if (string.IsNullOrWhiteSpace(agentName))
-                return (false, "agentName is required");
-            if (string.IsNullOrWhiteSpace(docId))
-                return (false, "docId is required");
-
-            RaiseSafe(TerminalInjectRequested, new TerminalInjectEventArgs
-            {
-                AgentName = agentName,
-                SessionId = sessionId,
-                DocId = docId,
-                Kind = "compact-continue"
+                Kind = string.IsNullOrEmpty(kind) ? "clear-trigger" : kind
             });
 
             return (true, null);
@@ -8248,7 +5804,7 @@ namespace MultiTerminal.MCPServer.Services
 
                 // Create attachments directory
                 string attachmentsDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    global::MultiTerminal.Services.CodexEdition.RoamingRoot,
                     "multiterminal", "attachments", taskId);
 
                 // CA3003: attachmentsDir is built from %APPDATA% + app-generated taskId (GUID);
@@ -8308,7 +5864,7 @@ namespace MultiTerminal.MCPServer.Services
 
                 // Delete file from disk
                 string filePath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    global::MultiTerminal.Services.CodexEdition.RoamingRoot,
                     "multiterminal", "attachments", attachment.TaskId, attachment.StoredFileName);
 
                 if (File.Exists(filePath))
@@ -8361,7 +5917,7 @@ namespace MultiTerminal.MCPServer.Services
                 }
 
                 string filePath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    global::MultiTerminal.Services.CodexEdition.RoamingRoot,
                     "multiterminal", "attachments", attachment.TaskId, attachment.StoredFileName);
 
                 if (!File.Exists(filePath))
@@ -8397,7 +5953,7 @@ namespace MultiTerminal.MCPServer.Services
                 foreach (var attachment in attachmentsToDelete)
                 {
                     string filePath = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                        global::MultiTerminal.Services.CodexEdition.RoamingRoot,
                         "multiterminal", "attachments", taskId, attachment.StoredFileName);
 
                     if (File.Exists(filePath))
@@ -8438,7 +5994,7 @@ namespace MultiTerminal.MCPServer.Services
 
                 // Delete the attachments directory for this task
                 string attachmentsDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    global::MultiTerminal.Services.CodexEdition.RoamingRoot,
                     "multiterminal", "attachments", taskId);
 
                 // CA3003: attachmentsDir is built from %APPDATA% + app-generated taskId (GUID) —
@@ -8614,8 +6170,6 @@ namespace MultiTerminal.MCPServer.Services
             if (_isDisposed) return;
             if (disposing)
             {
-                // The only ClearAll caller: a disposed broker's terminals are gone (ticket 0ff1b520, item 14).
-                MessagingCredentials.ClearAll();
                 _taskDb?.Dispose();
                 _projectDb?.Dispose();
                 _messageQueueDb?.Dispose();
@@ -8670,21 +6224,8 @@ namespace MultiTerminal.MCPServer.Services
         /// presses Enter as a normal prompt submission via the terminal's
         /// InjectInputAsync — used by the self-clear MCP tool to submit "/clear"
         /// (task 1d6e599d). Null/empty is treated as "clear-trigger" for back-compat.
-        /// <c>"compact-starting"</c> (ticket c0ebcfd4): a compaction is starting in pane <see cref="DocId"/>;
-        /// <see cref="Text"/> is its trigger, "manual" or "auto".
-        /// <c>"compact-continue"</c> (ticket c0ebcfd4): a compaction finished in pane <see cref="DocId"/>;
-        /// type the continue prompt if that pane armed one.
         /// </summary>
         public string Kind { get; set; }
-
-        /// <summary>
-        /// Kind <c>"submit"</c> only: this submission is an agent-requested <c>/compact</c>, so arm the
-        /// pane to continue once the compaction finishes (ticket c0ebcfd4).
-        /// </summary>
-        public bool ContinueAfterCompact { get; set; }
-
-        /// <summary>Kinds <c>"compact-starting"</c> and <c>"compact-continue"</c>: the pane (MULTITERMINAL_DOC_ID) that is compacting.</summary>
-        public string DocId { get; set; }
     }
 
     /// <summary>

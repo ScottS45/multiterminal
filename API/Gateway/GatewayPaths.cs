@@ -25,7 +25,7 @@ namespace MultiTerminal.API.Gateway
             var dir = !string.IsNullOrWhiteSpace(configured)
                 ? configured
                 : Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    global::MultiTerminal.Services.CodexEdition.RoamingRoot,
                     "MultiTerminal");
 
             try

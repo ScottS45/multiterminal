@@ -23,7 +23,7 @@ namespace MultiTerminal.Services
 
         static McpConfigService()
         {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string appData = global::MultiTerminal.Services.CodexEdition.RoamingRoot;
             string indexJs = Path.Combine(appData, "multiterminal", "mcp", "index.js")
                              .Replace("\\", "\\\\");
             MultiterminalMcpArgsJson = $"[\"{indexJs}\"]";
@@ -58,13 +58,14 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Despite the name, writes no .mcp.json. Syncs the project's gateway profile (when the gateway
-        /// is installed), then REMOVES any stale .mcp.json at the project's source path, backing it up
-        /// to .mcp.json.bak. Core servers come from the launch-time --mcp-config file instead
-        /// (<see cref="CentralMcpConfig"/>). Returns the path the removed file had.
+        /// Writes .mcp.json (multiterminal + mcp-gateway) to the project's source path.
+        /// Creates a .mcp.json.bak backup of any existing file.
+        /// When GatewayService is available, syncs the project's gateway profile first.
         /// </summary>
         public string WriteMcpJsonToProject(string projectId, string sourcePath = null, string projectName = null)
         {
+            return null; // Existing project MCP files are never rewritten by this edition.
+#pragma warning disable CS0162
             if (string.IsNullOrWhiteSpace(projectId))
                 throw new ArgumentException("projectId is required", nameof(projectId));
 

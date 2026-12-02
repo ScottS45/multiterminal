@@ -14,16 +14,13 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # --- Paths ---
-$RepoRoot       = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)  # parent of the MultiTerminal checkout
-$MultiTermDir   = Split-Path -Parent $PSScriptRoot                       # this checkout, whatever its folder name
-# The MCP Gateway is a SEPARATE source tree (not part of this repo). By default it
-# is expected as a sibling folder named McpGateway; on machines that don't have the
-# gateway source, point MCPGATEWAY_DIR at wherever the checkout lives.
-$GatewayDir     = if ($env:MCPGATEWAY_DIR) { $env:MCPGATEWAY_DIR } else { Join-Path $RepoRoot 'McpGateway' }
+$RepoRoot       = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)  # ClarionPowerShell
+$MultiTermDir   = Join-Path $RepoRoot 'MultiTerminal'
+$GatewayDir     = Join-Path $RepoRoot 'McpGateway'
 $InstallerDir   = Join-Path $MultiTermDir 'installer'
 $IssFile        = Join-Path $InstallerDir 'MultiTerminal.iss'
 
-$MTPublishDir   = Join-Path $MultiTermDir 'bin\Release\net8.0-windows\win-x64\publish'
+$MTPublishDir   = Join-Path $MultiTermDir 'bin\Release\net10.0-windows\win-x64\publish'
 # Publish the Gateway to a dedicated installer-staging dir, NOT bin\publish\win-x64 —
 # live McpGateway.exe processes (one per running MT terminal) are launched from that
 # dir and hold locks on its DLLs, so publishing there fails with MSB3027 whenever MT
@@ -61,11 +58,6 @@ if (-not $SkipPublish) {
 
     # --- Publish MCP Gateway ---
     Write-Step "Publishing MCP Gateway..."
-    if (-not (Test-Path $GatewayDir)) {
-        throw ("MCP Gateway source not found at '$GatewayDir'. The gateway is a separate " +
-               "source tree that is not part of this repo. Set the MCPGATEWAY_DIR env var " +
-               "to its checkout location, or clone it as a sibling folder named 'McpGateway'.")
-    }
     $gwArgs = @(
         'publish'
         '-c', 'Release'
@@ -90,7 +82,7 @@ if (-not $SkipPublish) {
 
 # --- Validate publish output ---
 Write-Step "Validating publish output..."
-$mtExe = Join-Path $MTPublishDir 'MultiTerminal.exe'
+$mtExe = Join-Path $MTPublishDir 'MultiTerminal.Codex.exe'
 $gwExe = Join-Path $GWPublishDir 'McpGateway.exe'
 
 if (-not (Test-Path $mtExe)) { throw "Missing: $mtExe" }

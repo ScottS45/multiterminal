@@ -33,7 +33,7 @@ namespace MultiTerminal.Services
         /// Path to the companion-processes.json config file.
         /// </summary>
         private static string ConfigPath => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            global::MultiTerminal.Services.CodexEdition.RoamingRoot,
             "MultiTerminal",
             "companion-processes.json");
 

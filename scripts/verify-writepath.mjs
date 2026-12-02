@@ -38,11 +38,12 @@
 
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
 const doSelfTest = args.includes('--self-test');
 
-const REPO_ROOT = path.join(path.dirname(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1'), '..');
+const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 // All write-path source files (e7e89f4b split the task region into TaskService.cs; 86f3fd21 split the profile
 // region into ProfileService.cs). The census scans the union so a relocated write can't escape the check by
 // moving files.
@@ -52,7 +53,6 @@ const TARGETS = ['MCPServer/Services/MessageBroker.cs', 'MCPServer/Services/Task
 const WRITE_PATH_HELPERS = new Set([
   'MutateTaskInternal', 'TryMutateTask', 'InsertTaskInternal', 'DeleteTaskInternal', 'SaveTask',
   'MutateProjectInternal', 'InsertProjectInternal',
-  'RollBackCreatedProject',   // 9f95ab0c Run 2: undoes InsertProjectInternal when the create's project.json write fails
   'MutateProfile', 'InsertProfile', 'DeleteProfileInternal',   // public since e1643ccc (registration write path)
 ]);
 
@@ -63,9 +63,6 @@ const WRITE_PATH_HELPERS = new Set([
 const NAMED_BYPASSES = new Set([
   'LoadPersistedTasks',      // startup bootstrap seed FROM the DB (not a mutation)
   'LoadPersistedProjects',   // startup bootstrap seed
-  'CacheProjectRowFromDb',   // 9f95ab0c Run 2: single-row form of LoadPersistedProjects (seed FROM the DB, not a mutation)
-  'RecacheProjectRowFromDb', // e20e2ce0: replaces one cached row FROM the DB after the project settings form committed
-                             // a rename in its own transaction (re-read, not a mutation; it writes no row)
   'LoadPersistedProfiles',   // startup bootstrap seed
   'ReorderTask',             // sort_order via dedicated column writers + bulk rebalance + cache refresh FROM db
   'DeleteProject',           // canonical unregister via ProjectService + coherent cache-restore-on-failure

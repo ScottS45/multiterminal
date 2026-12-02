@@ -113,6 +113,8 @@ namespace MultiTerminal.API
                     "ProjectService must be supplied so the REST DI shares MainForm's single instance (G8).");
         }
 
+        internal ProjectOpenService ProjectOpen { get; } = new();
+
         /// <summary>
         /// Start the REST API server.
         /// </summary>
@@ -143,17 +145,8 @@ namespace MultiTerminal.API
                 builder.Services.AddSingleton(_broker);
                 builder.Services.AddSingleton(_poolCoordinator);
                 builder.Services.AddSingleton(_spawnService);
+                builder.Services.AddSingleton(ProjectOpen);
                 builder.Services.AddSingleton<TerminalStreamService>();
-
-                // Ticket 0ff1b520 items 3-4. Register the BROKER'S INSTANCE, never the type: the
-                // credentials live in that object and nowhere else — no table, no file — and
-                // MainForm's delivery callback reads the same one. Letting the container construct
-                // its own would give the controller an empty store whose misses look exactly like
-                // "no credentials yet", which is the normal state and therefore invisible.
-                builder.Services.AddSingleton(_broker.MessagingCredentials);
-                // Ticket 9a731cda item 2: GET /api/health's capabilities, answered from the broker's
-                // runtime state on every request (see CaEmbeddedCapabilityProvider).
-                builder.Services.AddSingleton<ICapabilityProvider>(new CaEmbeddedCapabilityProvider(_broker));
                 // SessionDatabase removed — sessions now stored in multiterminal.db via SessionLineageService
                 builder.Services.AddSingleton<PlanDatabase>();
                 builder.Services.AddSingleton<TaskDatabase>();
@@ -178,13 +171,6 @@ namespace MultiTerminal.API
                 builder.Services.AddSingleton<MultiTerminal.Services.GatewayIntegrationService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.RipgrepService>();
                 builder.Services.AddSingleton(SettingsService.Default);
-                // GitHub App identity (task b42b1883). Singletons on purpose, and for different
-                // reasons: the token service holds the installation-token CACHE and its per-installation
-                // mint gates — per-request instances would each mint their own token and defeat both.
-                // The manifest service holds the pending registration STATES, and a state issued by one
-                // instance must be consumable by the callback that arrives on another request.
-                builder.Services.AddSingleton<MultiTerminal.Services.GitHubAppTokenService>();
-                builder.Services.AddSingleton<MultiTerminal.Services.GitHubAppManifestService>();
                 builder.Services.AddSingleton<PermissionRelayService>();
                 builder.Services.AddSingleton(_companionProcessManager);
                 // bb2b0104: these services own their OWN connection to multiterminal.db (one owner per
@@ -431,7 +417,7 @@ namespace MultiTerminal.API
                                 default: dbg.Info("Presence", message); break;
                             }
                         });
-                    _presenceAdapter.Start();
+                    _presenceAdapter.Start(); // No-op unless presence.enabled is explicitly enabled.
                 }
                 catch (Exception ex)
                 {

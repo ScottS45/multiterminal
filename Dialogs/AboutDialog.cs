@@ -21,6 +21,7 @@ namespace MultiTerminal.Dialogs
         private void InitializeComponent()
         {
             Text = "About MultiTerminal";
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Size = new Size(460, 520);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -32,6 +33,21 @@ namespace MultiTerminal.Dialogs
             int leftMargin = 25;
             int contentWidth = ClientSize.Width - leftMargin * 2;
             int yPos = 20;
+
+            // Use the full-resolution artwork in the About panel.
+            using var artwork = Assembly.GetExecutingAssembly().GetManifestResourceStream("MultiTerminal.AgentNetwork.png");
+            using var decoded = Image.FromStream(artwork);
+            var logoImage = new Bitmap(decoded);
+            var logo = new PictureBox
+            {
+                Image = logoImage,
+                Location = new Point(ClientSize.Width - 86, yPos),
+                Size = new Size(60, 60),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            Disposed += (_, _) => logoImage.Dispose();
+            Controls.Add(logo);
 
             // App name
             var nameLabel = new Label
@@ -47,7 +63,7 @@ namespace MultiTerminal.Dialogs
             // Description
             var descLabel = new Label
             {
-                Text = "Multi-agent coordination system for Claude Code",
+                Text = "Multi-agent development with Codex and Claude",
                 Font = new Font("Segoe UI", 9.5f),
                 Location = new Point(leftMargin, yPos),
                 AutoSize = true
