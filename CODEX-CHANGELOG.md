@@ -4,6 +4,28 @@ This changelog records changes in the maintained Codex Edition of [John Hickey's
 
 ## Unreleased Codex Edition
 
+### December 1, 2026
+
+#### Project dashboard, tabs, and saved conversations
+
+- Added a project conversation picker that can start a new conversation, search saved conversations, or reopen a specific pane without starting a model turn. The picker displays saved context usage when available. Project cards and the conversation header provide access to the picker.
+- Added project-scoped browsing of Codex Desktop history, with title search, optional archived chats, paged message previews, and **Continue in MultiTerminal**. Nested registered project roots keep their own conversations.
+- Added conversation renaming, manual tab colors, and completion highlighting. The **More** menu includes the actions to set or clear a tab color, close the conversation, and resolve an ownership conflict.
+- Improved restore and ownership handling so a conversation already open can be focused and a native thread does not acquire two writers. An idle conflicting pane can be closed so its app-server can release the thread.
+- Refined specialist selection and conversation navigation across the dashboard and workspace. The current conversation header shows the project, lead, helpers, context usage, and Codex CLI status together.
+
+#### Helpers, requests, and Task Board
+
+- Added explicit **Close view** for helper monitors. Closing a view preserves helper identity, task links, and transcript history for related follow-up. An eligible completed helper view can close automatically, while helpers with pending input or unfinished linked work remain available.
+- Updated the conversation renderer to show native Codex questions with their choices and optional text responses. The desktop validates answers and keeps the request pending until Codex confirms that it is resolved.
+- Added collapsible Task Board sections for Suggestions, To Do, In Progress, and Done, with remembered section choices. Added a separate collapse control for the docked Tasks panel where the layout supports it.
+
+#### Files, previews, and clipboard
+
+- Added desktop clipboard image paste in the conversation and extended Markdown image handling for linked local artifacts. Project-specific image folders and individual file approvals retain their existing scope.
+- Added explicit handling of clicked local file and folder links. Supported files can be opened in the preview, folders can open in Explorer, and other file types can be selected in Explorer without launching the file.
+- Refined file-preview placement across popup and docked views.
+
 ### Conversations and terminal output
 
 - Made the native conversation workspace the project launch surface. Dashboard navigation leaves open panes alive. The project chooser can focus an open conversation, start a new one, or reopen the latest or a specific saved conversation.
