@@ -1,8 +1,50 @@
-# MultiTerminal Codex Edition changelog
+# MultiTerminal Codex Edition
 
-This changelog records changes in the maintained Codex Edition of [John Hickey's MultiTerminal](https://github.com/ClarionLive/multiterminal). The Codex Edition source is available on this fork. The upstream reference for this integration is [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1), commit [`70549b8`](https://github.com/ClarionLive/multiterminal/commit/70549b896b91d11a0f79f094c310b911ca953651). See the [README](README.md) for an overview.
+## Change log
+
+This page tracks changes in the maintained Codex Edition of [John Hickey's MultiTerminal](https://github.com/ClarionLive/multiterminal). For an overview, see the [README](README.md). The upstream integration reference is [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1), commit [`70549b8`](https://github.com/ClarionLive/multiterminal/commit/70549b896b91d11a0f79f094c310b911ca953651).
+
+### Recent updates
+
+| Date | Highlights |
+| --- | --- |
+| [December 3, 2026](#december-3-2026) | Faster conversation history, expanded Usage details, local learning, and regression results |
+| [December 2, 2026](#december-2-2026) | Conversation commands, attachments, and Task Board updates |
+
+Older Codex Edition work and upstream integration notes follow below.
+
+## December 3, 2026
+
+### Faster conversation history
+
+![Benchmarks for conversation listing and saving, Usage refresh, and the local learning workflow](docs/images/codex-edition-2026-12-03.png)
+
+*Measured on local workloads. The Usage first scan takes slightly longer because it now collects additional activity details.*
+
+- Conversation pickers and startup restore now read metadata first and load the full transcript only when a conversation is opened. Saves write JSON directly to disk before replacing the previous file.
+- In a matched local replay, the first chooser listing improved from 328 ms to 142 ms. The median repeat listing improved from 282 ms to 0.66 ms. For a 0.94 MB conversation, median save time improved from 5.76 ms to 4.66 ms, and managed allocation fell from 1.89 MB to about 7.4 KB.
+- On a saved session with lead, helper, and safety-review activity, reopening unchanged Usage improved from 71 ms to 13 ms. The first scan took 161 ms versus 134 ms as it collected the additional activity details.
+
+### Usage and tool activity
+
+- Usage now shows tool-return sizes, repeated calls, wait outcomes, compactions, task attribution, and references to the largest outputs. Saved usage stays visible before live counters arrive.
+- Updated the shared launch guidance for Codex, Claude, and exported agent roles to encourage batching related searches and retrieving relevant source ranges through the existing tools. The local evidence runner supports multiple ranges per request and compact diagnostic receipts with reported test counts, while retaining complete source and logs for follow-up.
+
+### Learning project conventions
+
+- The separately configured Codex checkpoint and Continuity integration can now learn supported project conventions from two matching, independently recorded corrections. Verified guidance is applied to relevant work in the same project. Duplicate guidance is suppressed within the same conversation, and conflicting or higher-risk cases remain in review.
+- In an isolated test, a fresh task used the corrected convention. An unrelated task and a different project received no guidance. The no-match lookup took 0.49 ms median and 2.20 ms at the 95th percentile, excluding hook startup and model time.
+
+### Checks and measured limits
+
+- Passed 516 application regression tests and an isolated WebView2 check. The local installation retained all 111 MCP tools. The timing figures describe local workloads. Paired local-model trials did not establish token or task-completion savings.
 
 ## December 2, 2026
+
+### At a glance
+
+- Conversation commands and file attachments.
+- Task Board sorting, settlement, and follow-up.
 
 ### Conversations and attachments
 
@@ -15,7 +57,9 @@ This changelog records changes in the maintained Codex Edition of [John Hickey's
 - Added task settlement after the lead and helpers finish. Fully checked cards can move to Done, while unfinished cards return to To Do with their notes and checklist. A follow-up in the owning conversation reopens the same completed card and preserves its history.
 - Updated the managed lead instructions to track ownership, verification, and follow-up on the linked card.
 
-## Codex Edition source publication
+# Earlier Codex Edition changes
+
+## Unreleased Codex Edition
 
 ### December 1, 2026
 
@@ -64,6 +108,8 @@ This changelog records changes in the maintained Codex Edition of [John Hickey's
 - Added role cards with purpose, expected results, skills, interests, model and effort. Search and provider filters help select profiles. A reusable starter pack is imported explicitly, and imported profiles do not overwrite existing matching profiles.
 
 ### Task Board and assignment lifecycle
+
+![Task Board flow showing assignment, task execution or draft handoff, helper tracking, and verification](docs/images/task-board-assignment-flow.svg)
 
 - Added a native, dockable project board with task creation, assignment, relationship display, checklist work, continuation notes, and linked evidence. Board state and helper execution state are displayed separately.
 - Split ownership from execution. **Assign** records the chosen profile. **Run task** starts a conversation for the assignment. **Draft for lead** prepares a task-ID-bearing message for the user to send.

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="520" viewBox="0 0 1440 520" role="img" aria-labelledby="title desc">
+  <title id="title">Task Board assignment and verification flow</title>
+  <desc id="desc">Four steps: assign ownership, run the task or draft a handoff for the lead, track activity and evidence, then verify and settle the task.</desc>
+  <defs>
+    <style>
+      text { font-family: "Segoe UI", Arial, sans-serif; }
+      .title { fill: #f5f8fc; font-size: 31px; font-weight: 700; }
+      .step { fill: #fff; font-size: 21px; font-weight: 700; }
+      .body { fill: #f3f6fb; font-size: 17px; }
+      .note { fill: #bdcadd; font-size: 15px; }
+    </style>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#90a8c4"/></marker>
+  </defs>
+  <rect width="1440" height="520" rx="24" fill="#101828"/>
+  <text class="title" x="42" y="66">Task Board: who owns the work, and what happens next</text>
+  <g>
+    <rect x="42" y="124" width="306" height="274" rx="18" fill="#2877eb"/>
+    <text class="step" x="66" y="168">1. Assign</text>
+    <text class="body" x="66" y="218"><tspan x="66">Choose the person</tspan><tspan x="66" dy="27">responsible. Helpers may</tspan><tspan x="66" dy="27">assist with the task.</tspan></text>
+    <rect x="389" y="124" width="306" height="274" rx="18" fill="#2877eb"/>
+    <text class="step" x="413" y="168">2. Start or hand off</text>
+    <text class="body" x="413" y="218"><tspan x="413">Run task starts assigned</tspan><tspan x="413" dy="27">work. Draft for lead prepares</tspan><tspan x="413" dy="27">a task-ID message for the</tspan><tspan x="413" dy="27">lead to send.</tspan></text>
+    <rect x="736" y="124" width="306" height="274" rx="18" fill="#2877eb"/>
+    <text class="step" x="760" y="168">3. Track activity</text>
+    <text class="body" x="760" y="218"><tspan x="760">Follow checklist items,</tspan><tspan x="760" dy="27">notes, evidence, and helper</tspan><tspan x="760" dy="27">activity on the task card.</tspan></text>
+    <rect x="1083" y="124" width="306" height="274" rx="18" fill="#169978"/>
+    <text class="step" x="1107" y="168">4. Verify and settle</text>
+    <text class="body" x="1107" y="218"><tspan x="1107">Record checks and results.</tspan><tspan x="1107" dy="27">Completed work can move to</tspan><tspan x="1107" dy="27">Done. Unfinished work keeps</tspan><tspan x="1107" dy="27">its notes and checklist.</tspan></text>
+  </g>
+  <g stroke="#90a8c4" stroke-width="4" marker-end="url(#arrow)"><path d="M353 261 H380"/><path d="M700 261 H727"/><path d="M1047 261 H1074"/></g>
+  <text class="note" x="42" y="453">Ownership and execution are separate. A helper finishing does not close the task.</text>
+</svg>
