@@ -830,7 +830,8 @@ namespace MultiTerminal.MCPServer.Services
         /// auto-resume the most recently paused task for that assignee.
         /// </summary>
         public UpdateTaskStatusResult UpdateTaskStatus(string taskId, string status, double? newSortOrder = null,
-            string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null)
+            string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null,
+            bool resumePausedTask = true)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
@@ -939,7 +940,7 @@ namespace MultiTerminal.MCPServer.Services
 
             // Stack behavior: auto-resume most recently paused task when active task is marked done
             KanbanTask resumedTask = null;
-            if (status == "done" && previousSubStatus == "active" && !string.IsNullOrEmpty(assignee))
+            if (resumePausedTask && status == "done" && previousSubStatus == "active" && !string.IsNullOrEmpty(assignee))
             {
                 // F-B (7c59c004): the auto-resume makes a task ACTIVE for this assignee, so it must serialize
                 // with SetTaskActive under the SAME per-assignee activation lock (else the two could both
@@ -2018,20 +2019,56 @@ namespace MultiTerminal.MCPServer.Services
 
 
         /// <summary>
-        /// Auto-derive parent task status from checklist item positions when AutoStatus is enabled.
-        /// Rules:
-        /// - No checklist items → do nothing (fall through to manual status)
-        /// - All items in "pending" → "todo"
-        /// - Any items in "coding" or "testing" → "in_progress"
-        /// - All items in "done" → "done"
+        /// An explicit completion may cover a card without a checklist.
+        /// Automatic settlement requires at least one recorded checklist item.
         /// </summary>
-        private static bool HasOutstandingChecklistWork(KanbanTask task)
+        private static bool HasOutstandingChecklistWork(KanbanTask task, bool requireItems = false)
         {
+            var checklist = task.GetChecklist();
             var implementation = task.GetImplementationChecklist();
             foreach (var item in implementation)
+            {
+                if (item == null) throw new System.Text.Json.JsonException("Implementation checklist contains an invalid null item.");
                 item.NormalizeFromLegacy();
-            return task.GetChecklist().Any(item => item.Status != "done") ||
+            }
+            return (requireItems && checklist.Count == 0 && implementation.Count == 0) ||
+                   checklist.Any(item => item.Status != "done") ||
                    implementation.Any(item => item.Status != "done");
+        }
+
+        /// <summary>
+        /// Settle the work owned by a conversation after its lead and helpers finish.
+        /// Explicitly completed cards stay Done. A successful turn can also close cards
+        /// with a fully completed checklist. Preserve all other work in To Do.
+        /// </summary>
+        public List<string> SettleConversationTasks(string projectId, string identity, bool completed, string reopenedTaskId = null)
+        {
+            var errors = new List<string>();
+            if (string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(identity)) return errors;
+
+            var ownedTasks = GetTasks(projectId).Where(task => task.Status == "in_progress" &&
+                string.Equals(task.Assignee, identity, StringComparison.OrdinalIgnoreCase));
+            foreach (var task in ownedTasks)
+            {
+                // A reopened card's previous checklist can still be complete. Its follow-up requires fresh sign-off.
+                var status = completed && task.Id != reopenedTaskId && HasFinishedChecklist(task) ? "done" : "todo";
+                var result = UpdateTaskStatus(task.Id, status, expectedProjectId: projectId,
+                    expectedAssignee: identity, expectedUpdatedAt: task.UpdatedAt, resumePausedTask: false);
+                if (!result.Success) errors.Add($"{task.Title}: {result.Error}");
+            }
+            return errors;
+        }
+
+        private static bool HasFinishedChecklist(KanbanTask task)
+        {
+            try
+            {
+                return !HasOutstandingChecklistWork(task, requireItems: true);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return false;
+            }
         }
 
         private void RecalculateAutoStatus(KanbanTask task)
@@ -2535,16 +2572,23 @@ namespace MultiTerminal.MCPServer.Services
         /// Enforces the "only one active task" rule.
         /// </summary>
         public SetTaskActiveResult SetTaskActive(string taskId, string updatedBy,
-            string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null)
+            string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null,
+            bool reopenCompleted = false)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
                 return new SetTaskActiveResult { Success = false, Error = $"Task not found: {taskId}" };
             }
 
-            if (task.Status != "in_progress")
+            if (reopenCompleted && (string.IsNullOrWhiteSpace(expectedProjectId) ||
+                string.IsNullOrWhiteSpace(expectedAssignee) || !expectedUpdatedAt.HasValue ||
+                !string.Equals(updatedBy, expectedAssignee, StringComparison.OrdinalIgnoreCase)))
+                return new SetTaskActiveResult { Success = false, Error = "Reopening a completed task requires the current owner, project and revision." };
+
+            string expectedStatus = reopenCompleted ? "done" : "in_progress";
+            if (task.Status != expectedStatus)
             {
-                return new SetTaskActiveResult { Success = false, Error = $"Task must be in_progress to set active. Current status: {task.Status}" };
+                return new SetTaskActiveResult { Success = false, Error = $"Task must be {expectedStatus} to set active. Current status: {task.Status}" };
             }
 
             var assignee = task.Assignee ?? updatedBy;
@@ -2570,7 +2614,7 @@ namespace MultiTerminal.MCPServer.Services
             try
             {
                 (pausedIds, pausedTitles, oldTaskId, oldWorktreePath) =
-                    ActivateExclusively(taskId, assignee, actingAgent, pauseStamp, expectedProjectId, expectedAssignee, expectedUpdatedAt);
+                    ActivateExclusively(taskId, assignee, actingAgent, pauseStamp, expectedProjectId, expectedAssignee, expectedUpdatedAt, reopenCompleted);
             }
             catch (Exception ex)
             {
@@ -3237,7 +3281,8 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         private (List<string> PausedIds, List<string> PausedTitles, string OldTaskId, string OldWorktreePath)
             ActivateExclusively(string taskId, string assignee, string actingAgent, DateTime pauseStamp,
-                string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null)
+                string expectedProjectId = null, string expectedAssignee = null, DateTime? expectedUpdatedAt = null,
+                bool reopenCompleted = false)
         {
             var pausedIds = new List<string>();
             var pausedTitles = new List<string>();
@@ -3275,8 +3320,9 @@ namespace MultiTerminal.MCPServer.Services
                          !string.Equals(expectedTask.ProjectId, expectedProjectId, StringComparison.OrdinalIgnoreCase) ||
                          !string.Equals(expectedTask.Assignee, expectedAssignee, StringComparison.OrdinalIgnoreCase) ||
                          !expectedUpdatedAt.HasValue || expectedTask.UpdatedAt.ToUniversalTime() != expectedUpdatedAt.Value.ToUniversalTime() ||
-                         expectedTask.SubStatus != "paused" || expectedTask.StaleLevel <= 0))
-                        throw new InvalidOperationException("Task ownership or stale state changed. Refresh before continuing.");
+                         (reopenCompleted ? expectedTask.Status != "done" || expectedTask.IsQuickTask
+                             : expectedTask.SubStatus != "paused" || expectedTask.StaleLevel <= 0)))
+                        throw new InvalidOperationException("Task ownership or state changed. Refresh before continuing.");
                     foreach (var id in lockIds)
                         if (_tasks.TryGetValue(id, out var current) && pauseStamp <= current.UpdatedAt.ToUniversalTime())
                             pauseStamp = current.UpdatedAt.ToUniversalTime().AddTicks(1);
@@ -3284,11 +3330,15 @@ namespace MultiTerminal.MCPServer.Services
                     // Throws (rolled back) if the target is gone / not in_progress. Pausing by id removes the
                     // C#-vs-SQLite assignee-collation dependency; every returned id is a subset of
                     // cachedSiblingIds, so we already hold its per-task lock (no unlocked swap).
-                    var actuallyPaused = _taskDb.SetTaskActiveTransactional(taskId, cachedSiblingIds, pauseStamp);
+                    var actuallyPaused = _taskDb.SetTaskActiveTransactional(taskId, cachedSiblingIds, pauseStamp,
+                        reopenCompleted ? "done" : "in_progress");
 
                     if (_tasks.TryGetValue(taskId, out var curTarget))
                     {
                         var activated = curTarget.Clone();
+                        activated.Status = "in_progress";
+                        activated.CompletedAt = null;
+                        if (reopenCompleted) activated.AutoStatus = false;
                         activated.SubStatus = "active";
                         activated.PausedAt = null;
                         activated.UpdatedAt = pauseStamp;

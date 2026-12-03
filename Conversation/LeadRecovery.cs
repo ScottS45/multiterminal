@@ -39,6 +39,7 @@ namespace MultiTerminal.Conversation
             Post("approvalsCleared", new { });
             _dirty = true;
             SaveIfDirty();
+            if (_identity != null) _finishedTurnSucceeded = false;
             SetStatus("Stopped - session transport closed; send to reconnect");
             if (_session.AutoCheckpoint) _ = SaveLocalCheckpointAsync();
         }

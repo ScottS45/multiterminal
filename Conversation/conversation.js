@@ -1,15 +1,15 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const state={profiles:[],models:[],messages:new Map(),images:new Map(),activities:new Map(),history:[],profileId:null,provider:'codex',working:false,locked:false,helper:null,helperMode:'chat',team:null};
+const state={profiles:[],models:[],messages:new Map(),attachments:new Map(),activities:new Map(),history:[],profileId:null,provider:'codex',working:false,locked:false,helper:null,helperMode:'chat',team:null};
 const send=(type,data={})=>window.chrome?.webview?.postMessage({type,...data});
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // Coalesce active message deltas while retaining document nodes for completed history.
 const messageElements=new Map(),pendingMessages=new Map(),inlineImages=new Map();
 let messageFrame=0,scrollFrame=0;
 let submittedMessageId=null;
-let pendingImageUploads=0,imageUploadNumber=0;
-let imageUploadQueue=Promise.resolve();
-const imageUploadReplies=new Map();
+let pendingAttachmentUploads=0,attachmentUploadNumber=0;
+let attachmentUploadQueue=Promise.resolve();
+const attachmentUploadReplies=new Map();
 const imagePreview=$('imagePreview');
 const previousPreviewImage=$('previousPreviewImage'),nextPreviewImage=$('nextPreviewImage');
 let previewImages=[],previewIndex=0;
@@ -69,9 +69,9 @@ function scrollDown(){
 }
 function acceptSubmission(data){
     if(data.text===undefined||$('prompt').value.trim()===data.text)$('prompt').value='';
-    if(data.attachmentIds)for(const id of data.attachmentIds)state.images.delete(id);
-    else state.images.clear();
-    renderImages();
+    if(data.attachmentIds)for(const id of data.attachmentIds)state.attachments.delete(id);
+    else state.attachments.clear();
+    renderAttachments();
     $('draftNote').hidden=true;
     if(!data.messageId)return;
     submittedMessageId=data.messageId;
@@ -142,7 +142,7 @@ function renderMessage(message,before=null){
     }
     const attachmentKey=(message.attachments||[]).map(image=>image.id+'|'+image.preview).join(',');
     if(entry.attachmentKey!==attachmentKey){
-        entry.attachments.replaceChildren(...(message.attachments||[]).map(imageNode));
+        entry.attachments.replaceChildren(...(message.attachments||[]).map(attachmentNode));
         entry.attachmentKey=attachmentKey;
     }
 }
@@ -223,7 +223,24 @@ function setLocked(){
     $('profileButton').disabled=false;
     $('profileButton').title=state.locked?'Switch specialists for this conversation':'Choose the specialist for this work';
 }
-function renderImages(){$('attachments').replaceChildren();for(const image of state.images.values()){const item=document.createElement('div');item.className='attachment';item.append(imageNode(image));const remove=document.createElement('button');remove.textContent='×';remove.ariaLabel='Remove '+image.name;remove.onclick=()=>{state.images.delete(image.id);send('removeImage',{id:image.id});renderImages();};item.append(remove);$('attachments').append(item);}}
+function attachmentNode(attachment){
+    if(attachment.preview)return imageNode(attachment);
+    const label=document.createElement('span');
+    label.className='fileAttachmentLabel';
+    label.textContent=attachment.name||'Attachment';
+    label.title=label.textContent;
+    return label;
+}
+function renderAttachments(){
+    const draft=$('attachments');
+    draft.replaceChildren();
+    for(const attachment of state.attachments.values()){
+        const item=document.createElement('div');item.className='attachment';item.append(attachmentNode(attachment));
+        const remove=document.createElement('button');remove.type='button';remove.textContent='×';remove.ariaLabel='Remove '+attachment.name;
+        remove.onclick=()=>{state.attachments.delete(attachment.id);send('removeAttachment',{id:attachment.id});renderAttachments();};
+        item.append(remove);draft.append(item);
+    }
+}
 function models(selected,effort){const provider=$('provider').value;const claude=/^(claude-|sonnet$|opus$|haiku$)/i.test(selected||'');if((provider==='codex'&&claude)||(provider==='claude-code'&&!claude))selected=null;state.provider=provider;const choices=provider==='codex'?state.models:[{id:'',displayName:'Claude default'},{id:'sonnet',displayName:'Sonnet'},{id:'opus',displayName:'Opus'},{id:'haiku',displayName:'Haiku'}];$('model').replaceChildren();const fallback=document.createElement('option');fallback.value='';fallback.textContent=provider==='codex'?'Configured model':'Claude default';$('model').append(fallback);for(const model of choices.filter(m=>m.id)){const option=document.createElement('option');option.value=model.id;option.textContent=model.displayName||model.id;$('model').append(option);}if(selected&&!choices.some(m=>m.id===selected)){const option=new Option(selected,selected);$('model').add(option);}$('model').value=selected||'';efforts(effort);}
 function efforts(selected){$('effort').replaceChildren();const model=state.models.find(m=>m.id===$('model').value);const choices=model?.reasoningEfforts?.length?model.reasoningEfforts:['low','medium','high','xhigh','max','ultra'];const defaults=new Option('Default strength','');$('effort').add(defaults);for(const entry of choices){const value=typeof entry==='string'?entry:entry.reasoningEffort||entry.effort;const label={low:'Low',medium:'Medium',high:'High',xhigh:'Extra high',max:'Max',ultra:'Ultra'}[value]||value;if(value)$('effort').add(new Option(label,value));}$('effort').value=selected||'';$('effort').hidden=state.provider!=='codex';}
 function chooseProfile(profile){
@@ -285,53 +302,91 @@ function approval(data){
     $('approvals').append(card);
     $('scroll').scrollTop=$('scroll').scrollHeight;
 }
-function submit(){if(questionUi.hasBlocking()){questionUi.open();return;}if(state.steerPending||(state.leadWorking&&!state.canSteer))return;if(pendingImageUploads){receive({type:'error',data:{message:'Wait for the pasted images to finish attaching, then send.'}});return;}const text=$('prompt').value;if(!text.trim()&&!state.images.size)return;$('error').hidden=true;if(state.leadWorking){state.steerPending=true;leadUi.renderState();}send(state.leadWorking?'steer':'send',{text,attachments:[...state.images.keys()],provider:$('provider').value,profileId:state.profileId,model:$('model').value||null,effort:$('effort').value||null});}
+function submit(){
+    const text=$('prompt').value;
+    if(conversationCommands.submit(text))return;
+    if(questionUi.hasBlocking()){questionUi.open();return;}
+    if(state.steerPending||(state.leadWorking&&!state.canSteer))return;
+    if(pendingAttachmentUploads){receive({type:'error',data:{message:'Wait for the files to finish attaching, then send.'}});return;}
+    if(!text.trim()&&!state.attachments.size)return;
+    $('error').hidden=true;
+    if(state.leadWorking){state.steerPending=true;leadUi.renderState();}
+    send(state.leadWorking?'steer':'send',{text,attachments:[...state.attachments.keys()],provider:$('provider').value,profileId:state.profileId,model:$('model').value||null,effort:$('effort').value||null});
+}
 function history(){const list=$('historyList');list.replaceChildren();for(const item of state.history){const button=document.createElement('button');button.className='profileCard';button.innerHTML='<strong>'+esc(item.title)+'</strong><small>'+esc(item.provider)+' · '+esc(new Date(item.updatedUtc).toLocaleString())+'</small>';button.onclick=()=>{send('openHistory',{id:item.id});$('history').close();};list.append(button);}if(!list.children.length)list.textContent='Your saved conversations for this project will appear here.';}
-function receive(message){const {type,data}=message;switch(type){case 'bootstrap':state.profiles=data.profiles||[];state.models=data.models||[];state.history=data.history||[];state.profileId=data.session.profileId;state.provider=data.session.provider;$('provider').value=state.provider;showConversationProject(data.project.name);$('welcomeTitle').textContent='Work on '+data.project.name;const active=state.profiles.find(p=>p.id===state.profileId);$('profileButton').textContent=active?(active.role||active.name)+' | '+active.name:'Choose specialist';const profile=state.profiles.find(p=>p.id===state.profileId);models(data.session.model||profile?.model,data.session.effort||profile?.effort);for(const item of data.messages||[])queueMessage(item);setLocked();history();$('autoCheckpoint').checked=data.autoCheckpoint!==false;leadUi.status({working:data.working,leadWorking:data.leadWorking,canSteer:data.canSteer,text:data.status||'Ready'});leadUi.team();break;case 'message':queueMessage(data);break;case 'messages':for(const item of data)queueMessage(item);break;case 'messageHistory':receiveHistory(data);break;case 'history':state.history=data;history();break;case 'accepted':acceptSubmission(data);break;case 'cliStatus':renderCliStatus(data);break;case 'status':leadUi.status(data);break;case 'checkpointResult':leadUi.checkpoint(data);break;case 'streamEvents':for(const event of data)receive(event);break;case 'leadProgress':leadUi.progress(data);break;case 'steerResult':state.steerPending=false;leadUi.renderState();if(!data.accepted){$('error').textContent=data.text;$('error').hidden=false;}else $('leadStateText').textContent=data.text;break;case 'configuration':models(data.model,data.effort);break;case 'inlineImage':inlineImages.set(data.target,data.preview);for(const button of $('messages').querySelectorAll('[data-image-reference="'+CSS.escape(data.target)+'"]'))showInlineImage(button,data.preview);break;case 'attachment':state.images.set(data.id,data);renderImages();break;case 'draft':$('prompt').value=data.text;$('draftNote').hidden=false;$('prompt').focus();break;case 'error':state.steerPending=false;leadUi.renderState();$('error').textContent=data.message;$('error').hidden=false;break;case 'activity':activity(data);break;case 'usage':renderUsage(data);break;case 'team':state.team=data;renderTeam();leadUi.team();break;case 'helper':renderHelper(data);break;case 'leadEvent':leadTerminal.event(data);break;case 'helperEvent':helperDock.event(data);break;case 'helperRead':helperDock.readError(data);break;case 'helperIdle':helperDock.idle(data);break;case 'helperViewClosed':helperDock.closeView(data);break;case 'helperAttention':helperDock.attention(data);break;case 'board':taskBoard.receive(data);break;case 'boardResult':taskBoard.result(data);break;case 'approval':if(!questionUi.add(data))approval(data);leadUi.approval(data);helperDock.approval(data);break;case 'questionAnswerFailed':questionUi.failed(data);break;case 'approvalResolved':questionUi.resolve(data.id);leadUi.resolved(data.id);helperDock.resolveApproval(data.id);document.querySelector(`[data-approval="${CSS.escape(data.id)}"]`)?.remove();break;case 'approvalsCleared':questionUi.resolve();leadUi.resolved();helperDock.resolveApproval();$('approvals').replaceChildren();break;case 'specialistChanged':showSwitchedSpecialist(data);break;case 'projectName':showConversationProject(data.name);$('welcomeTitle').textContent='Work on '+data.name;break;case 'showHistory':$('history').showModal();break;}}
+function receive(message){const {type,data}=message;switch(type){case 'bootstrap':state.profiles=data.profiles||[];state.models=data.models||[];state.history=data.history||[];state.profileId=data.session.profileId;state.provider=data.session.provider;state.locked=!!data.session.threadId;$('provider').value=state.provider;showConversationProject(data.project.name);$('welcomeTitle').textContent='Work on '+data.project.name;const active=state.profiles.find(p=>p.id===state.profileId);$('profileButton').textContent=active?(active.role||active.name)+' | '+active.name:'Choose specialist';const profile=state.profiles.find(p=>p.id===state.profileId);models(data.session.model||profile?.model,data.session.effort||profile?.effort);for(const item of data.messages||[])queueMessage(item);setLocked();history();$('autoCheckpoint').checked=data.autoCheckpoint!==false;leadUi.status({working:data.working,leadWorking:data.leadWorking,canSteer:data.canSteer,text:data.status||'Ready'});leadUi.team();break;case 'message':queueMessage(data);break;case 'messages':for(const item of data)queueMessage(item);break;case 'messageHistory':receiveHistory(data);break;case 'history':state.history=data;history();break;case 'accepted':acceptSubmission(data);break;case 'cliStatus':renderCliStatus(data);break;case 'status':leadUi.status(data);break;case 'conversationGoal':conversationCommands.goal(data);break;case 'conversationCommandResult':conversationCommands.result(data);break;case 'checkpointResult':leadUi.checkpoint(data);break;case 'streamEvents':for(const event of data)receive(event);break;case 'leadProgress':leadUi.progress(data);break;case 'steerResult':state.steerPending=false;leadUi.renderState();if(!data.accepted){$('error').textContent=data.text;$('error').hidden=false;}else $('leadStateText').textContent=data.text;break;case 'configuration':models(data.model,data.effort);break;case 'inlineImage':inlineImages.set(data.target,data.preview);for(const button of $('messages').querySelectorAll('[data-image-reference="'+CSS.escape(data.target)+'"]'))showInlineImage(button,data.preview);break;case 'attachment':state.attachments.set(data.id,data);renderAttachments();break;case 'draft':$('prompt').value=data.text;$('draftNote').hidden=false;$('prompt').focus();break;case 'error':state.steerPending=false;leadUi.renderState();$('error').textContent=data.message;$('error').hidden=false;break;case 'activity':activity(data);break;case 'usage':renderUsage(data);break;case 'team':state.team=data;renderTeam();leadUi.team();break;case 'helper':renderHelper(data);break;case 'leadEvent':leadTerminal.event(data);break;case 'helperEvent':helperDock.event(data);break;case 'helperRead':helperDock.readError(data);break;case 'helperIdle':helperDock.idle(data);break;case 'helperViewClosed':helperDock.closeView(data);break;case 'helperAttention':helperDock.attention(data);break;case 'board':taskBoard.receive(data);break;case 'boardResult':taskBoard.result(data);break;case 'approval':if(!questionUi.add(data))approval(data);leadUi.approval(data);helperDock.approval(data);break;case 'questionAnswerFailed':questionUi.failed(data);break;case 'approvalResolved':questionUi.resolve(data.id);leadUi.resolved(data.id);helperDock.resolveApproval(data.id);document.querySelector(`[data-approval="${CSS.escape(data.id)}"]`)?.remove();break;case 'approvalsCleared':questionUi.resolve();leadUi.resolved();helperDock.resolveApproval();$('approvals').replaceChildren();break;case 'specialistChanged':showSwitchedSpecialist(data);break;case 'projectName':showConversationProject(data.name);$('welcomeTitle').textContent='Work on '+data.name;break;case 'showHistory':$('history').showModal();break;}}
 window.chrome?.webview?.addEventListener('message',event=>{
     const {type,data}=event.data;
-    if(type==='imageUploadResult'){
-        imageUploadReplies.get(data.id)?.();
-        imageUploadReplies.delete(data.id);
-        if(data.message)receive({type:'error',data:{message:data.message}});
+    if(type==='attachmentUploadResult'){
+        const pending=attachmentUploadReplies.get(data.id);
+        if(pending){
+            attachmentUploadReplies.delete(data.id);
+            clearTimeout(pending.timer);
+            if(data.message)pending.reject(new Error(data.message));
+            else pending.resolve();
+        }
     }else receive(event.data);
 });
 document.querySelectorAll('[data-action]').forEach(button=>button.onclick=()=>button.dataset.action==='new'?newConversation():send(button.dataset.action));
 document.querySelectorAll('[data-close]').forEach(button=>button.onclick=()=>$(button.dataset.close).close());
 document.querySelectorAll('.suggestions button').forEach(button=>button.onclick=()=>{$('prompt').value=button.textContent;$('prompt').focus();});
-$('send').onclick=submit;$('stop').onclick=()=>send('stop');$('prompt').onkeydown=event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();submit();}};
+$('send').onclick=submit;$('stop').onclick=()=>send('stop');conversationCommands.init();
+$('prompt').onkeydown=event=>{if(conversationCommands.keydown(event))return;if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();submit();}};
 $('profileButton').onclick=()=>{profileList();$('profiles').showModal();$('profileSearch').focus();};$('profileSearch').oninput=profileList;$('recommendedOnly').onchange=profileList;
 $('provider').onchange=()=>models(null,null);$('model').onchange=()=>efforts($('effort').value);
-function isImageFile(file){return file.type.startsWith('image/')||/\.(png|jpe?g|gif|webp)$/i.test(file.name);}
+function sendAttachmentStep(uploadId, action, fields={}){
+    return new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>{
+            attachmentUploadReplies.delete(uploadId);
+            reject(new Error('The file transfer timed out.'));
+        },45000);
+        attachmentUploadReplies.set(uploadId,{resolve,reject,timer});
+        send('attachmentUpload',{uploadId,action,...fields});
+    });
+}
 function upload(file){
-    if(!window.chrome?.webview||!isImageFile(file))return;
-    pendingImageUploads++;
-    // Decode and confirm one file at a time. A large paste should not create parallel base64 buffers.
-    imageUploadQueue=imageUploadQueue.then(async()=>{
-        if(file.size>20*1024*1024)throw new Error('Choose an image smaller than 20 MB.');
-        const encoded=await new Promise((resolve,reject)=>{
-            const reader=new FileReader();
-            reader.onload=()=>resolve(String(reader.result).split(',')[1]);
-            reader.onerror=()=>reject(new Error('Could not read the pasted image.'));
-            reader.readAsDataURL(file);
-        });
-        const uploadId=String(++imageUploadNumber);
-        await new Promise(resolve=>{
-            imageUploadReplies.set(uploadId,resolve);
-            send('pasteImage',{name:file.name||'Pasted image.png',data:encoded,uploadId});
-        });
-    }).catch(error=>receive({type:'error',data:{message:error.message}})).finally(()=>pendingImageUploads--);
+    if(!window.chrome?.webview)return;
+    pendingAttachmentUploads++;
+    // Wait for each acknowledgement before reading another chunk, so large files do not gather in memory.
+    attachmentUploadQueue=attachmentUploadQueue.then(async()=>{
+        const uploadId=String(++attachmentUploadNumber);
+        try{
+            await sendAttachmentStep(uploadId,'begin',{name:file.name||'Pasted file',size:file.size});
+            const chunkSize=512*1024;
+            for(let offset=0;offset<file.size;offset+=chunkSize){
+                const bytes=new Uint8Array(await file.slice(offset,offset+chunkSize).arrayBuffer());
+                let binary='';
+                for(let index=0;index<bytes.length;index+=32768)
+                    binary+=String.fromCharCode(...bytes.subarray(index,index+32768));
+                await sendAttachmentStep(uploadId,'append',{data:btoa(binary)});
+            }
+            await sendAttachmentStep(uploadId,'finish');
+        }catch(error){
+            send('attachmentUpload',{uploadId,action:'cancel'});
+            receive({type:'error',data:{message:`Could not attach ${file.name||'the file'}. ${error.message}`}});
+        }
+    }).finally(()=>pendingAttachmentUploads--);
 }
 $('prompt').addEventListener('paste',event=>{
     const clipboard=event.clipboardData;
-    let files=[...(clipboard?.files||[])].filter(isImageFile);
-    if(!files.length)files=[...(clipboard?.items||[])].map(item=>item.getAsFile()).filter(file=>file&&isImageFile(file));
+    let files=[...(clipboard?.files||[])];
+    if(!files.length)files=[...(clipboard?.items||[])].map(item=>item.getAsFile()).filter(Boolean);
     if(files.length){
         if(!clipboard.getData('text/plain'))event.preventDefault();
         for(const file of files)upload(file);
     }
 });
-document.addEventListener('dragover',event=>{event.preventDefault();document.body.classList.add('dragging');});document.addEventListener('dragleave',event=>{if(!event.relatedTarget)document.body.classList.remove('dragging');});document.addEventListener('drop',event=>{event.preventDefault();document.body.classList.remove('dragging');for(const file of event.dataTransfer.files)upload(file);});
+document.addEventListener('dragover',event=>{
+    if(!event.dataTransfer?.types.includes('Files'))return;
+    event.preventDefault();document.body.classList.add('dragging');
+});
+document.addEventListener('dragleave',event=>{if(!event.relatedTarget)document.body.classList.remove('dragging');});
+document.addEventListener('drop',event=>{
+    document.body.classList.remove('dragging');
+    if(!event.dataTransfer?.files.length)return;
+    event.preventDefault();
+    for(const file of event.dataTransfer.files)upload(file);
+});
 function newConversation(profile){
     const chosen=profile===undefined?state.profiles.find(p=>p.id===state.profileId):profile;
     const provider=profile?.model

@@ -106,6 +106,88 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public void CompletionTime_PersistsThroughEditsAndResetsWhenRecompleted()
+        {
+            var id = _svc.CreateTask("Completion", "project", "owner").TaskId;
+            Assert.Null(_svc.GetTask(id).CompletedAt);
+            Assert.True(_svc.UpdateTaskStatus(id, "done").Success);
+
+            var firstCompletion = Assert.IsType<DateTime>(_svc.GetTask(id).CompletedAt);
+            Assert.Equal(DateTimeKind.Utc, firstCompletion.Kind);
+            Assert.Equal(firstCompletion, _db.GetTask(id).CompletedAt);
+            Assert.True(_svc.UpdateTask(id, "Edited after completion", "project").Success);
+            Assert.True(_svc.UpdateTaskStatus(id, "done").Success);
+            Assert.Equal(firstCompletion, _svc.GetTask(id).CompletedAt);
+            Assert.Equal(firstCompletion, _db.GetTask(id).CompletedAt);
+
+            Assert.True(_svc.UpdateTaskStatus(id, "todo").Success);
+            Assert.Null(_svc.GetTask(id).CompletedAt);
+            Assert.Null(_db.GetTask(id).CompletedAt);
+            Assert.True(_svc.UpdateTaskStatus(id, "done").Success);
+            Assert.True(_svc.GetTask(id).CompletedAt > firstCompletion);
+            Assert.Equal(_svc.GetTask(id).CompletedAt, _db.GetTask(id).CompletedAt);
+        }
+
+        [Fact]
+        public void CompletionTime_MigrationUsesLatestRecordedTransition()
+        {
+            var recorded = new DateTime(2026, 11, 15, 12, 0, 0, DateTimeKind.Utc);
+            var known = _svc.CreateTask("Known", null, "owner", status: "done").TaskId;
+            var unknown = _svc.CreateTask("Unknown", null, "owner", status: "done").TaskId;
+            var quick = _svc.CreateQuickTask("Quick", "owner").TaskId;
+
+            foreach (var when in new[] { recorded.AddDays(-1), recorded })
+                _db.SaveTaskSummary(new TaskSummary { TaskId = known, SummaryAt = when,
+                    TriggeredBy = "status_change", PreviousStatus = "in_progress", NewStatus = "done" });
+
+            using (var connection = MultiterminalDb.Open())
+            using (var command = new SQLiteCommand(@"
+                ALTER TABLE tasks DROP COLUMN completed_at;
+                DELETE FROM schema_migrations WHERE name = 'MigrateAddTaskCompletionTime';", connection))
+                command.ExecuteNonQuery();
+
+            using var migrated = new TaskDatabase();
+            Assert.Equal(recorded, migrated.GetTask(known).CompletedAt);
+            Assert.Null(migrated.GetTask(unknown).CompletedAt);
+            Assert.Equal(_svc.GetTask(quick).CreatedAt, migrated.GetTask(quick).CompletedAt);
+        }
+
+        [Theory]
+        [InlineData(true, "done")]
+        [InlineData(false, "todo")]
+        public void FinishedConversation_SettlesOnlyItsScopedCards(bool completed, string checkedCardStatus)
+        {
+            string Claim(string title, string scope, string owner)
+            {
+                var id = _svc.CreateTask(title, "Description", owner, projectId: scope).TaskId;
+                Assert.True(_svc.ClaimTask(id, owner, expectedProjectId: scope).Success);
+                return id;
+            }
+
+            var checkedCard = Claim("Checked", "scope", "worker");
+            var pendingCard = Claim("Pending", "scope", "worker");
+            var emptyCard = Claim("No checklist", "scope", "worker");
+            var otherOwner = Claim("Other owner", "scope", "other");
+            var otherProject = Claim("Other project", "elsewhere", "worker");
+            const string pending = "[{\"item\":\"Verify\",\"done\":false}]";
+            Assert.True(_svc.UpdateTaskImplementationChecklist(checkedCard, "[{\"item\":\"Verify\",\"done\":true}]").Success);
+            Assert.True(_svc.UpdateTaskImplementationChecklist(pendingCard, pending).Success);
+            Assert.True(_svc.UpdateTaskContinuation(pendingCard, "Resume at verification", "worker").Success);
+
+            Assert.Empty(_svc.SettleConversationTasks("scope", "worker", completed));
+            Assert.Equal(checkedCardStatus, _db.GetTask(checkedCard).Status);
+            var returned = _db.GetTask(pendingCard);
+            Assert.Equal("todo", returned.Status);
+            Assert.Null(returned.Assignee);
+            Assert.Equal(pending, returned.ImplementationChecklistJson);
+            Assert.Equal("Resume at verification", returned.ContinuationNotes);
+            Assert.Equal("todo", _db.GetTask(emptyCard).Status);
+            Assert.Equal("in_progress", _db.GetTask(otherOwner).Status);
+            Assert.Equal("in_progress", _db.GetTask(otherProject).Status);
+            Assert.Empty(_svc.SettleConversationTasks("scope", "worker", completed));
+        }
+
+        [Fact]
         public void Completion_RejectsOutstandingImplementationChecklist()
         {
             var id = _svc.CreateTask("Completion", "project", "owner").TaskId;
@@ -798,7 +880,7 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
-        public void ConversationExecution_RejectsOtherOwnerCompletionAndScopeChange()
+        public void ConversationExecution_RejectsOtherOwnerAndScopeChange()
         {
             var id = _svc.CreateTask("execute", "bounded work", "owner", projectId: "scope").TaskId;
             Assert.True(_svc.ClaimTask(id, "other", expectedProjectId: "scope").Success);
@@ -809,7 +891,49 @@ namespace MultiTerminal.Tests
                 id, "other", "foreign", _svc.GetTask, () => throw new InvalidOperationException("Must not claim foreign work.")));
             Assert.True(_svc.UpdateTaskStatus(id, "done").Success);
             Assert.Throws<InvalidOperationException>(() => ConversationDocument.EnsureTaskReadyForExecution(
-                id, "other", "scope", _svc.GetTask, () => throw new InvalidOperationException("Must not reclaim completed work.")));
+                id, "worker", "scope", _svc.GetTask, () => throw new InvalidOperationException("Must not claim another owner's card."),
+                allowCompleted: true, reopen: _ => throw new Xunit.Sdk.XunitException("Must not reopen another owner's card.")));
+            Assert.Equal("done", _db.GetTask(id).Status);
+        }
+
+        [Fact]
+        public void ConversationFollowUp_ReopensOwnedCardWithFreshVerification()
+        {
+            const string completedChecklist = "[{\"item\":\"Original verification\",\"done\":true}]";
+            var id = _svc.CreateTask("Follow-up", "work", "owner", projectId: "scope").TaskId;
+            Assert.True(_svc.ClaimTask(id, "worker", expectedProjectId: "scope").Success);
+            Assert.True(_svc.UpdateTaskImplementationChecklist(id, completedChecklist).Success);
+            Assert.True(_svc.UpdateTaskSummaryFields(id, "Original work", "Original checks", "worker").Success);
+            Assert.True(_svc.UpdateTaskStatus(id, "done").Success);
+            Assert.True(_svc.SetAutoStatus(id, true).Success);
+            var completedTask = _svc.GetTask(id);
+            Assert.True(completedTask.AutoStatus);
+
+            ClaimTaskResult NoClaim() => throw new Xunit.Sdk.XunitException("Follow-up should reuse the existing owner.");
+            SetTaskActiveResult Reopen(KanbanTask task) => _svc.SetTaskActive(task.Id, "worker", "scope", "worker", task.UpdatedAt, reopenCompleted: true);
+
+            ConversationDocument.EnsureTaskReadyForExecution(id, "worker", "scope", _svc.GetTask, NoClaim, allowCompleted: true);
+            Assert.Equal("done", _db.GetTask(id).Status);
+            Assert.False(_svc.SetTaskActive(id, "worker", "elsewhere", "worker", completedTask.UpdatedAt, reopenCompleted: true).Success);
+            Assert.False(_svc.SetTaskActive(id, "worker", "scope", "worker", completedTask.UpdatedAt.AddMinutes(-1), reopenCompleted: true).Success);
+            Assert.Equal(completedTask.CompletedAt, _db.GetTask(id).CompletedAt);
+
+            ConversationDocument.EnsureTaskReadyForExecution(id, "worker", "scope", _svc.GetTask, NoClaim, true, Reopen);
+            var reopened = _db.GetTask(id);
+            Assert.Equal("in_progress", reopened.Status);
+            Assert.Equal("active", reopened.SubStatus);
+            Assert.Equal("worker", reopened.Assignee);
+            Assert.Null(reopened.CompletedAt);
+            Assert.False(reopened.AutoStatus);
+            Assert.Equal(completedChecklist, reopened.ImplementationChecklistJson);
+            Assert.Equal("Original checks", reopened.TestResults);
+
+            Assert.Empty(_svc.SettleConversationTasks("scope", "worker", completed: true, reopenedTaskId: id));
+            Assert.Equal("todo", _db.GetTask(id).Status);
+
+            Assert.True(_svc.ClaimTask(id, "worker", expectedProjectId: "scope").Success);
+            Assert.True(_svc.UpdateTaskStatus(id, "done").Success);
+            Assert.True(_db.GetTask(id).CompletedAt > completedTask.CompletedAt);
         }
 
         [Fact]

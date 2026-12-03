@@ -1143,7 +1143,7 @@ namespace MultiTerminal.TasksPanel
             if (!string.IsNullOrEmpty(_selectedProjectId) && tasks != null)
             {
                 var beforeCount = tasks.Count;
-                tasks = tasks.Where(t => t.ProjectId == _selectedProjectId).ToList();
+                tasks = tasks.Where(t => string.Equals(t.ProjectId, _selectedProjectId, StringComparison.OrdinalIgnoreCase)).ToList();
                 DebugLog($"SendTasksToWebView: project filter applied, {beforeCount} -> {tasks.Count} tasks");
             }
 
@@ -1167,6 +1167,7 @@ namespace MultiTerminal.TasksPanel
                     createdBy = t.CreatedBy,
                     createdAt = t.CreatedAt.ToString("yyyy-MM-dd HH:mm:ss"),
                     updatedAt = t.UpdatedAt.ToString("O"),
+                    completedAt = t.CompletedAt?.ToString("O"),
                     projectId = t.ProjectId,
                     Priority = t.Priority ?? "normal",
                     Helpers = t.Helpers,

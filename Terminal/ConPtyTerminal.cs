@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -10,6 +10,8 @@ using MultiTerminal.Services;
 
 namespace MultiTerminal.Terminal
 {
+    public sealed record NativeTerminalLaunch(string Executable, IReadOnlyList<string> Arguments);
+
     /// <summary>
     /// Manages a Windows Pseudo Console (ConPTY) for true terminal emulation.
     /// Requires Windows 10 version 1809 or later.
@@ -93,7 +95,7 @@ namespace MultiTerminal.Terminal
         /// <param name="gatewayProfile">MCP Gateway profile name (sets MCP_GATEWAY_PROFILE env var)</param>
         /// <param name="taskWorktreePath">Per-task worktree path resolved from the active task (sets MULTITERMINAL_TASK_WORKTREE env var). Empty when no task worktree is in play.</param>
         /// <param name="launchNonce">Per-launch proof-of-origin nonce (sets MULTITERMINAL_LAUNCH_NONCE env var). The child echoes it back through register_terminal so the broker/MainForm can verify a placeholder adoption comes from the terminal MT actually launched, not a foreign process that leaked the docId (task fd3437e6).</param>
-        public void Start(int cols, int rows, string shellPath = null, string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null)
+        public void Start(int cols, int rows, string shellPath = null, string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, IReadOnlyDictionary<string, string> launchEnvironment = null, NativeTerminalLaunch nativeLaunch = null)
         {
             if (_isRunning)
                 throw new InvalidOperationException("Terminal is already running");
@@ -125,7 +127,7 @@ namespace MultiTerminal.Terminal
                 CreatePseudoConsole(cols, rows);
 
                 // Start the shell process
-                StartProcess(shellPath, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce);
+                StartProcess(shellPath, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce, launchEnvironment, nativeLaunch);
 
                 // Close the pipe ends that belong to the pseudo console.
                 // CreatePseudoConsole() duplicates these handles internally, so our
@@ -302,7 +304,37 @@ namespace MultiTerminal.Terminal
                     @"(\$env:MULTITERMINAL_LAUNCH_NONCE = ')[^']*(')",
                     "$1***REDACTED***$2");
 
-        private void StartProcess(string shellPath, string workingDirectory, string docId, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null)
+        // The native Codex client receives its bearer in a private child environment rather than in shell text or logs.
+        private static IntPtr CreateLaunchEnvironment(IReadOnlyDictionary<string, string> overrides, out int length)
+        {
+            length = 0;
+            if (overrides == null || overrides.Count == 0) return IntPtr.Zero;
+            var environment = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+                environment[(string)entry.Key] = (string)entry.Value;
+            foreach (var entry in overrides) environment[entry.Key] = entry.Value;
+            var pairs = new List<string>(environment.Count);
+            foreach (var entry in environment) pairs.Add(entry.Key + "=" + entry.Value);
+            string block = string.Join('\0', pairs) + "\0";
+            length = block.Length;
+            return Marshal.StringToHGlobalUni(block);
+        }
+
+        // Win32 uses one command line. Double backslashes only before quotes and the closing delimiter.
+        private static string QuoteNativeArgument(string argument)
+        {
+            var quoted = new StringBuilder("\"");
+            int escapes = 0;
+            foreach (char character in argument)
+            {
+                if (character == '\\') { escapes++; continue; }
+                quoted.Append('\\', character == '"' ? escapes * 2 + 1 : escapes).Append(character);
+                escapes = 0;
+            }
+            return quoted.Append('\\', escapes * 2).Append('"').ToString();
+        }
+
+        private void StartProcess(string shellPath, string workingDirectory, string docId, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, IReadOnlyDictionary<string, string> launchEnvironment = null, NativeTerminalLaunch nativeLaunch = null)
         {
             if (autoRunCommand != null && autoRunCommand.IndexOf("--danger", StringComparison.OrdinalIgnoreCase) >= 0)
                 throw new NotSupportedException("Permission-bypass launches are disabled in this edition.");
@@ -521,28 +553,40 @@ namespace MultiTerminal.Terminal
             // raw value would let any agent recover a LIVE nonce and replay the placeholder adoption
             // this ticket exists to block (codex-security-auditor A01/CWE-200). Redact ONLY the nonce
             // assignment before logging; the real value still goes to CreateProcess unchanged.
+            if (nativeLaunch != null)
+            {
+                var command = new StringBuilder(QuoteNativeArgument(nativeLaunch.Executable));
+                foreach (string argument in nativeLaunch.Arguments) command.Append(' ').Append(QuoteNativeArgument(argument));
+                commandLine = command.ToString();
+            }
             string loggedCommandLine = RedactLaunchNonceForLog(commandLine);
             DebugLogService?.Trace("ConPtyTerminal", $"Final command line:");
             DebugLogService?.Trace("ConPtyTerminal", $"{loggedCommandLine}");
 
             // Create process
             DebugLogService?.Trace("ConPtyTerminal", $"Calling CreateProcess...");
-            if (!NativeMethods.CreateProcess(
-                null,
-                commandLine,
-                IntPtr.Zero,
-                IntPtr.Zero,
-                false,
-                NativeMethods.EXTENDED_STARTUPINFO_PRESENT,
-                IntPtr.Zero,
-                null, // lpCurrentDirectory: NULL => inherit host cwd. The shell `cd`'s into
-                      // the project folder (cdPrefix above) so the session is NOT launched
-                      // with a native cwd override (ExitWorktree-compatibility experiment).
-                ref startupInfo,
-                out var processInfo))
+            var environment = CreateLaunchEnvironment(launchEnvironment, out int environmentLength);
+            NativeMethods.PROCESS_INFORMATION processInfo;
+            try
             {
-                DebugLogService?.Error("ConPtyTerminal", $"CreateProcess FAILED: {Marshal.GetLastWin32Error()}");
-                throw new InvalidOperationException("Failed to create process: " + Marshal.GetLastWin32Error());
+                uint flags = NativeMethods.EXTENDED_STARTUPINFO_PRESENT;
+                if (environment != IntPtr.Zero) flags |= NativeMethods.CREATE_UNICODE_ENVIRONMENT;
+                // The shell changes to the project folder, so the child inherits the native working directory.
+                if (!NativeMethods.CreateProcess(nativeLaunch?.Executable, commandLine, IntPtr.Zero, IntPtr.Zero, false, flags,
+                    environment, nativeLaunch == null ? null : workingDirectory, ref startupInfo, out processInfo))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    DebugLogService?.Error("ConPtyTerminal", $"CreateProcess FAILED: {error}");
+                    throw new InvalidOperationException("Failed to create process: " + error);
+                }
+            }
+            finally
+            {
+                if (environment != IntPtr.Zero)
+                {
+                    Marshal.Copy(new char[environmentLength], 0, environment, environmentLength);
+                    Marshal.FreeHGlobal(environment);
+                }
             }
 
             DebugLogService?.Trace("ConPtyTerminal", $"CreateProcess succeeded!");

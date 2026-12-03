@@ -2,6 +2,19 @@
 
 This changelog records changes in the maintained Codex Edition of [John Hickey's MultiTerminal](https://github.com/ClarionLive/multiterminal). The Codex Edition source is available on this fork. The upstream reference for this integration is [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1), commit [`70549b8`](https://github.com/ClarionLive/multiterminal/commit/70549b896b91d11a0f79f094c310b911ca953651). See the [README](README.md) for an overview.
 
+## December 2, 2026
+
+### Conversations and attachments
+
+- Added a slash-command picker, native Codex goal controls, and a conversation status command. Goals stay linked to their Task Board card while active. Use `/commands` to open the native Codex command menu for the same thread.
+- Added file attachments through the file picker, paste, and drag-and-drop. Supported images show a preview. Other files retain their display name and are passed to the agent as local attachment paths.
+
+### Task Board and profiles
+
+- Added date, project, and manual ordering. Done cards sort by completion date, other cards sort by creation date, and project groups can collapse.
+- Added task settlement after the lead and helpers finish. Fully checked cards can move to Done, while unfinished cards return to To Do with their notes and checklist. A follow-up in the owning conversation reopens the same completed card and preserves its history.
+- Updated the managed lead instructions to track ownership, verification, and follow-up on the linked card.
+
 ## Codex Edition source publication
 
 ### December 1, 2026

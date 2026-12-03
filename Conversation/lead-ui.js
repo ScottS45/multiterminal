@@ -19,10 +19,11 @@ const leadUi=(()=>{
         $('leadStateText').textContent=lastStatus.stopping?'Stopping - waiting for confirmation':needs?'Your input is needed - '+waiting.size+' pending request'+(waiting.size===1?'':'s'):(lastStatus.text||'Ready');
         $('leadRequestOpen').hidden=!needs;$('status').hidden=needs;$('status').textContent=!state.working&&state.messages.size>0&&(lastStatus.text==='Ready'||!lastStatus.text)?'Your turn':lastStatus.text||'Ready';$('status').classList.toggle('yourTurn',!needs&&!state.working&&state.messages.size>0);
         const blockingQuestion=questionUi.hasBlocking();
-        $('send').hidden=false;$('send').textContent=state.leadWorking?'Steer':'Send';$('send').disabled=blockingQuestion||!!lastStatus.stopping||!!state.steerPending||(!!state.leadWorking&&!state.canSteer);
+        const localCommand=conversationCommands.isLocal($('prompt').value);
+        $('send').hidden=false;$('send').textContent=state.leadWorking&&!localCommand?'Steer':'Send';$('send').disabled=!localCommand&&(blockingQuestion||!!lastStatus.stopping||!!state.steerPending||(!!state.leadWorking&&!state.canSteer));
         $('send').title=state.leadWorking?'Redirect the active Codex turn':'Send a new message';$('stop').hidden=!state.working;$('stop').disabled=!!lastStatus.stopping;$('stop').textContent=lastStatus.stopping?'Stopping...':'Stop';
         $('model').disabled=state.working;$('effort').disabled=state.working;
-        $('prompt').placeholder=blockingQuestion?'Use Questions to answer Codex. Your message draft will stay here.':needs?'Respond to the pending request, or add a message...':state.leadWorking?'Add guidance to steer the lead...':'Ask for a change, investigate an issue, or paste an image...';
+        $('prompt').placeholder=blockingQuestion?'Use Questions to answer Codex. Your message draft will stay here.':needs?'Respond to the pending request, or add a message...':state.leadWorking?'Add guidance to steer the lead...':'Ask for a change, investigate an issue, or attach a file...';
     }
     function approval(data){waiting.set(data.id,data);renderState();}
     function resolved(id){if(id)waiting.delete(id);else waiting.clear();renderState();}

@@ -46,6 +46,7 @@
         .header-left {
             display: flex;
             align-items: center;
+            flex-wrap: wrap;
             gap: 12px;
         }
 
@@ -378,6 +379,46 @@
         }
 
         .column-tasks[hidden] { display: none; }
+
+        .task-sort {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 11px;
+            white-space: nowrap;
+        }
+
+        .task-sort select {
+            color: var(--text-color);
+            background: var(--bubble-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            padding: 4px;
+            font: inherit;
+        }
+
+        .task-project-group > summary {
+            padding: 5px 4px;
+            color: var(--text-color);
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            overflow-wrap: anywhere;
+        }
+
+        .task-project-cards {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding-top: 3px;
+        }
+
+        .task-project-label {
+            color: var(--text-color);
+            font-size: 11px;
+            margin: 3px 0 0;
+            overflow-wrap: anywhere;
+        }
 
         .task-card {
             background-color: var(--bubble-bg);
@@ -1188,6 +1229,14 @@
                 </button>
                 <div class="project-selector-dropdown" id="terminalDropdown"></div>
             </div>
+            <label class="task-sort" title="Date uses completion time for Done and creation time for other tasks.">
+                Sort by
+                <select id="taskSortMode">
+                    <option value="project">Project</option>
+                    <option value="date">Date</option>
+                    <option value="manual">Manual</option>
+                </select>
+            </label>
             <div class="search-container">
                 <input type="text" class="search-input" id="taskSearchInput" placeholder="Search tasks..." oninput="handleSearchInput()">
                 <button class="search-clear" id="searchClearBtn" onclick="clearSearch()" title="Clear search">&#x2715;</button>
@@ -1325,6 +1374,8 @@
         const TERMINAL_STORAGE_KEY = 'kanban-selected-terminal';
         const VISIBILITY_STORAGE_KEY = 'kanban-column-visibility';
         const COLLAPSE_STORAGE_KEY = 'kanban-column-collapse';
+        const SORT_STORAGE_KEY = 'kanban-task-sort';
+        const PROJECT_COLLAPSE_KEY = 'kanban-project-collapse';
         const columnNames = {
             'suggestion': 'Suggestions',
             'todo': 'To Do',
@@ -1333,6 +1384,17 @@
         };
         let columnVisibility = loadColumnVisibility();
         const collapsedColumns = loadCollapsedColumns();
+        const storedProjectGroups = readViewPreference(PROJECT_COLLAPSE_KEY, []);
+        const collapsedProjects = new Set(Array.isArray(storedProjectGroups) ? storedProjectGroups : []);
+        const taskSortSelector = document.getElementById('taskSortMode');
+        let taskSortMode = readViewPreference(SORT_STORAGE_KEY, 'project');
+        taskSortSelector.value = taskSortMode;
+        if (!taskSortSelector.value) taskSortSelector.value = taskSortMode = 'project';
+        taskSortSelector.addEventListener('change', () => {
+            taskSortMode = taskSortSelector.value;
+            saveViewPreference(SORT_STORAGE_KEY, taskSortMode);
+            renderAllTasks();
+        });
 
         // DOM elements
         const suggestionTasks = document.getElementById('suggestionTasks');
@@ -1513,43 +1575,84 @@
                 filteredTasks = filteredTasks.filter(t => t.assignee === selectedTerminalName);
             }
 
-            // Sort by manual sort_order ascending; null sort_order rows sort
-            // last (matches LoadAllTasks NULLS LAST). Secondary sort by createdAt
-            // for deterministic order when sort_order ties.
-            const bySortOrder = (a, b) => {
-                const av = (a.sortOrder == null) ? Number.POSITIVE_INFINITY : a.sortOrder;
-                const bv = (b.sortOrder == null) ? Number.POSITIVE_INFINITY : b.sortOrder;
-                if (av !== bv) return av - bv;
-                return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
-            };
-            const suggestions = filteredTasks.filter(t => t.status === 'suggestion').sort(bySortOrder);
-            const todo = filteredTasks.filter(t => t.status === 'todo').sort(bySortOrder);
-            const inProgress = filteredTasks.filter(t => t.status === 'in_progress').sort(bySortOrder);
-            const done = filteredTasks.filter(t => t.status === 'done').sort(bySortOrder);
-
-            console.log('[TasksPanel JS] renderAllTasks columns:',
-                'suggestion=' + suggestions.length, 'todo=' + todo.length,
-                'in_progress=' + inProgress.length, 'done=' + done.length);
-
-            suggestionCount.textContent = suggestions.length;
-            todoCount.textContent = todo.length;
-            inProgressCount.textContent = inProgress.length;
-            doneCount.textContent = done.length;
-
-            renderTaskColumn(suggestionTasks, suggestions, 'suggestion');
-            renderTaskColumn(todoTasks, todo, 'todo');
-            renderTaskColumn(inProgressTasks, inProgress, 'in_progress');
-            renderTaskColumn(doneTasks, done, 'done');
+            const projectNames = new Map(projects.map(project => [project.id.toLowerCase(), project.name]));
+            for (const [status, container, count] of [
+                ['suggestion', suggestionTasks, suggestionCount], ['todo', todoTasks, todoCount],
+                ['in_progress', inProgressTasks, inProgressCount], ['done', doneTasks, doneCount]
+            ]) {
+                const columnTasks = filteredTasks.filter(task => task.status === status);
+                count.textContent = columnTasks.length;
+                renderTaskColumn(container, columnTasks, status, projectNames);
+            }
         }
 
-        function renderTaskColumn(container, columnTasks, status) {
+        function compareManualOrder(a, b) {
+            const first = a.sortOrder ?? Number.POSITIVE_INFINITY;
+            const second = b.sortOrder ?? Number.POSITIVE_INFINITY;
+            if (first !== second) return first - second;
+            return (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id);
+        }
+
+        function renderProjectGroups(columnTasks, status, projectNames) {
+            const groups = new Map();
+            for (const task of columnTasks) {
+                const projectId = (task.projectId || '').toLowerCase();
+                if (!groups.has(projectId)) {
+                    const name = projectId ? (projectNames.get(projectId) || `Project ${projectId}`) : 'No project';
+                    groups.set(projectId, { projectId, name, tasks: [] });
+                }
+                groups.get(projectId).tasks.push(task);
+            }
+
+            const orderedGroups = [...groups.values()].sort((a, b) =>
+                Number(!a.projectId) - Number(!b.projectId) ||
+                a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) ||
+                a.projectId.localeCompare(b.projectId));
+            return orderedGroups.map(group => {
+                const key = encodeURIComponent(JSON.stringify([status, group.projectId]));
+                // Show search matches even when their project was previously collapsed.
+                const open = searchQuery.trim() || !collapsedProjects.has(key);
+                return `<details class="task-project-group" data-project-group="${key}"${open ? ' open' : ''}>
+                    <summary>${escapeHtml(group.name)} (${group.tasks.length})</summary>
+                    <div class="task-project-cards">${group.tasks.map(task => renderTaskCard(task, status)).join('')}</div>
+                </details>`;
+            }).join('');
+        }
+
+        function renderTaskColumn(container, columnTasks, status, projectNames) {
             if (columnTasks.length === 0) {
                 container.innerHTML = '<div class="column-empty">No tasks</div>';
                 return;
             }
 
-            container.innerHTML = columnTasks.map(task => renderTaskCard(task, status)).join('');
+            const dateField = status === 'done' ? 'completedAt' : 'createdAt';
+            const byDate = (a, b) => (b[dateField] || '').localeCompare(a[dateField] || '') || a.id.localeCompare(b.id);
+            columnTasks.sort(taskSortMode === 'manual' && status !== 'done' ? compareManualOrder : byDate);
+            if (taskSortMode === 'project') {
+                container.innerHTML = renderProjectGroups(columnTasks, status, projectNames);
+                return;
+            }
+            container.innerHTML = columnTasks.map(task => {
+                const projectId = (task.projectId || '').toLowerCase();
+                const label = taskSortMode === 'date' && !selectedProjectId
+                    ? projectNames.get(projectId) || (projectId ? `Project ${projectId}` : 'No project') : '';
+                return renderTaskCard(task, status, label);
+            }).join('');
         }
+
+        document.addEventListener('click', event => {
+            const summary = event.target.closest('.task-project-group > summary');
+            if (!summary) return;
+            const group = summary.parentElement;
+            const key = group.dataset.projectGroup;
+            // Save changes made through a project heading, including activation by keyboard.
+            event.preventDefault();
+            group.open = !group.open;
+            if (searchQuery.trim()) return;
+            if (group.open) collapsedProjects.delete(key);
+            else collapsedProjects.add(key);
+            saveViewPreference(PROJECT_COLLAPSE_KEY, [...collapsedProjects]);
+        });
 
         // Use native task lookup and project path validation for every proposal opened from a card.
         document.addEventListener('click', event => {
@@ -1559,7 +1662,7 @@
             sendToHost({type:'open_task_artifact',taskId:link.closest('.task-card').dataset.taskId,target:link.dataset.taskProposal});
         });
 
-        function renderTaskCard(task, status) {
+        function renderTaskCard(task, status, projectLabel = '') {
             const assigneeColor = task.assignee ? getTerminalColor(task.assignee) : '#808080';
             const statusClass = status === 'in_progress' ? 'in-progress' : status;
             const priority = task.Priority || 'normal';
@@ -1610,6 +1713,7 @@
                             ${reviewIcon}
                         </div>
                         <div class="task-title" onclick="event.stopPropagation(); openLifecycleBoard('${task.id}')" title="Open lifecycle board (id: ${escapeHtml(task.id || '')})"><span class="task-id">[${escapeHtml((task.id || '').substring(0, 8))}]</span>${escapeHtml(task.title)}${priorityBadge}</div>
+                        ${projectLabel ? `<div class="task-project-label">${escapeHtml(projectLabel)}</div>` : ''}
                     </div>
                     ${task.Helpers && task.Helpers.length > 0 ? `
                         <div class="task-helpers">
@@ -2105,6 +2209,16 @@
             });
         }
 
+        function readViewPreference(key, fallback) {
+            try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+            catch (error) { return fallback; }
+        }
+
+        function saveViewPreference(key, value) {
+            try { localStorage.setItem(key, JSON.stringify(value)); }
+            catch (error) { console.error('Failed to save task view preference:', error); }
+        }
+
         function loadCollapsedColumns() {
             try {
                 const stored = JSON.parse(localStorage.getItem(COLLAPSE_STORAGE_KEY));
@@ -2220,6 +2334,7 @@
 
             renderProjectDropdown();
             updateSelectedProjectDisplay();
+            renderAllTasks();
         }
 
         function renderProjectDropdown() {
@@ -2524,8 +2639,10 @@
                 _dragOverTraced = true;
                 console.log('[TasksPanel drag] first dragover targetTag=' + event.target.tagName + ' inColumn=' + !!column + ' draggedTaskId=' + draggedTaskId);
             }
-            if (column && draggedTaskId) {
+            if (taskSortMode === 'manual' && column && column !== doneTasks && draggedTaskId) {
                 positionInsertionLine(column, event.clientY, draggedTaskId);
+            } else {
+                clearInsertionLine();
             }
         }
 
@@ -2596,16 +2713,24 @@
             const task = tasks.find(t => t.id === draggedTaskId);
             if (!task) return;
 
+            // Done has automatic ordering, so a drop there changes only status.
+            if (newStatus === 'done') {
+                if (task.status !== 'done') completeTask(task.id);
+                return;
+            }
+
+            // Sorted views can move a card between statuses without changing its manual position.
+            if (taskSortMode !== 'manual') {
+                if (task.status !== newStatus) sendToHost({ type: 'update_task', taskId: task.id, status: newStatus });
+                return;
+            }
+
             // Build the sibling list (target column, sorted, excluding the
             // dragged task) so the broker's gap-collapse guard sees the same
             // view of the column the user does.
             const siblings = tasks
                 .filter(t => t.status === newStatus && t.id !== draggedTaskId)
-                .sort((a, b) => {
-                    const av = (a.sortOrder == null) ? Number.POSITIVE_INFINITY : a.sortOrder;
-                    const bv = (b.sortOrder == null) ? Number.POSITIVE_INFINITY : b.sortOrder;
-                    return av - bv;
-                });
+                .sort(compareManualOrder);
 
             const insertIndex = computeInsertionIndex(column, event.clientY, draggedTaskId);
             const newSortOrder = computeMidpointSortOrder(siblings, insertIndex);

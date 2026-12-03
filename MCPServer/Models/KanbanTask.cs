@@ -52,6 +52,11 @@ namespace MultiTerminal.MCPServer.Models
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 
         /// <summary>
+        /// When the task entered its current Done state, if recorded.
+        /// </summary>
+        public DateTime? CompletedAt { get; set; }
+
+        /// <summary>
         /// Project ID this task belongs to (null if not associated with a project).
         /// </summary>
         public string ProjectId { get; set; }

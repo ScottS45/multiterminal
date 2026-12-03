@@ -57,8 +57,12 @@ namespace MultiTerminal.Conversation
             foreach (var pair in identity) start.Environment[pair.Key] = pair.Value;
             _process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Claude Code.");
             var content = new List<object>();
-            foreach (var image in attachments)
-                content.Add(new { type = "image", source = new { type = "base64", media_type = image.Mime, data = Convert.ToBase64String(File.ReadAllBytes(image.Path)) } });
+            foreach (var attachment in attachments)
+            {
+                if (attachment.IsInlineImage)
+                    content.Add(new { type = "image", source = new { type = "base64", media_type = attachment.Mime, data = Convert.ToBase64String(File.ReadAllBytes(attachment.Path)) } });
+                else content.Add(new { type = "text", text = attachment.LocalFileReference() });
+            }
             if (!string.IsNullOrWhiteSpace(text)) content.Add(new { type = "text", text });
             await _process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { type = "user", message = new { role = "user", content } }));
             _process.StandardInput.Close();

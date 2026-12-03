@@ -102,6 +102,8 @@ public class ConversationRestoreSelectionTests
         Assert.Equal("Morgan", ConversationDocument.ResolveRegistrationIdentity(session, new[] { task }));
         task.Status = "done";
         Assert.Equal(session.RegistrationName, ConversationDocument.ResolveRegistrationIdentity(session, new[] { task }));
+        session.TaskId = task.Id;
+        Assert.Equal("Morgan", ConversationDocument.ResolveRegistrationIdentity(session, new[] { task }));
     }
 
     [Fact]

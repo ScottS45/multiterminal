@@ -3977,6 +3977,12 @@ namespace MultiTerminal.MCPServer.Services
             => _taskService.UpdateTaskStatus(taskId, status, expectedProjectId: expectedProjectId,
                 expectedAssignee: expectedAssignee, expectedUpdatedAt: expectedUpdatedAt);
 
+        public List<string> SettleConversationTasks(string projectId, string identity, bool completed, string reopenedTaskId = null)
+            => _taskService.SettleConversationTasks(projectId, identity, completed, reopenedTaskId);
+
+        internal SetTaskActiveResult ReopenConversationTask(string taskId, string identity, string projectId, DateTime revision)
+            => _taskService.SetTaskActive(taskId, identity, projectId, identity, revision, reopenCompleted: true);
+
         /// <summary>
         /// Move a task to a new position in the kanban. Handles both same-column
         /// reorder and cross-column move (status change) atomically: if newStatus

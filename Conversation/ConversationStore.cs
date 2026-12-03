@@ -13,6 +13,11 @@ namespace MultiTerminal.Conversation
         public string Name { get; set; }
         public string Path { get; set; }
         public string Mime { get; set; }
+
+        internal bool IsInlineImage => Mime is "image/png" or "image/jpeg" or "image/gif" or "image/webp";
+
+        internal string LocalFileReference() => "Local file attachment (name and path): " +
+            JsonSerializer.Serialize(new { name = Name, path = Path });
     }
 
     public sealed class ConversationMessage
@@ -60,6 +65,7 @@ namespace MultiTerminal.Conversation
         public string ThreadId { get; set; }
         public string RegisteredIdentity { get; set; }
         public string TaskId { get; set; }
+        public bool FollowUpNeedsSignOff { get; set; }
         public bool AutoCheckpoint { get; set; } = true;
         public AssignmentBudget Budget { get; set; }
         public string Title { get; set; } = "New conversation";
@@ -87,12 +93,14 @@ namespace MultiTerminal.Conversation
         private readonly ConversationHistoryService _history;
         public string Root { get; }
         public string AttachmentRoot { get; }
+        private string FileAttachmentRoot { get; }
 
         public ConversationStore(string root = null, TaskDatabase historyDatabase = null)
         {
             if (historyDatabase != null) _history = new ConversationHistoryService(historyDatabase);
             Root = root ?? System.IO.Path.Combine(CodexEdition.LocalRoot, "Conversations");
             AttachmentRoot = System.IO.Path.Combine(Root, "attachments");
+            FileAttachmentRoot = System.IO.Path.Combine(Root, "files");
             Directory.CreateDirectory(AttachmentRoot);
         }
 
@@ -187,26 +195,21 @@ namespace MultiTerminal.Conversation
 
         public ConversationAttachment AddImage(byte[] bytes, string name)
         {
-            if (bytes == null || bytes.Length == 0 || bytes.Length > 20 * 1024 * 1024)
-                throw new InvalidOperationException("Choose an image smaller than 20 MB.");
-            string extension;
-            string mime;
-            if (bytes.Length > 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71) { extension = ".png"; mime = "image/png"; }
-            else if (bytes.Length > 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255) { extension = ".jpg"; mime = "image/jpeg"; }
-            else if (bytes.Length > 6 && bytes[0] == 71 && bytes[1] == 73 && bytes[2] == 70) { extension = ".gif"; mime = "image/gif"; }
-            else if (bytes.Length > 12 && System.Text.Encoding.ASCII.GetString(bytes, 0, 4) == "RIFF" && System.Text.Encoding.ASCII.GetString(bytes, 8, 4) == "WEBP") { extension = ".webp"; mime = "image/webp"; }
-            else throw new InvalidOperationException("Supported image formats: PNG, JPEG, GIF and WebP.");
-            var attachment = new ConversationAttachment { Name = System.IO.Path.GetFileName(name ?? "Pasted image"), Mime = mime };
-            attachment.Path = System.IO.Path.Combine(AttachmentRoot, attachment.Id + extension);
-            File.WriteAllBytes(attachment.Path, bytes);
-            return attachment;
+            using var upload = BeginAttachment(name);
+            upload.Stream.Write(bytes);
+            return upload.Complete();
         }
+
+        internal ConversationAttachmentUpload BeginAttachment(string name)
+            => new(AttachmentRoot, FileAttachmentRoot, name);
 
         public bool OwnsAttachment(ConversationAttachment attachment)
         {
             if (attachment?.Path == null) return false;
             string path = System.IO.Path.GetFullPath(attachment.Path);
-            return path.StartsWith(System.IO.Path.GetFullPath(AttachmentRoot) + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && File.Exists(path);
+            string folder = System.IO.Path.GetDirectoryName(path);
+            string root = attachment.IsInlineImage ? AttachmentRoot : FileAttachmentRoot;
+            return string.Equals(folder, System.IO.Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && File.Exists(path);
         }
     }
 }

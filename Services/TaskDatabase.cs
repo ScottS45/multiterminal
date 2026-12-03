@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Data.SQLite;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using MultiTerminal.MCPServer.Models;
@@ -181,6 +182,7 @@ namespace MultiTerminal.Services
             RunMigration(nameof(MigrateAddReviewNotesToTasks), MigrateAddReviewNotesToTasks);
             RunMigration(nameof(MigrateAddIsQuickTaskToTasks), MigrateAddIsQuickTaskToTasks);
             RunMigration(nameof(MigrateAddSortOrderToTasks), MigrateAddSortOrderToTasks);
+            RunMigration(nameof(MigrateAddTaskCompletionTime), MigrateAddTaskCompletionTime);
             RunMigration(nameof(MigrateAddUserInbox), MigrateAddUserInbox);
             RunMigration(nameof(MigrateAddProjectIdsToProfiles), MigrateAddProjectIdsToProfiles);
             RunMigration(nameof(MigrateAddTaskAttachments), MigrateAddTaskAttachments);
@@ -1308,6 +1310,34 @@ namespace MultiTerminal.Services
             }
         }
 
+        private void MigrateAddTaskCompletionTime()
+        {
+            using var transaction = _connection.BeginTransaction();
+            using var check = new SQLiteCommand(
+                "SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'completed_at'", _connection, transaction);
+            if (check.ExecuteScalar() == null)
+            {
+                using var alter = new SQLiteCommand(
+                    "ALTER TABLE tasks ADD COLUMN completed_at DATETIME", _connection, transaction);
+                alter.ExecuteNonQuery();
+            }
+
+            // Recover recorded transitions for legacy cards. Quick tasks start in Done.
+            // Leave other completion times unknown when there is no transition record.
+            const string backfill = @"
+                UPDATE tasks
+                SET completed_at = CASE WHEN is_quick_task = 1 THEN created_at ELSE (
+                    SELECT summary_at FROM task_summaries
+                    WHERE task_id = tasks.id AND new_status = 'done' AND previous_status <> 'done'
+                    ORDER BY summary_at DESC, id DESC LIMIT 1
+                ) END
+                WHERE status = 'done' AND completed_at IS NULL
+            ";
+            using var command = new SQLiteCommand(backfill, _connection, transaction);
+            command.ExecuteNonQuery();
+            transaction.Commit();
+        }
+
         /// <summary>
         /// Load all tasks from the database, including helpers.
         /// </summary>
@@ -1322,7 +1352,7 @@ namespace MultiTerminal.Services
             // column rather than first. Within equal sort_order (or both null), fall
             // back to created_at ASC so the order is deterministic.
             const string sql = @"
-                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, CAST(completed_at AS TEXT)
                 FROM tasks
                 ORDER BY CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END,
                          sort_order ASC,
@@ -1349,7 +1379,7 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// Helper method to read a KanbanTask from a data reader.
-        /// Expects columns: id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+        /// Expects columns: id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, completed_at
         /// </summary>
         private static KanbanTask ReadTaskFromReader(SQLiteDataReader reader)
         {
@@ -1380,8 +1410,16 @@ namespace MultiTerminal.Services
                 AutoStatus = !reader.IsDBNull(22) && reader.GetInt32(22) != 0,
                 ReviewNotes = reader.IsDBNull(23) ? null : reader.GetString(23),
                 IsQuickTask = !reader.IsDBNull(24) && reader.GetInt32(24) != 0,
-                SortOrder = reader.IsDBNull(25) ? (double?)null : reader.GetDouble(25)
+                SortOrder = reader.IsDBNull(25) ? (double?)null : reader.GetDouble(25),
+                CompletedAt = ReadTaskCompletionTime(reader, 26)
             };
+        }
+
+        private static DateTime? ReadTaskCompletionTime(SQLiteDataReader reader, int ordinal)
+        {
+            // Read the stored ISO timestamp so SQLite's DateTime reader cannot convert it to local time.
+            return reader.IsDBNull(ordinal) ? null : DateTime.Parse(reader.GetString(ordinal),
+                CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
         }
 
         /// <summary>
@@ -1394,9 +1432,11 @@ namespace MultiTerminal.Services
             // with task.SortOrder=null does NOT overwrite an existing non-null DB
             // value. UpdateSortOrder() is the single source of truth for changing
             // the rank; SaveTask round-trips it when the caller knows the value.
+            // Use the stored status to stamp each transition into Done atomically.
+            // Edits while Done preserve the original timestamp, including legacy nulls.
             const string sql = @"
-                INSERT INTO tasks (id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order)
-                VALUES (@id, @title, @description, @status, @assignee, @createdBy, @createdAt, @updatedAt, @projectId, @subStatus, @pausedAt, @flaggedStaleAt, @staleLevel, @staleNotifiedAt, @staleResponse, @priority, @checklistJson, @plan, @implementationSummary, @testResults, @implementationChecklistJson, @continuationNotes, @autoStatus, @reviewNotes, @isQuickTask, @sortOrder)
+                INSERT INTO tasks (id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, completed_at)
+                VALUES (@id, @title, @description, @status, @assignee, @createdBy, @createdAt, @updatedAt, @projectId, @subStatus, @pausedAt, @flaggedStaleAt, @staleLevel, @staleNotifiedAt, @staleResponse, @priority, @checklistJson, @plan, @implementationSummary, @testResults, @implementationChecklistJson, @continuationNotes, @autoStatus, @reviewNotes, @isQuickTask, @sortOrder, CASE WHEN @status = 'done' THEN @updatedAt END)
                 ON CONFLICT(id) DO UPDATE SET
                     title = @title,
                     description = @description,
@@ -1420,7 +1460,13 @@ namespace MultiTerminal.Services
                     review_notes = @reviewNotes,
                     is_quick_task = @isQuickTask,
                     sort_order = COALESCE(@sortOrder, sort_order),
-                    updated_at = @updatedAt
+                    updated_at = @updatedAt,
+                    completed_at = CASE
+                        WHEN @status <> 'done' THEN NULL
+                        WHEN tasks.status = 'done' THEN tasks.completed_at
+                        ELSE @updatedAt
+                    END
+                RETURNING CAST(completed_at AS TEXT)
             ";
 
             using var command = new SQLiteCommand(sql, _connection);
@@ -1451,7 +1497,11 @@ namespace MultiTerminal.Services
             command.Parameters.AddWithValue("@isQuickTask", task.IsQuickTask ? 1 : 0);
             command.Parameters.AddWithValue("@sortOrder", (object)task.SortOrder ?? DBNull.Value);
 
-            command.ExecuteNonQuery();
+            using var reader = command.ExecuteReader();
+            reader.Read();
+            var completedAt = ReadTaskCompletionTime(reader, 0);
+            reader.Close();
+            task.CompletedAt = completedAt;
         }
 
         /// <summary>
@@ -1553,7 +1603,8 @@ namespace MultiTerminal.Services
         /// caller's POST-commit, best-effort concern and are deliberately NOT in here — a worktree failure must
         /// never roll back a committed activation.</para>
         /// </summary>
-        public List<string> SetTaskActiveTransactional(string taskId, IReadOnlyList<string> siblingIdsToPause, DateTime pausedAt)
+        public List<string> SetTaskActiveTransactional(string taskId, IReadOnlyList<string> siblingIdsToPause, DateTime pausedAt,
+            string expectedStatus = "in_progress")
         {
             using var gate = LockConn();
             using var tx = _connection.BeginTransaction();
@@ -1586,20 +1637,21 @@ namespace MultiTerminal.Services
                     }
                 }
 
-                // 3) Activate the target — still requiring in_progress, so a task that went done/deleted
-                //    between the caller's validation and here fails the whole transaction.
+                // Activate only from the state validated by the caller. A follow-up also clears the prior completion time.
                 const string activateSql = @"
-                    UPDATE tasks SET sub_status = 'active', paused_at = NULL, updated_at = @now,
+                    UPDATE tasks SET status = 'in_progress', sub_status = 'active', paused_at = NULL, updated_at = @now,
+                        completed_at = NULL, auto_status = CASE WHEN @expectedStatus = 'done' THEN 0 ELSE auto_status END,
                         stale_level = 0, flagged_stale_at = NULL, stale_notified_at = NULL, stale_response = NULL
-                    WHERE id = @taskId AND status = 'in_progress'";
+                    WHERE id = @taskId AND status = @expectedStatus";
                 using (var activate = new SQLiteCommand(activateSql, _connection, tx))
                 {
                     activate.Parameters.AddWithValue("@taskId", taskId);
                     activate.Parameters.AddWithValue("@now", pausedAt);
+                    activate.Parameters.AddWithValue("@expectedStatus", expectedStatus);
                     if (activate.ExecuteNonQuery() == 0)
                     {
                         throw new InvalidOperationException(
-                            $"Task {taskId} not found or not in_progress at activation time.");
+                            $"Task {taskId} not found or no longer {expectedStatus} at activation time.");
                     }
                 }
 
@@ -1926,18 +1978,8 @@ namespace MultiTerminal.Services
             // to the task, which can predate completion by an arbitrary
             // amount.
             //
-            // Caveat: tasks.updated_at is a proxy for completion time, not
-            // the completion time itself — the schema doesn't have a
-            // dedicated completed_at column on the tasks table (see the
-            // CREATE TABLE at TaskDatabase.cs:120 and the ALTER TABLE
-            // chain through ~line 1063 — none add completed_at). Any edit
-            // to a done task after completion bumps updated_at, so a task
-            // completed long ago but recently edited will outrank one
-            // completed yesterday and untouched. This is still strictly
-            // better than f.created_at (which is link-creation time, not
-            // completion-related at all). Wiring up a real CompletedAt
-            // through KanbanTask + MessageBroker + SaveTask + migration is
-            // a separate ticket. Adversary CRITICAL Run 2 fix.
+            // This linkage query still uses last activity as its recency signal.
+            // Editing an older Done task can move it ahead of another task here.
             //
             // f.created_at + f.rowid kept as secondary tie-breaks for
             // tasks updated in the same second.
@@ -1959,14 +2001,8 @@ namespace MultiTerminal.Services
             // bumps on EVERY task edit via SaveTask (including
             // system-driven writes — pipeline reports, review_notes,
             // checklist transitions, summary edits, continuation
-            // notes), any touch of a long-shipped task whose files
-            // are still uncommitted in trunk will re-surface its
-            // shipped chip until 3 more days of quiescence pass. A
-            // real fix needs a dedicated `completed_at` column (see
-            // separate-ticket TODO at lines 1454-1465 above); the
-            // window narrows the surface, but only completed_at
-            // closes the foot-gun. Cross-model adversary Run 1 on
-            // 57a7326f.
+            // notes), touching a long-shipped task whose files are still
+            // uncommitted will surface its shipped chip for 3 more days.
             //
             // Hardcoded constant rather than a setting: bounded scope,
             // promote to settings only if users start asking. Ticket
@@ -3249,7 +3285,7 @@ namespace MultiTerminal.Services
         {
             using var gate = LockConn();
             const string sql = @"
-                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, CAST(completed_at AS TEXT)
                 FROM tasks
                 WHERE id = @taskId
             ";
@@ -3274,7 +3310,7 @@ namespace MultiTerminal.Services
         {
             using var gate = LockConn();
             const string sql = @"
-                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, CAST(completed_at AS TEXT)
                 FROM tasks
                 WHERE assignee = @agentName COLLATE NOCASE
                   AND status = 'in_progress'
@@ -3310,7 +3346,7 @@ namespace MultiTerminal.Services
             var sevenDaysAgo = DateTime.UtcNow.AddDays(-7);
 
             const string sql = @"
-                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, CAST(completed_at AS TEXT)
                 FROM tasks
                 WHERE sub_status = 'paused'
                   AND paused_at < @sevenDaysAgo
@@ -3342,7 +3378,7 @@ namespace MultiTerminal.Services
             var fourteenDaysAgo = DateTime.UtcNow.AddDays(-14);
 
             const string sql = @"
-                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+                SELECT id, title, description, status, assignee, created_by, created_at, updated_at, project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, CAST(completed_at AS TEXT)
                 FROM tasks
                 WHERE sub_status = 'paused'
                   AND paused_at < @fourteenDaysAgo
@@ -3455,7 +3491,7 @@ namespace MultiTerminal.Services
 
             const string sql = @"
                 SELECT id, title, description, status, assignee, created_by, created_at, updated_at,
-                       project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+                       project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, CAST(completed_at AS TEXT)
                 FROM tasks
                 WHERE sub_status = 'paused' AND paused_at IS NOT NULL AND paused_at <= @cutoffDate
                 ORDER BY paused_at ASC
@@ -3485,7 +3521,7 @@ namespace MultiTerminal.Services
 
             const string sql = @"
                 SELECT id, title, description, status, assignee, created_by, created_at, updated_at,
-                       project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order
+                       project_id, sub_status, paused_at, flagged_stale_at, stale_level, stale_notified_at, stale_response, priority, checklist_json, plan, implementation_summary, test_results, implementation_checklist_json, continuation_notes, auto_status, review_notes, is_quick_task, sort_order, CAST(completed_at AS TEXT)
                 FROM tasks
                 WHERE assignee = @assignee COLLATE NOCASE AND stale_level > 0
                 ORDER BY stale_level DESC, paused_at ASC
