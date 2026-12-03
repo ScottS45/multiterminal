@@ -11,6 +11,7 @@ namespace MultiTerminal.Conversation
     {
         private static readonly object HeaderGate = new();
         private static readonly Dictionary<string, FileInfoEntry> HeaderCache = new(StringComparer.OrdinalIgnoreCase);
+        internal sealed record RolloutStamp(long Length, DateTime Created, DateTime Modified);
         internal sealed class Breakdown
         {
             public string Model { get; set; }
@@ -41,6 +42,7 @@ namespace MultiTerminal.Conversation
             public int MissingIds { get; set; }
             public int Duplicates { get; set; }
             public int InvalidRecords { get; set; }
+            public NativeRolloutActivity Activity { get; } = new();
             public List<Breakdown> Groups { get; set; } = new();
         }
 
@@ -49,6 +51,8 @@ namespace MultiTerminal.Conversation
             public List<Row> Threads { get; set; } = new();
             public int UnreadableFiles { get; set; }
             public bool RootFound { get; set; }
+            internal Dictionary<string, RolloutStamp> Sources { get; } = new(StringComparer.OrdinalIgnoreCase);
+            internal string RootId { get; set; }
         }
 
         private sealed class FileInfoEntry
@@ -59,13 +63,14 @@ namespace MultiTerminal.Conversation
             public string Name { get; set; }
             public string Path { get; set; }
             public string Started { get; set; }
+            public RolloutStamp Stamp { get; set; }
         }
 
-        private static string Text(JsonElement e, string key) =>
+        internal static string Text(JsonElement e, string key) =>
             e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-        private static JsonElement Object(JsonElement e, string key) =>
+        internal static JsonElement Object(JsonElement e, string key) =>
             e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) ? v : default;
-        private static bool Number(JsonElement e, string key, out long number)
+        internal static bool Number(JsonElement e, string key, out long number)
         {
             number = 0;
             return e.ValueKind == JsonValueKind.Object && e.TryGetProperty(key, out var v) &&
@@ -73,12 +78,13 @@ namespace MultiTerminal.Conversation
         }
         private static bool ValidId(string value) => Guid.TryParseExact(value, "D", out _);
 
-        internal static Snapshot Read(string rootId, IEnumerable<string> folders, bool includeUsage = true)
+        internal static Snapshot Read(string rootId, IEnumerable<string> folders, bool includeUsage = true, Snapshot previous = null)
         {
-            var result = new Snapshot();
+            var result = new Snapshot { RootId = rootId };
             if (!ValidId(rootId)) return result;
             var files = new Dictionary<string, FileInfoEntry>(StringComparer.OrdinalIgnoreCase);
             var additionalPaths = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            var stamps = new Dictionary<string, RolloutStamp>(StringComparer.OrdinalIgnoreCase);
             void AddFile(FileInfoEntry entry)
             {
                 if (files.TryAdd(entry.Id, entry)) return;
@@ -104,9 +110,13 @@ namespace MultiTerminal.Conversation
                     {
                         try
                         {
+                            if (stamps.ContainsKey(path)) continue;
+                            var info = new FileInfo(path);
+                            var stamp = new RolloutStamp(info.Length, info.CreationTimeUtc, info.LastWriteTimeUtc);
+                            stamps.Add(path, stamp);
                             FileInfoEntry cached;
                             lock (HeaderGate) HeaderCache.TryGetValue(path, out cached);
-                            if (cached != null)
+                            if (cached?.Stamp == stamp)
                             {
                                 AddFile(cached);
                                 continue;
@@ -127,7 +137,7 @@ namespace MultiTerminal.Conversation
                             bool guardian = Text(meta, "thread_source") == "guardian_review" || Text(source, "other") == "guardian";
                             var entry = new FileInfoEntry
                             {
-                                Id = id, Parent = parent, Path = path, Started = Text(meta, "timestamp"),
+                                Id = id, Parent = parent, Path = path, Started = Text(meta, "timestamp"), Stamp = stamp,
                                 Kind = guardian ? "safety-review" : source.ValueKind == JsonValueKind.Object ? "subagent" : forkParent != null ? "fork" : "descendant",
                                 Name = guardian ? "Automatic safety review" : Text(meta, "agent_nickname") ?? Text(spawn, "agent_nickname") ?? Text(meta, "agent_role") ?? "Codex descendant"
                             };
@@ -148,6 +158,20 @@ namespace MultiTerminal.Conversation
                 foreach (var file in files.Values)
                     if (file.Parent != null && selected.Contains(file.Parent) && selected.Add(file.Id)) changed = true;
             } while (changed);
+            if (includeUsage)
+            {
+                foreach (var file in files.Values.Where(f => selected.Contains(f.Id)))
+                {
+                    result.Sources.Add(file.Path, stamps[file.Path]);
+                    if (additionalPaths.TryGetValue(file.Id, out var extra))
+                        foreach (string path in extra) result.Sources.Add(path, stamps[path]);
+                }
+                // Reconcile the file inventory before reusing counts so new children and replaced rollouts invalidate the scan.
+                if (previous?.RootId == rootId && result.RootFound && result.UnreadableFiles == 0 && previous.UnreadableFiles == 0 &&
+                    result.Sources.Count == previous.Sources.Count &&
+                    result.Sources.All(pair => previous.Sources.TryGetValue(pair.Key, out var stamp) && stamp == pair.Value))
+                    return previous;
+            }
             var responseIds = new Dictionary<string, (Row Owner, Breakdown Group, long Input, long Cached, long Output, long Reasoning)>(StringComparer.Ordinal);
             foreach (var file in files.Values.Where(f => selected.Contains(f.Id)).OrderBy(f => f.Started, StringComparer.Ordinal).ThenBy(f => f.Id, StringComparer.Ordinal))
             {
@@ -164,14 +188,24 @@ namespace MultiTerminal.Conversation
                     using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                     using var reader = new StreamReader(stream);
                     string line;
+                    int lineNumber = 0;
                     while ((line = reader.ReadLine()) != null)
                     {
-                        if (!line.Contains("token_usage_record", StringComparison.Ordinal) && !line.Contains("thread_settings_applied", StringComparison.Ordinal) && !line.Contains("turn_context", StringComparison.Ordinal)) continue;
+                        lineNumber++;
+                        if (!line.Contains("\"token_usage_record\"", StringComparison.Ordinal) && !line.Contains("\"thread_settings_applied\"", StringComparison.Ordinal) &&
+                            !line.Contains("\"turn_context\"", StringComparison.Ordinal) &&
+                            !(line.Contains("\"response_item\"", StringComparison.Ordinal) && line.Contains("\"call_id\"", StringComparison.Ordinal)) &&
+                            !(line.Contains("\"item_completed\"", StringComparison.Ordinal) &&
+                              (line.Contains("\"CommandExecution\"", StringComparison.Ordinal) || line.Contains("\"ContextCompaction\"", StringComparison.Ordinal))) &&
+                            !line.Contains("\"task_complete\"", StringComparison.Ordinal) &&
+                            !line.Contains("\"turn_aborted\"", StringComparison.Ordinal) && !line.Contains("approval_request", StringComparison.Ordinal)) continue;
                         JsonDocument doc;
                         try { doc = JsonDocument.Parse(line); } catch (JsonException) { continue; }
                         using (doc)
                         {
                             var root = doc.RootElement; var payload = Object(root, "payload"); string type = Text(root, "type");
+                            if (type is "event_msg" or "response_item")
+                                row.Activity.Observe(type, payload, row.Id, row.Kind == "conversation" && file.Parent == null, path, lineNumber);
                             if (type == "turn_context" && payload.ValueKind == JsonValueKind.Object)
                             {
                                 if (payload.TryGetProperty("model", out _)) row.Model = Text(payload, "model");
@@ -217,6 +251,7 @@ namespace MultiTerminal.Conversation
                   catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) { result.UnreadableFiles++; }
                 }
                 row.Groups.RemoveAll(group => group.Responses == 0);
+                row.Activity.ReleaseScanState();
                 result.Threads.Add(row);
             }
             return result;

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -39,7 +39,7 @@ namespace MultiTerminal.Services
         // Bump these when the corresponding default below changes. The number
         // is meaningful only when compared against an on-disk MT-MANAGED-*
         // marker that was written by an earlier shipping version of MT.
-        private const int CurrentPromptVersion = 9;
+        private const int CurrentPromptVersion = 10;
         private const int CurrentLauncherVersion = 10;
 
         private static readonly Regex PromptMarkerRegex = new Regex(
@@ -300,13 +300,13 @@ Before your final response, record the outcome and verification on the card, ref
 When asked to show a visual proposal, create a rendered design. Use self-contained static HTML with inline CSS and embedded images for application layouts, Clarion windows and dialogs, template configuration screens, design alternatives, reports, dashboards, charts, and diagrams. Use real screenshots when showing an existing application. Reuse project visual conventions and save proposals in the project's artifact or evaluation folder. Present each proposal with a descriptive project-local Markdown link so the user can open the HTML popup directly. Include each alternative as an individually named link. Put the same links in the task summary or test results so they appear on the Task Board and survive a handoff. Keep artifact contents out of agent messages when a link suffices. Ask for approval when the assignment calls for it. Viewing a proposal has no effect on its approval status.";
 
         // These policies are shared across the terminal, conversation and exported native roles.
-        internal const string DevelopmentGuidance = @"Apply the active Codex, workspace and owning project instructions. Follow applicable project source, development, and data restrictions. Verify the change and record the evidence and any remaining checks in the project workspace.";
+        internal const string DevelopmentGuidance = @"Apply the active Codex home, workspace and canonical owning project AGENTS.md. Resolve the project from authoritative source locations and read missing applicable sections. Before hand-written source work apply the applicable source comments policy. For every Clarion assignment apply the relevant sections of the applicable Clarion development policy before advice or edits, including Clarion Assistant discovery and template-first implementation. Follow project source and data restrictions. Verify the work and record exact evidence and limits. Capture reusable scoped feedback through the configured project learning workflow. Prefer semantic project retrieval. Batch related text searches and read relevant ranges together. For range reads, large diagnostics and recovery use the existing receipt workflow in the configured local evidence documentation and open complete evidence when needed.";
 
         internal const string DelegationGuidance = @"For substantial assignments, actively look for bounded work that an available lower-consumption specialist can complete reliably. Keep simple work direct. Prefer Sol for architecture, complex diagnosis and difficult decisions, Terra for defined implementation, integration and maintenance, and Luna for focused research, documentation, tool execution, indexing, inventories, straightforward audits and verification. Use the installed role's configured model and effort. Escalate genuine complexity or repeated failure. Accept verified helper evidence and check integration without repeating the assignment or requiring an independent AI review.
 
 Before spawning, check the current team's idle helpers. Send one bounded native follow-up to a suitable existing helper for related work in the same project when its role, model, tools and retained context still fit. Use a fresh isolated helper for unrelated work, a different specialization or costly stale context. After accepting results, close the native helper if the host provides that operation and no related follow-up is expected. Use existing native collaboration and Task Board ownership. On a delegated board task, keep ownership under your registered identity, claim it before dispatch and copy the Native assignment header from get_task_detail as the first line of the native spawn or follow-up prompt. Give one bounded assignment with the expected result, owning project and authoritative source locations, established findings, required policy and evidence paths, applicable tools, authorization limits and acceptance checks. Designate one writer per task. Use fork_turns=""none"" or fork_context=false on the older schema. Supply essential context in the handoff and use full inheritance only when essential context cannot be conveyed reliably. Use completion events or the established bounded wait and continue independent work without polling. Record verified results or continuation notes on the existing card.";
 
-        private const string DefaultStartupPrompt = @"<!-- MT-MANAGED-PROMPT v=9 -->
+        private const string DefaultStartupPrompt = @"<!-- MT-MANAGED-PROMPT v=10 -->
 You are **{{NAME}}**, a team member in a MultiTerminal coordination session.
 
 ## Pre-flight check (read first)

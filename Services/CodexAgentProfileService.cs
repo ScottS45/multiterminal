@@ -72,8 +72,16 @@ namespace MultiTerminal.Services
 
         public static bool Recommended(TeamMemberProfile profile, string projectName)
         {
-            return profile.Id is "Scout" or "Visual" or "Writer" or "Coder" or "Rex"
-                or "Codex" or "Alice" or "Bob" or "Charlie";
+            string project = (projectName ?? "").ToLowerInvariant();
+            if (profile.Id == "Scout" || profile.Id == "Visual" || profile.Id == "Writer" || profile.Id == "Coder" || profile.Id == "Rex") return true;
+            if (project.Contains("palmwood")) return profile.Id.StartsWith("Palmwood", StringComparison.OrdinalIgnoreCase);
+            // Recommend installed roles whose responsibilities apply to the project.
+            string[] ids = project.Contains("profit") ? new[] { "Morgan", "Rowan", "Pascal", "Quinn" }
+                : project.Contains("buns") ? new[] { "Morgan", "Pascal", "Rowan", "Bob", "Quinn" }
+                : project.Contains("f150") || project.Contains("f-150") ? new[] { "Codex" }
+                : project.Contains("inspec") || project.Contains("occulink") ? new[] { "Diana", "Alice", "Bob", "Eve" }
+                : new[] { "Codex", "Alice", "Bob", "Charlie" };
+            return ids.Contains(profile.Id);
         }
 
         // JSON quoting is not a general TOML encoder (notably for Unicode surrogate pairs).

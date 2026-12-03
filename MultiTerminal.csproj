@@ -176,6 +176,7 @@
   </ItemGroup>
   <PropertyGroup>
     <SharedStagedPath Condition="'$(SharedStagedPath)' == ''">$(MULTITERMINAL_STAGED_PATH)</SharedStagedPath>
+    <SharedStagedPath Condition="'$(SharedStagedPath)' == ''">H:\DevLaptop\ClarionPowerShell\staged</SharedStagedPath>
   </PropertyGroup>
   <ItemGroup>
     <None Update="tools\project_intelligence_adapter.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

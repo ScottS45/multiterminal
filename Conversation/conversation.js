@@ -443,7 +443,7 @@ function renderUsageDetails(data){
     if(data.nativeLoading){const loading=document.createElement('p');loading.textContent='Reading native usage from local records…';$('usageContent').append(loading);}
     if(data.nativeError){const error=document.createElement('p');error.textContent='Native usage could not be read. Any earlier native results are from the previous scan.';$('usageContent').append(error);}
     if(data.native){
-        const heading=document.createElement('strong');heading.textContent='Native response usage (last local scan)';$('usageContent').append(heading);
+        const heading=document.createElement('strong');heading.textContent='Native response usage (last local scan)'+(data.native.project?' · '+data.native.project:'');$('usageContent').append(heading);
         if(!data.native.rootFound){const note=document.createElement('p');note.textContent='The native rollout for this conversation was not found.';$('usageContent').append(note);}
         for(const row of data.native.threads||[]){
             const el=document.createElement('div');el.className='usageRow';
@@ -458,8 +458,36 @@ function renderUsageDetails(data){
             for(const group of row.groups||[]){
                 const part=document.createElement('span');part.textContent=[group.model||'Model not reported',group.effort?'effort '+group.effort:'effort not reported',group.tier?'tier '+group.tier:'tier not reported'].join(' · ')+' | Responses '+number(group.responses)+' | Input '+number(group.input)+' (cached '+number(group.cached)+', uncached '+number(group.input-group.cached)+') | Output '+number(group.output)+' (reasoning '+number(group.reasoning)+')';el.append(part);
             }
+            if(row.assignment){
+                const assignment=document.createElement('span');
+                const task=row.assignment;
+                const seconds=task.completed?(Date.parse(task.completed)-Date.parse(task.created))/1000:null;
+                assignment.textContent='Task Board '+task.id+' · '+task.status+(seconds>=0&&seconds!==null?' · '+number(Math.round(seconds))+' s from creation to completion':'');
+                el.append(assignment);
+            }
+            if(row.activity){
+                const activity=row.activity;
+                const summary=document.createElement('span');
+                summary.textContent='Owned command events '+number(activity.NativeCommands)+' · Compactions '+number(activity.Compactions)+' · Approval markers '+number(activity.ApprovalMarkers)+' · Completed turns with duration '+number(activity.CompletedTurns)+' ('+number(Math.round(activity.CompletedTurnMs/1000))+' s) · Interrupted turns '+number(activity.InterruptedTurns);
+                el.append(summary);
+                if(row.kind==='conversation'||activity.ToolCalls){
+                    const tools=document.createElement('span');
+                    tools.textContent='Outer calls '+number(activity.ToolCalls)+' · Paired returns '+number(activity.ToolReturns)+' ('+number(activity.ReturnedBytes)+' UTF-8 bytes) · Repeated calls '+number(activity.RepeatedCalls)+' · Wait results unchanged '+number(activity.UnchangedWaits)+', running '+number(activity.ProgressWaits)+', completed '+number(activity.CompletedWaits)+', other '+number(activity.OtherWaits);
+                    el.append(tools);
+                }
+                if(activity.Largest?.length){
+                    const evidence=document.createElement('details'), label=document.createElement('summary');
+                    label.textContent='Largest recorded tool returns';evidence.append(label);
+                    for(const item of activity.Largest){
+                        const location=document.createElement('span');
+                        location.textContent=item.Tool+' · '+number(item.Bytes)+' bytes · '+item.Path+':'+item.Line;
+                        evidence.append(location);
+                    }
+                    el.append(evidence);
+                }
+            }
         }
-        const note=document.createElement('p');note.className='subtle';note.textContent='Native response records and live cumulative snapshots are alternative views; do not add them. A missing response ID or unreadable rollout limits coverage. Raw tokens are not an allowance estimate.'+(data.native.unreadable?' Unreadable files: '+number(data.native.unreadable)+'.':'');$('usageContent').append(note);
+        const note=document.createElement('p');note.className='subtle';note.textContent='Native response records and live cumulative snapshots are alternative views; do not add them. Responses with usage records are a lower bound on requests. Activity depends on recorded events and ownership. A Task Board completion is a recorded status. Raw tokens are not an allowance estimate.'+(data.native.unreadable?' Unreadable files: '+number(data.native.unreadable)+'.':'');$('usageContent').append(note);
     }
     for(const row of rows){
         const metrics=usageMetrics(row.usage);const el=document.createElement('div');el.className='usageRow';
@@ -505,7 +533,7 @@ function renderUsageDetails(data){
         detail.textContent=readStatus+(limits.length?' Showing the last reported account windows.':'');
         $('usageContent').append(detail);
     }
-    if(!rows.length&&!limits.length&&!readStatus)$('usageContent').textContent='Usage appears when the AI client reports it.';
+    if(!data.native&&!data.nativeLoading&&!data.nativeError&&!rows.length&&!limits.length&&!readStatus)$('usageContent').textContent='Usage appears when the AI client reports it.';
     updateUsageCountdowns();
 }
 $('contextStatus').onclick=()=>{

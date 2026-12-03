@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -89,6 +90,33 @@ namespace MultiTerminal.Conversation
 
     public sealed class ConversationStore
     {
+        private sealed record FileStamp(long Length, DateTime Created, DateTime Modified);
+        private sealed record CachedMetadata(FileStamp Stamp, ListEntry Entry);
+        private static readonly ConcurrentDictionary<string, CachedMetadata> Metadata = new(StringComparer.OrdinalIgnoreCase);
+
+        private sealed class ListEntry
+        {
+            public string Id { get; init; }
+            public string ProjectId { get; init; }
+            public string ProjectName { get; init; }
+            public string WorkingDirectory { get; init; }
+            public string ProfileId { get; init; }
+            public string Provider { get; init; } = "codex";
+            public string ThreadId { get; init; }
+            public string RegisteredIdentity { get; init; }
+            public string TaskId { get; init; }
+            public string Title { get; init; } = "New conversation";
+            public DateTime UpdatedUtc { get; init; }
+            public Dictionary<string, JsonElement> TokenUsage { get; init; }
+
+            public ConversationSession ToChooserItem() => new()
+            {
+                Id = Id, ProjectId = ProjectId, ProjectName = ProjectName, WorkingDirectory = WorkingDirectory, ProfileId = ProfileId, Provider = Provider,
+                ThreadId = ThreadId, RegisteredIdentity = RegisteredIdentity, TaskId = TaskId, Title = Title, UpdatedUtc = UpdatedUtc,
+                TokenUsage = TokenUsage == null ? null : new(TokenUsage)
+            };
+        }
+
         private readonly object _gate = new();
         private readonly ConversationHistoryService _history;
         public string Root { get; }
@@ -98,7 +126,7 @@ namespace MultiTerminal.Conversation
         public ConversationStore(string root = null, TaskDatabase historyDatabase = null)
         {
             if (historyDatabase != null) _history = new ConversationHistoryService(historyDatabase);
-            Root = root ?? System.IO.Path.Combine(CodexEdition.LocalRoot, "Conversations");
+            Root = System.IO.Path.GetFullPath(root ?? System.IO.Path.Combine(CodexEdition.LocalRoot, "Conversations"));
             AttachmentRoot = System.IO.Path.Combine(Root, "attachments");
             FileAttachmentRoot = System.IO.Path.Combine(Root, "files");
             Directory.CreateDirectory(AttachmentRoot);
@@ -155,8 +183,9 @@ namespace MultiTerminal.Conversation
             {
                 session.UpdatedUtc = DateTime.UtcNow;
                 string temporary = path + ".tmp";
-                File.WriteAllText(temporary, JsonSerializer.Serialize(session));
+                using (var stream = File.Create(temporary)) JsonSerializer.Serialize(stream, session);
                 File.Move(temporary, path, overwrite: true);
+                Metadata.TryRemove(path, out _);
             }
 
             // JSON remains authoritative if the optional searchable-history bridge fails.
@@ -170,9 +199,59 @@ namespace MultiTerminal.Conversation
         public ConversationSession Load(string id, string projectId)
         {
             if (!Guid.TryParseExact(id, "N", out _)) throw new ArgumentException("Invalid conversation ID.");
-            var session = JsonSerializer.Deserialize<ConversationSession>(File.ReadAllText(System.IO.Path.Combine(Root, id + ".json")));
+            using var stream = OpenSavedFile(System.IO.Path.Combine(Root, id + ".json"));
+            var session = JsonSerializer.Deserialize<ConversationSession>(stream);
             if (session?.ProjectId != projectId) throw new InvalidOperationException("Conversation belongs to another project.");
             return session;
+        }
+
+        private static FileStream OpenSavedFile(string path) =>
+            new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+
+        private static FileStamp ReadStamp(string path)
+        {
+            var info = new FileInfo(path);
+            return new(info.Length, info.CreationTimeUtc, info.LastWriteTimeUtc);
+        }
+
+        // A chooser projection deliberately carries no transcript. Load the selected ID to open it.
+        internal List<ConversationSession> ListMetadata(string projectId, int limit = 100)
+        {
+            var result = new List<ListEntry>();
+            foreach (string path in Directory.EnumerateFiles(Root, "*.json"))
+            {
+                try
+                {
+                    var entry = ReadMetadata(path);
+                    if (entry != null && entry.ProjectId == projectId) result.Add(entry);
+                }
+                catch (Exception error) when (error is IOException || error is JsonException || error is UnauthorizedAccessException)
+                {
+                    Metadata.TryRemove(path, out _);
+                }
+            }
+            return result.OrderByDescending(entry => entry.UpdatedUtc).Take(limit).Select(entry => entry.ToChooserItem()).ToList();
+        }
+
+        internal ConversationSession LoadMetadata(string id, string projectId)
+        {
+            if (!Guid.TryParseExact(id, "N", out _)) throw new ArgumentException("Invalid conversation ID.");
+            var entry = ReadMetadata(System.IO.Path.Combine(Root, id + ".json"));
+            if (entry == null || entry.ProjectId != projectId) throw new InvalidOperationException("Saved conversation metadata is unavailable for this project.");
+            return entry.ToChooserItem();
+        }
+
+        private static ListEntry ReadMetadata(string path)
+        {
+            var stamp = ReadStamp(path);
+            if (Metadata.TryGetValue(path, out var cached) && cached.Stamp == stamp) return cached.Entry;
+            using var stream = OpenSavedFile(path);
+            var entry = JsonSerializer.Deserialize<ListEntry>(stream);
+            if (entry == null || !Guid.TryParseExact(entry.Id, "N", out _) ||
+                !string.Equals(System.IO.Path.GetFileNameWithoutExtension(path), entry.Id, StringComparison.OrdinalIgnoreCase) ||
+                ReadStamp(path) != stamp) return null;
+            Metadata[path] = new CachedMetadata(stamp, entry);
+            return entry;
         }
 
         public List<ConversationSession> List(string projectId, int limit = 100)

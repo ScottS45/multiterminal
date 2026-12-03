@@ -3308,7 +3308,8 @@ namespace MultiTerminal
         private void ChooseProjectConversation(Models.Project project, TerminalKind kind, List<Conversation.ConversationSession> sessions = null,
             bool allowAdditional = false)
         {
-            sessions ??= new Conversation.ConversationStore().List(project.Id, int.MaxValue);
+            var store = new Conversation.ConversationStore();
+            sessions ??= store.ListMetadata(project.Id, int.MaxValue);
             if (sessions.Count == 0 && !allowAdditional) { OpenConversation(project, kind, project.TeamLead); return; }
             var openIds = OpenProjectPanes(project.Id).Select(pane => pane.ConversationId).ToHashSet(StringComparer.Ordinal);
             if (!Dialogs.ConversationSelectionDialog.ChooseLaunch(this, sessions, _currentTheme, out var selected,
@@ -3320,6 +3321,17 @@ namespace MultiTerminal
             }
             var openedWhileChoosing = OpenProjectPanes(project.Id).FirstOrDefault();
             if (openedWhileChoosing != null && !allowAdditional) { openedWhileChoosing.Activate(); return; }
+            try
+            {
+                if (selected != null) selected = store.Load(selected.Id, project.Id);
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+                error is System.Text.Json.JsonException || error is InvalidOperationException)
+            {
+                MessageBox.Show(this, "The selected conversation could not be loaded.", "Open Conversation",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             OpenConversation(project, selected == null ? kind : TerminalKindHelper.ParseOrDefault(selected.Provider),
                 selected == null ? project.TeamLead : selected.ProfileId, selected);
         }
@@ -3332,9 +3344,10 @@ namespace MultiTerminal
 
             // Reuse an existing link on this machine rather than creating another local record for the same thread.
             var store = new Conversation.ConversationStore();
-            var session = store.List(project.Id, int.MaxValue)
+            var entry = store.ListMetadata(project.Id, int.MaxValue)
                 .FirstOrDefault(candidate => candidate.Provider == "codex" &&
                     string.Equals(candidate.ThreadId, chat.Id, StringComparison.OrdinalIgnoreCase));
+            var session = entry == null ? null : store.Load(entry.Id, project.Id);
             session ??= new Conversation.ConversationSession
             {
                 ProjectId = project.Id, ProjectName = project.Name, WorkingDirectory = chat.WorkingDirectory,
@@ -5252,7 +5265,7 @@ namespace MultiTerminal
                             _debugLogService?.Warning("RestoreSession", $"Conversation {id} was not restored because project {projectId} is unavailable.");
                             continue;
                         }
-                        var session = store.Load(id, projectId);
+                        var session = store.LoadMetadata(id, projectId);
                         if (string.IsNullOrWhiteSpace(session.WorkingDirectory) || !Directory.Exists(session.WorkingDirectory))
                         {
                             _debugLogService?.Warning("RestoreSession", $"Conversation {id} has an unavailable working directory.");

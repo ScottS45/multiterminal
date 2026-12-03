@@ -495,7 +495,7 @@ namespace MultiTerminal.Conversation
                         break;
                     case "terminal": TerminalRequested?.Invoke(); break;
                     case "history":
-                        Post("history", _store.List(_project.Id, int.MaxValue).Select(session =>
+                        Post("history", _store.ListMetadata(_project.Id, int.MaxValue).Select(session =>
                             new { id = session.Id, title = session.Title, updatedUtc = session.UpdatedUtc, profileId = session.ProfileId, provider = session.Provider }));
                         Post("showHistory", new { });
                         break;
@@ -1579,22 +1579,59 @@ namespace MultiTerminal.Conversation
 
         private void PublishUsage(HelperMonitorDocument monitor = null)
         {
-            Post("usage", new { rootThreadId = _session.ThreadId, nativeLoading = _nativeUsageLoading, nativeError = _nativeUsageError, accountLimits = CodexRateLimits.Current(), accountStatus = CodexRateLimits.ReadStatus, threads = _session.TokenUsage.Select(pair => new { id = pair.Key, name = pair.Key == _session.ThreadId ? "This conversation" : (_helpers.TryGetValue(pair.Key, out var helper) ? String(helper, "name", "Helper") : "Helper"), model = pair.Key == _session.ThreadId ? _session.Model : (_helpers.TryGetValue(pair.Key, out var modelHelper) ? String(modelHelper, "model") : null), effort = pair.Key == _session.ThreadId ? _session.Effort : (_helpers.TryGetValue(pair.Key, out var effortHelper) ? String(effortHelper, "effort") : null), usage = pair.Value }), native = _nativeUsage == null ? null : new { rootFound = _nativeUsage.RootFound, unreadable = _nativeUsage.UnreadableFiles, threads = _nativeUsage.Threads.Select(row => new { id = row.Id, parent = row.Parent, kind = row.Kind, name = row.Name, model = row.Model, effort = row.Effort, tier = row.Tier, input = row.Input, cached = row.Cached, output = row.Output, reasoning = row.Reasoning, responses = row.Responses, inherited = row.Inherited, missingIds = row.MissingIds, invalidRecords = row.InvalidRecords, duplicates = row.Duplicates, groups = row.Groups.Select(g => new { model = g.Model, effort = g.Effort, tier = g.Tier, input = g.Input, cached = g.Cached, output = g.Output, reasoning = g.Reasoning, responses = g.Responses }) }) } }, monitor);
+            var native = _nativeUsage;
+            Post("usage", new
+            {
+                rootThreadId = _session.ThreadId, nativeLoading = _nativeUsageLoading, nativeError = _nativeUsageError,
+                accountLimits = CodexRateLimits.Current(), accountStatus = CodexRateLimits.ReadStatus,
+                threads = _session.TokenUsage.Select(pair => new
+                {
+                    id = pair.Key, name = pair.Key == _session.ThreadId ? "This conversation" :
+                        (_helpers.TryGetValue(pair.Key, out var helper) ? String(helper, "name", "Helper") : "Helper"),
+                    model = pair.Key == _session.ThreadId ? _session.Model :
+                        (_helpers.TryGetValue(pair.Key, out var modelHelper) ? String(modelHelper, "model") : null),
+                    effort = pair.Key == _session.ThreadId ? _session.Effort :
+                        (_helpers.TryGetValue(pair.Key, out var effortHelper) ? String(effortHelper, "effort") : null), usage = pair.Value
+                }),
+                native = native == null ? null : new
+                {
+                    rootFound = native.RootFound, unreadable = native.UnreadableFiles, project = _project.Name,
+                    threads = native.Threads.Select(row => new
+                    {
+                        id = row.Id, parent = row.Parent, kind = row.Kind, name = row.Name, model = row.Model, effort = row.Effort, tier = row.Tier,
+                        input = row.Input, cached = row.Cached, output = row.Output, reasoning = row.Reasoning, responses = row.Responses,
+                        inherited = row.Inherited, missingIds = row.MissingIds, invalidRecords = row.InvalidRecords, duplicates = row.Duplicates,
+                        groups = row.Groups.Select(g => new { model = g.Model, effort = g.Effort, tier = g.Tier, input = g.Input, cached = g.Cached, output = g.Output, reasoning = g.Reasoning, responses = g.Responses }),
+                        activity = row.Activity, assignment = UsageAssignment(row)
+                    })
+                }
+            }, monitor);
+        }
+
+        private object UsageAssignment(NativeUsageReader.Row row)
+        {
+            string taskId = row.Kind == "conversation" ? _session.TaskId :
+                _session.HelperTaskIds?.GetValueOrDefault(row.Id);
+            if (string.IsNullOrEmpty(taskId)) return null;
+            var task = _broker.GetTask(taskId);
+            if (task == null || task.ProjectId != _project.Id) return null;
+            return new { id = taskId, status = task.Status, created = task.CreatedAt, completed = task.CompletedAt };
         }
 
         private async Task RefreshNativeUsageAsync(bool includeUsage = true)
         {
             string id = _session.ThreadId;
-            if (!Guid.TryParseExact(id, "D", out _)) return;
+            if (!Guid.TryParseExact(id, "D", out _) || (includeUsage && _nativeUsageLoading)) return;
             if (!includeUsage) _nativeDiscoveryRunning = true;
             else { _nativeUsageLoading = true; _nativeUsageError = false; PublishUsage(); }
             try
             {
                 string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                 var folders = new[] { Path.Combine(home, ".codex", "sessions"), Path.Combine(home, ".codex", "archived_sessions") };
-                var snapshot = await Task.Run(() => NativeUsageReader.Read(id, folders, includeUsage));
+                var previous = _nativeUsage;
+                var snapshot = await Task.Run(() => NativeUsageReader.Read(id, folders, includeUsage, previous));
                 if (_disposing || !string.Equals(id, _session.ThreadId, StringComparison.OrdinalIgnoreCase)) return;
-                foreach (var row in snapshot.Threads.Where(row => row.Kind != "conversation"))
+                foreach (var row in snapshot.Threads.Where(row => row.Kind != "conversation" && !ReferenceEquals(previous, snapshot)))
                 {
                     string taskId = null;
                     _session.HelperTaskIds?.TryGetValue(row.Id, out taskId);
@@ -1606,7 +1643,7 @@ namespace MultiTerminal.Conversation
                         ProjectPath = _session.WorkingDirectory, StartedAt = row.Started
                     });
                 }
-                if (includeUsage) { _nativeUsage = snapshot; PublishUsage(); }
+                if (includeUsage) _nativeUsage = snapshot;
             }
             catch (Exception error) { if (includeUsage) _nativeUsageError = true; Trace.TraceError("Native usage discovery failed: {0}", error.GetType().Name); }
             finally { if (!includeUsage) _nativeDiscoveryRunning = false; else { _nativeUsageLoading = false; PublishUsage(); } }

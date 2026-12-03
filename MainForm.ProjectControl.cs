@@ -185,7 +185,7 @@ namespace MultiTerminal
                 bool posted = false;
                 try
                 {
-                    var sessions = new ConversationStore().List(project.Id);
+                    var sessions = new ConversationStore().ListMetadata(project.Id);
                     if (sessions.Count == 0)
                     {
                         ChooseProjectConversation(project, TerminalKindHelper.ParseOrDefault(project.DefaultTerminal), sessions);

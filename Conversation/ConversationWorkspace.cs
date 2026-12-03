@@ -217,7 +217,7 @@ namespace MultiTerminal.Conversation
                         string.Equals(task.Assignee, _identity, StringComparison.OrdinalIgnoreCase))) Activate();
                     else
                     {
-                        var session = _store.List(_project.Id).FirstOrDefault(candidate => candidate.TaskId == id &&
+                        var session = _store.ListMetadata(_project.Id, int.MaxValue).FirstOrDefault(candidate => candidate.TaskId == id &&
                             string.Equals(candidate.RegisteredIdentity, task.Assignee, StringComparison.OrdinalIgnoreCase));
                         if (session == null) throw new InvalidOperationException("There is no saved conversation for the current assignment.");
                         HistoryRequested?.Invoke(session.Id);
