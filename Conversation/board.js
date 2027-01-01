@@ -4,7 +4,19 @@ const taskBoard=(()=>{
     const statuses={todo:'To Do',in_progress:'In Progress',done:'Done'};
     const load=()=>send('board',{action:'load'});
     function toggle(){send('dockBoard');}
-    function receive(data){snapshot=data;render();helperDock.tasksChanged();}
+    function receive(data){
+        snapshot=data;
+        const button=$('conversationTaskStatus');
+        if(button){
+            const task=snapshot.tasks?.find(card=>card.id===snapshot.leadTaskId);
+            button.hidden=!task;
+            button.textContent=task?'Task: '+statuses[task.status]:'';
+            button.title=task?.title||'';
+            button.onclick=task?()=>open(task):null;
+        }
+        render();
+        helperDock.tasksChanged();
+    }
     function taskFor(id){return snapshot.tasks?.find(task=>task.id===snapshot.helperTaskIds?.[id]);}
     function render(){
         // Helper panes still use the snapshot, even when the board has no visible cards.

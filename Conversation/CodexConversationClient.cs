@@ -33,7 +33,7 @@ namespace MultiTerminal.Conversation
         public event Action<JsonElement, string, JsonElement> ServerRequest;
         public event Action<string> Failed;
 
-        public async Task StartAsync(string binary, string cwd, IReadOnlyDictionary<string, string> identity, string node = null, string adapter = null, IReadOnlyList<CodexAgentRole> roles = null)
+        public async Task StartAsync(string binary, string cwd, IReadOnlyDictionary<string, string> identity, int helperLimit, string node = null, string adapter = null, IReadOnlyList<CodexAgentRole> roles = null)
         {
             if (_process != null) return;
             node ??= FindExecutable("node.exe");
@@ -45,7 +45,7 @@ namespace MultiTerminal.Conversation
             Config("mcp_servers.multiterminal.args", new[] { adapter });
             Config("mcp_servers.multiterminal.required", true);
             Config("mcp_servers.multiterminal.startup_timeout_sec", 30);
-            Config("agents.max_threads", 3);
+            Config("agents.max_concurrent_threads_per_session", helperLimit);
             if (roles != null)
                 foreach (var role in roles)
                 {
@@ -53,7 +53,37 @@ namespace MultiTerminal.Conversation
                     Config("agents." + role.Name + ".config_file", role.ConfigPath);
                 }
             foreach (var pair in identity) Config("mcp_servers.multiterminal.env." + pair.Key, pair.Value);
+            SetHookRoutingEnvironment(start, identity);
             await StartServerAsync(start, "multiterminal-conversation", supportNativeMenu: true);
+        }
+
+        internal static void SetHookRoutingEnvironment(ProcessStartInfo start, IReadOnlyDictionary<string, string> identity)
+        {
+            // Hooks need routing identity; the board still verifies the active assignment.
+            foreach (string key in new[] { "MULTITERMINAL_NAME", "MULTITERMINAL_PROJECT_ID", "MULTITERMINAL_DOC_ID" })
+            {
+                if (identity.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value))
+                    start.Environment[key] = value;
+                else
+                    start.Environment.Remove(key);
+            }
+            // The MCP adapter receives the nonce separately; child tools and hooks must not inherit it.
+            start.Environment.Remove("MULTITERMINAL_LAUNCH_NONCE");
+        }
+
+        internal Task StartCommandAsync(string binary, string cwd, IReadOnlyList<ProjectFolderAccess> folders)
+        {
+            var start = CreateServerStart(binary, cwd);
+            var filesystem = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [":root"] = "read" };
+            foreach (var folder in folders) filesystem.Add(folder.Path, folder.Writable ? "write" : "read");
+            string table = "{ filesystem = { " + string.Join(", ", filesystem.Select(entry =>
+                JsonSerializer.Serialize(entry.Key) + " = " + JsonSerializer.Serialize(entry.Value))) +
+                " }, network = { enabled = false } }";
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add("permissions." + ProjectFolderAccess.CodexProfile + "=" + table);
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add("default_permissions=" + JsonSerializer.Serialize(ProjectFolderAccess.CodexProfile));
+            return StartServerAsync(start, "multiterminal-command");
         }
 
         private static ProcessStartInfo CreateServerStart(string binary, string cwd) => new(string.IsNullOrWhiteSpace(binary) ? "codex.exe" : binary)
@@ -77,6 +107,36 @@ namespace MultiTerminal.Conversation
         // Browsing uses the local App Server without registering an agent or opening a writable thread.
         internal Task StartHistoryAsync(string binary) =>
             StartServerAsync(CreateServerStart(binary, CodexEdition.LocalRoot), "multiterminal-history");
+
+        internal Task StartModelDiscoveryAsync(string binary, string workingDirectory) =>
+            StartServerAsync(CreateServerStart(binary, workingDirectory), "multiterminal-models");
+
+        internal sealed record RuntimeModel(string Id, string DisplayName, string[] SupportedReasoningEfforts,
+            string DefaultReasoningEffort, bool Available, bool IsDefault);
+
+        internal async Task<RuntimeModel[]> ListModelsAsync(string modelProvider, CancellationToken deadline)
+        {
+            var models = new List<RuntimeModel>();
+            var cursors = new HashSet<string>(StringComparer.Ordinal);
+            string cursor = null;
+            do
+            {
+                var result = await RequestAsync("model/list", new { cursor, limit = 100, includeHidden = false, modelProvider }).WaitAsync(deadline);
+                foreach (var model in result.GetProperty("data").EnumerateArray())
+                {
+                    string id = model.GetProperty("model").GetString();
+                    var efforts = model.GetProperty("supportedReasoningEfforts").EnumerateArray()
+                        .Select(effort => effort.GetProperty("reasoningEffort").GetString()).ToArray();
+                    models.Add(new(id, model.GetProperty("displayName").GetString(), efforts,
+                        model.GetProperty("defaultReasoningEffort").GetString(),
+                        !model.GetProperty("hidden").GetBoolean(), model.GetProperty("isDefault").GetBoolean()));
+                }
+                cursor = result.GetProperty("nextCursor").GetString();
+                if (cursor != null && !cursors.Add(cursor))
+                    throw new InvalidOperationException("Codex returned a repeated model catalog cursor.");
+            } while (cursor != null);
+            return models.ToArray();
+        }
 
         private async Task StartServerAsync(ProcessStartInfo start, string clientName, bool supportNativeMenu = false)
         {
@@ -114,20 +174,46 @@ namespace MultiTerminal.Conversation
             catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
         }
 
-        public Task<JsonElement> StartThreadAsync(ConversationSession session, string instructions)
+        internal async Task<JsonElement> StartThreadAsync(ConversationSession session, string instructions,
+            IReadOnlyList<ProjectFolderAccess> folders = null)
         {
             var parameters = new Dictionary<string, object>
             {
                 ["cwd"] = session.WorkingDirectory,
-                ["approvalPolicy"] = "on-request", ["sandbox"] = "read-only",
+                ["approvalPolicy"] = "on-request",
                 ["developerInstructions"] = instructions
             };
+            var config = new Dictionary<string, object>();
+            bool useFolderProfile = folders?.Count > 0;
+            if (useFolderProfile)
+            {
+                // A profile can be acknowledged even when the Windows command sandbox is disabled.
+                var settings = await RequestAsync("config/read", new { cwd = session.WorkingDirectory, includeLayers = false });
+                if (!HasWindowsCommandSandbox(settings))
+                    throw new InvalidOperationException("Enable the Codex Windows command sandbox to use this project's folder access rules.");
+                parameters["permissions"] = ProjectFolderAccess.CodexProfile;
+                config["permissions"] = ProjectFolderAccess.CodexPermissions(folders);
+            }
+            else parameters["sandbox"] = "read-only";
             if (!string.IsNullOrWhiteSpace(session.Model)) parameters["model"] = session.Model;
-            if (!string.IsNullOrWhiteSpace(session.Effort)) parameters["config"] = new Dictionary<string, object> { ["model_reasoning_effort"] = session.Effort };
+            if (!string.IsNullOrWhiteSpace(session.Effort)) config["model_reasoning_effort"] = session.Effort;
+            if (config.Count > 0) parameters["config"] = config;
             string method = string.IsNullOrEmpty(session.ThreadId) ? "thread/start" : "thread/resume";
             if (method == "thread/resume") parameters["threadId"] = session.ThreadId;
-            return RequestAsync(method, parameters);
+            var result = await RequestAsync(method, parameters);
+            // Some older clients accept unknown RPC fields. Require acknowledgement before submitting a turn.
+            if (useFolderProfile && (!result.TryGetProperty("activePermissionProfile", out var profile)
+                || profile.ValueKind != JsonValueKind.Object || !profile.TryGetProperty("id", out var id)
+                || id.GetString() != ProjectFolderAccess.CodexProfile))
+                throw new InvalidOperationException("This Codex client did not apply the project's folder access rules.");
+            return result;
         }
+
+        internal static bool HasWindowsCommandSandbox(JsonElement settings) =>
+            settings.TryGetProperty("config", out var config) && config.ValueKind == JsonValueKind.Object
+            && config.TryGetProperty("windows", out var windows) && windows.ValueKind == JsonValueKind.Object
+            && windows.TryGetProperty("sandbox", out var mode) && mode.ValueKind == JsonValueKind.String
+            && mode.GetString() is "unelevated" or "elevated" or "mxc";
 
         public async Task<JsonElement> RecoverHelperThreadAsync(string id, bool resumeIfNotLoaded = true, string expectedRootId = null)
         {
@@ -175,14 +261,17 @@ namespace MultiTerminal.Conversation
             throw new InvalidOperationException("Native helper ancestry exceeded the supported depth.");
         }
 
-        public Task<JsonElement> SendAsync(ConversationSession session, string text, IReadOnlyList<ConversationAttachment> attachments)
+        public Task<JsonElement> SendAsync(ConversationSession session, string text, IReadOnlyList<ConversationAttachment> attachments,
+            string model = null, string effort = null)
         {
             var input = new List<object>();
             if (!string.IsNullOrWhiteSpace(text)) input.Add(new { type = "text", text });
             foreach (var attachment in attachments) input.Add(AttachmentInput(attachment));
             var parameters = new Dictionary<string, object> { ["threadId"] = session.ThreadId, ["input"] = input, ["summary"] = "auto" };
-            if (!string.IsNullOrWhiteSpace(session.Model)) parameters["model"] = session.Model;
-            if (!string.IsNullOrWhiteSpace(session.Effort)) parameters["effort"] = session.Effort;
+            model ??= session.Model;
+            effort ??= session.Effort;
+            if (!string.IsNullOrWhiteSpace(model)) parameters["model"] = model;
+            if (!string.IsNullOrWhiteSpace(effort)) parameters["effort"] = effort;
             return RequestAsync("turn/start", parameters);
         }
 

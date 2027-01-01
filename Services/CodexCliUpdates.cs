@@ -16,6 +16,10 @@ namespace MultiTerminal.Services
     {
         internal bool Busy => Kind is "checking" or "updating";
 
+        internal bool CanReuseRelease(string setting, DateTimeOffset now) =>
+            setting == BinarySetting && Latest != null &&
+            !CodexCliUpdates.CheckIsDue(CheckedAt?.ToString("O", CultureInfo.InvariantCulture), now);
+
         internal static CodexCliStatus FromCheck(string binarySetting, string installed, string latest, DateTimeOffset checkedAt) =>
             new(installed == null || latest == null ? "unavailable" :
                 CodexCliUpdates.IsNewer(installed, latest) ? "available" : "current",
@@ -27,23 +31,24 @@ namespace MultiTerminal.Services
             {
                 "checking" => "Checking…",
                 "updating" => "Updating…",
-                "current" => "Up to date",
-                "available" => "Update available",
-                "unavailable" => "Check unavailable",
+                "current" => Installed,
+                "available" => $"{Installed} \u2192 {Latest}",
+                "unavailable" => Installed ?? "Check unavailable",
                 _ => "Check for updates"
             };
-            string action = Kind == "available" ? "Open update options" : Busy ? label : "Check now";
+            string action = Kind == "available" ? "Update now" : Busy ? label : "Check now";
             string versions = Installed == null ? "" : $"\nInstalled {Installed}";
-            if (Latest != null) versions += $"\nLatest {Latest}";
+            if (Kind == "available") versions += $"\nUpdate available {Latest}";
+            else if (Kind == "current") versions += "\nUp to date";
+            else if (Kind == "unavailable") versions += "\nVersion check unavailable";
             if (CheckedAt.HasValue) versions += $"\nLast checked {CheckedAt.Value.LocalDateTime:g}";
-            return new { kind = Kind, label, busy = Busy, title = $"Codex CLI · {action}{versions}" };
+            return new { kind = Kind, label, busy = Busy, title = $"Codex CLI - {action}{versions}" };
         }
     }
 
     internal static class CodexCliUpdates
     {
         private const string ReleaseFeed = "https://api.github.com/repos/openai/codex/releases/latest";
-        internal const string Instructions = "https://developers.openai.com/codex/cli/";
         private static readonly HttpClient ReleaseClient = new(new HttpClientHandler
         {
             UseCookies = false,
@@ -68,13 +73,6 @@ namespace MultiTerminal.Services
                 .FirstOrDefault(File.Exists);
         }
 
-        internal static bool IsDesktopBinary(string binary)
-        {
-            string desktopBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Programs", "OpenAI", "Codex", "bin");
-            return string.Equals(Path.GetDirectoryName(binary), desktopBin, StringComparison.OrdinalIgnoreCase);
-        }
-
         internal static async Task<string> ReadInstalledVersionAsync(string binary)
         {
             var start = CliCommand(binary, "--version");
@@ -97,7 +95,8 @@ namespace MultiTerminal.Services
 
         internal static string ParseVersionOutput(string output)
         {
-            var match = Regex.Match(output, @"(?m)^codex-cli[ 	]+([0-9]+.[0-9]+.[0-9]+(?:-[a-zA-Z0-9.-]+)?)[ 	]*?$");
+            var match = Regex.Match(output, @"(?m)^codex-cli[ 	]+([0-9]+.[0-9]+.[0-9]+(?:-[a-zA-Z0-9.-]+)?)[ 	]*
+?$");
             return match.Success ? match.Groups[1].Value : null;
         }
 
@@ -146,12 +145,26 @@ namespace MultiTerminal.Services
             return inUse;
         }
 
-        internal static async Task<bool> UpdateAsync(string binary)
+        internal static async Task<int> UpdateAsync(string binary, IProgress<string> output)
         {
-            using var process = Process.Start(CliCommand(binary, "update"));
-            if (process == null) return false;
-            await process.WaitForExitAsync();
-            return process.ExitCode == 0;
+            var start = CliCommand(binary, "update");
+            start.RedirectStandardOutput = true;
+            start.RedirectStandardError = true;
+            start.RedirectStandardInput = true;
+            using var process = Process.Start(start);
+            if (process == null) throw new InvalidOperationException("The Codex updater did not start.");
+            process.StandardInput.Close();
+
+            // Drain both pipes concurrently so noisy installer subprocesses can keep running.
+            await Task.WhenAll(ReadUpdateOutputAsync(process.StandardOutput, output, ""),
+                ReadUpdateOutputAsync(process.StandardError, output, "[stderr] "), process.WaitForExitAsync());
+            return process.ExitCode;
+        }
+
+        private static async Task ReadUpdateOutputAsync(StreamReader reader, IProgress<string> output, string prefix)
+        {
+            while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
+                output.Report(prefix + line);
         }
 
         private static ProcessStartInfo CliCommand(string binary, string argument)

@@ -521,7 +521,7 @@
 
         <div class="profile-filters">
             <input id="profileSearch" class="form-input" type="search" placeholder="Find a specialist by role, skills or interests" aria-label="Search profiles">
-            <select id="profileClientFilter" class="form-input" aria-label="Filter by model family"><option value="all">All profiles</option><option value="codex">Codex models</option><option value="claude">Claude models</option></select>
+            <select id="profileClientFilter" class="form-input" aria-label="Filter by model family"><option value="all">All profiles</option><option value="codex">Codex</option><option value="claude-code">Claude Code</option><option value="antigravity">Antigravity</option></select>
             <span id="profileCount" role="status"></span>
             <p>Choose by the work you need done. Click a card to edit its instructions, model or effort.</p>
         </div>
@@ -601,8 +601,20 @@
                     </div>
 
                     <div class="form-group">
+                        <label class="form-label" for="runtimeProvider">Runtime provider</label>
+                        <select class="form-input" id="runtimeProvider"><option value="">Infer from model (legacy)</option><option value="codex">Codex</option><option value="claude-code">Claude Code</option><option value="antigravity">Antigravity</option></select>
+                    </div>
+                    <div class="form-group" id="nativeSettings" style="display:none">
+                        <label class="form-label" for="nativeModel">Antigravity model setting ID</label>
+                        <input class="form-input" id="nativeModel" type="text" placeholder="Leave blank for session discovery">
+                        <label class="form-label" for="nativeEffort">Antigravity effort setting ID</label>
+                        <input class="form-input" id="nativeEffort" type="text" placeholder="Leave blank for session discovery">
+                        <div class="form-help">Enter provider-native setting IDs, or leave blank to use session discovery.</div>
+                    </div>
+                    <div class="form-group" id="modelSettings">
                         <label class="form-label" for="preferredModel">Preferred Model</label>
                         <select class="form-input" id="preferredModel" name="preferredModel">
+                            <option value="">Use runtime default</option>
                             <optgroup label="Claude Code">
                             <option value="sonnet">Sonnet (default)</option>
                             <option value="opus">Opus</option>
@@ -613,7 +625,7 @@
                         <div class="form-help">Model used when launching this profile with the matching AI selected for the project.</div>
                     </div>
 
-                    <div class="form-group">
+                    <div class="form-group" id="effortSettings">
                         <label class="form-label" for="preferredReasoningEffort">Reasoning Effort (Codex)</label>
                         <select class="form-input" id="preferredReasoningEffort" name="preferredReasoningEffort">
                             <option value="">Use application/model default</option>
@@ -764,7 +776,8 @@
             const visible = ProfileState.profiles.filter(profile => {
                 const claude = /^(claude-|sonnet$|opus$|haiku$)/i.test(profile.preferredModel || '');
                 const matches = [profile.displayName, profile.id, profile.role, profile.bio, ...(profile.skills || []), ...(profile.interests || [])].join(' ').toLowerCase().includes(query);
-                return matches && (client === 'all' || (client === 'claude' ? claude : !claude));
+                const provider = profile.runtimeProvider || (claude ? 'claude-code' : 'codex');
+                return matches && (client === 'all' || client === provider);
             }).sort((a,b) => (a.role || a.displayName || a.id).localeCompare(b.role || b.displayName || b.id));
             document.getElementById('profileCount').textContent = `Showing ${visible.length} of ${ProfileState.profiles.length}`;
             grid.innerHTML = visible.map(profile => {
@@ -850,12 +863,31 @@
             document.getElementById('modalTitle').textContent = 'Create Profile';
             document.getElementById('profileForm').reset();
             setReasoningEffort('');
+            updateProviderSettings();
             document.getElementById('profileId').value = '';
             document.getElementById('isTeamLead').checked = false;
             updateAvatarPreview('', '');
             document.getElementById('deleteProfileBtn').style.display = 'none'; // Hide delete button for new profiles
             document.getElementById('profileModal').classList.add('active');
         }
+
+        function updateProviderSettings() {
+            const provider = document.getElementById("runtimeProvider").value;
+            const native = provider === "antigravity";
+            document.getElementById("nativeSettings").style.display = native ? "" : "none";
+            document.getElementById("modelSettings").style.display = native ? "none" : "";
+            document.getElementById("effortSettings").style.display = native ? "none" : "";
+            const select = document.getElementById('preferredModel');
+            let selected = select.value;
+            for (const option of select.options) {
+                const claude = /^(claude-|sonnet$|opus$|haiku$)/i.test(option.value);
+                option.disabled = !!option.value && ((provider === 'codex' && claude) || (provider === 'claude-code' && !claude));
+                if (option.disabled && option.value === selected) selected = '';
+            }
+            select.value = selected;
+            if (!selected) setReasoningEffort('');
+        }
+        document.getElementById("runtimeProvider").addEventListener("change", updateProviderSettings);
 
         const modelEfforts = new Map();
 
@@ -874,11 +906,12 @@
 
         function selectProfileModel(value) {
             const select = document.getElementById('preferredModel');
-            value = value || 'sonnet';
+            value = value || '';
             if (![...select.options].some(option => option.value === value)) {
                 select.add(new Option(value + ' (saved)', value));
             }
             select.value = value;
+            updateProviderSettings();
             setReasoningEffort(document.getElementById('preferredReasoningEffort').value);
         }
 
@@ -910,6 +943,10 @@
             document.getElementById('bio').value = profile.bio || '';
             document.getElementById('skills').value = (profile.skills || []).join(', ');
             document.getElementById('interests').value = (profile.interests || []).join(', ');
+            document.getElementById("runtimeProvider").value = profile.runtimeProvider || "";
+            document.getElementById("nativeModel").value = profile.preferredModel || "";
+            document.getElementById("nativeEffort").value = profile.preferredReasoningEffort || "";
+            updateProviderSettings();
             selectProfileModel(profile.preferredModel);
             setReasoningEffort(profile.preferredReasoningEffort || "");
             document.getElementById('isTeamLead').checked = profile.isTeamLead || false;
@@ -961,7 +998,8 @@
 
             const skills = skillsText ? skillsText.split(',').map(s => s.trim()).filter(s => s) : [];
             const interests = interestsText ? interestsText.split(',').map(s => s.trim()).filter(s => s) : [];
-            const preferredModel = document.getElementById('preferredModel').value;
+            const runtimeProvider = document.getElementById('runtimeProvider').value;
+            const preferredModel = runtimeProvider === 'antigravity' ? document.getElementById('nativeModel').value : document.getElementById('preferredModel').value;
             const agentInstructions = document.getElementById('agentInstructions').value.trim();
             const isTeamLead = document.getElementById('isTeamLead').checked;
 
@@ -973,8 +1011,9 @@
                 bio: bio || null,
                 skills: skills,
                 interests: interests,
-                preferredModel: preferredModel || 'sonnet',
-                preferredReasoningEffort: document.getElementById('preferredReasoningEffort').value,
+                runtimeProvider: runtimeProvider,
+                preferredModel: runtimeProvider ? preferredModel : (preferredModel || 'sonnet'),
+                preferredReasoningEffort: runtimeProvider === 'antigravity' ? document.getElementById('nativeEffort').value : document.getElementById('preferredReasoningEffort').value,
                 agentInstructions: agentInstructions || null,
                 isTeamLead: isTeamLead
             };

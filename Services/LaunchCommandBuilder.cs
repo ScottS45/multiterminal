@@ -1,7 +1,9 @@
-﻿using System;
+using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 
 namespace MultiTerminal.Services
 {
@@ -64,13 +66,26 @@ namespace MultiTerminal.Services
             CodexPromptService.EnsureStartupFiles();
             string launchScriptPath = CodexPromptService.GetLaunchScriptPath();
             string binaryVariable = isCodex ? "MULTITERMINAL_CODEX_BIN" : "MULTITERMINAL_CLAUDE_BIN";
+            string helperLimitEnvironment = isCodex
+                ? $"$env:MULTITERMINAL_CODEX_HELPER_LIMIT = '{project.EffectiveCodexHelperLimit.ToString(CultureInfo.InvariantCulture)}'; "
+                : "";
             string storedKind = Models.TerminalKindHelper.ToStorageString(kind);
+            string folderAccessEnvironment = "";
+            if (!string.IsNullOrWhiteSpace(project?.Id))
+            {
+                using var database = new ProjectDatabase();
+                string rules = Conversation.ConversationDocument.ProductionFolderInstructions(database, project.Id)
+                    + ProjectFolderAccess.Instructions(database.GetFolderAccess(project.Id));
+                if (rules.Length > 0)
+                    folderAccessEnvironment = "$env:MULTITERMINAL_FOLDER_RULES_B64 = '"
+                        + Convert.ToBase64String(Encoding.UTF8.GetBytes(rules)) + "'; ";
+            }
             return new LaunchCommand
             {
                 WorkingDirectory = workingDir,
                 ProjectId = project?.Id,
                 AiProvider = provider,
-                AutoRunCommand = $"$env:{binaryVariable} = '{EscapeSingleQuotes(binary)}'; try {{ & '{EscapeSingleQuotes(launchScriptPath)}' -Provider '{storedKind}'; $launchExitCode = $LASTEXITCODE }} catch {{ Write-Error $_ -ErrorAction Continue; $launchExitCode = 1 }}; if ($launchExitCode -ne 0) {{ Write-Host ('{provider} launch failed (exit ' + $launchExitCode + ').'); [void](Read-Host 'Press Enter to return to the dashboard') }}; exit $launchExitCode"
+                AutoRunCommand = $"$env:{binaryVariable} = '{EscapeSingleQuotes(binary)}'; {helperLimitEnvironment}{folderAccessEnvironment}try {{ & '{EscapeSingleQuotes(launchScriptPath)}' -Provider '{storedKind}'; $launchExitCode = $LASTEXITCODE }} catch {{ Write-Error $_ -ErrorAction Continue; $launchExitCode = 1 }}; if ($launchExitCode -ne 0) {{ Write-Host ('{provider} launch failed (exit ' + $launchExitCode + ').'); [void](Read-Host 'Press Enter to return to the dashboard') }}; exit $launchExitCode"
             };
         }
 

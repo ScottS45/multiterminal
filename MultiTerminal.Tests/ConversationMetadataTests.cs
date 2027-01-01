@@ -8,6 +8,29 @@ namespace MultiTerminal.Tests
     public sealed class ConversationMetadataTests
     {
         [Fact]
+        public void OnlyNativeFeedbackReceiptsAppearInReopenedConversation()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "mt_rating_" + Guid.NewGuid().ToString("N"));
+            var store = new ConversationStore(root);
+            try
+            {
+                string id = Guid.NewGuid().ToString("N");
+                File.WriteAllText(Path.Combine(root, id + ".json"), $$"""
+                    {"Id":"{{id}}","ProjectId":"fixture","Messages":[{"Role":"assistant","Text":"Old reply","Rating":"up"}]}
+                    """);
+                var saved = store.Load(id, "fixture");
+                Assert.Null(saved.Messages[0].SubmittedFeedback);
+                Assert.Null(saved.Messages[0].FeedbackTurnId);
+                saved.Messages.Add(new ConversationMessage { Role = "assistant", Text = "New reply", FeedbackTurnId = "turn", SubmittedFeedback = "down" });
+                store.Save(saved);
+                var reopened = store.Load(id, "fixture");
+                Assert.Equal("turn", reopened.Messages[1].FeedbackTurnId);
+                Assert.Equal("down", reopened.Messages[1].SubmittedFeedback);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        [Fact]
         public void ChooserReadsMetadataAndOpenReadsAuthoritativeHistory()
         {
             string root = Path.Combine(Path.GetTempPath(), "mt_metadata_" + Guid.NewGuid().ToString("N"));

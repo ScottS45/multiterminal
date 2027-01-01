@@ -20,7 +20,7 @@ function inlineMarkdown(text,depth=0){
             const caption=autolink?target:inlineMarkdown(label,depth+1);
             html+=image
                 ? '<button type="button" class="markdownLink" data-image-reference="'+target+'">'+caption+'</button>'
-                : '<a href="#" data-open-reference="'+target+'">'+caption+'</a>';
+                : '<a href="#" aria-haspopup="menu" data-open-reference="'+target+'">'+caption+'</a>';
         }else if(delimiter){
             const tag=delimiter==='~~'?'del':delimiter.length===2?'strong':'em';
             html+='<'+tag+'>'+inlineMarkdown(formatted,depth+1)+'</'+tag+'>';

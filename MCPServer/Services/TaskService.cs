@@ -142,9 +142,10 @@ namespace MultiTerminal.MCPServer.Services
         /// ReportSaved so kanban badges refresh. Overload for the REST TaskReportsController, which
         /// owns id generation; the id-less overload above auto-generates the id for in-app callers.
         /// </summary>
-        public void SaveTaskReport(string id, string taskId, string invocationId, string agentName, string reportType, string reportContent, string verdict, int? score, string createdBy)
+        public void SaveTaskReport(string id, string taskId, string invocationId, string agentName, string reportType, string reportContent, string verdict, int? score, string createdBy, string updatedBy = null, string managedProjectId = null)
         {
-            _taskDb.SaveTaskReport(id, taskId, invocationId, agentName, reportType, reportContent, verdict, score, createdBy);
+            WithManagedSideTableWrite(taskId, managedProjectId, updatedBy, () =>
+                _taskDb.SaveTaskReport(id, taskId, invocationId, agentName, reportType, reportContent, verdict, score, createdBy));
             _host.NotifyReportSaved(taskId, id, agentName, verdict);
         }
 
@@ -357,12 +358,16 @@ namespace MultiTerminal.MCPServer.Services
         /// <param name="taskId">The task ID to claim</param>
         /// <param name="assignee">The terminal name claiming the task</param>
         /// <param name="priorityOverride">Optional priority override. If specified, uses this instead of task's priority.</param>
-        public ClaimTaskResult ClaimTask(string taskId, string assignee, string priorityOverride = null, bool allowReassign = false, string expectedProjectId = null)
+        public ClaimTaskResult ClaimTask(string taskId, string assignee, string priorityOverride = null, bool allowReassign = false,
+            string expectedProjectId = null, DateTime? expectedTodoRevision = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
                 return new ClaimTaskResult { Success = false, Error = $"Task not found: {taskId}" };
             }
+
+            if (!MatchesTodoRevision(task, expectedTodoRevision))
+                return new ClaimTaskResult { Success = false, Error = "The task changed. Refresh it before starting work." };
 
             // Claim-scope binding (cf32b08f adversary HIGH-2 + security HIGH-3): when the caller
             // declares its project scope, EVERY claim — first claim of an unassigned task, reclaim,
@@ -425,7 +430,7 @@ namespace MultiTerminal.MCPServer.Services
                         if (IsTerminalInCriticalSection(assignee))
                         {
                             // Queue the urgent task - it will activate when critical section ends
-                            if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, isLowPriority: false))
+                            if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, expectedTodoRevision))
                             {
                                 return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                             }
@@ -452,7 +457,7 @@ namespace MultiTerminal.MCPServer.Services
                             // re-activate that task in the window after MakeTaskActive released the lock, and the
                             // stale re-pause would clobber it → zero active. ActivateExclusively is the SOLE
                             // make-active state-write authority; this is pure side-effect keyed off its result.
-                            var activation = MakeTaskActive(task, assignee, taskId, allowReassign, expectedProjectId);
+                            var activation = MakeTaskActive(task, assignee, taskId, allowReassign, expectedProjectId, expectedTodoRevision);
                             if (!activation.Ok)
                             {
                                 return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
@@ -464,7 +469,7 @@ namespace MultiTerminal.MCPServer.Services
 
                     case "low":
                         // Add to bottom of paused stack
-                        if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, isLowPriority: true))
+                        if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, expectedTodoRevision, isLowPriority: true))
                         {
                             return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                         }
@@ -485,7 +490,7 @@ namespace MultiTerminal.MCPServer.Services
                     case "normal":
                     default:
                         // Queue behind current task (doesn't interrupt)
-                        if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, isLowPriority: false))
+                        if (!QueueTaskForTerminal(task, assignee, allowReassign, expectedProjectId, expectedTodoRevision))
                         {
                             return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                         }
@@ -508,7 +513,7 @@ namespace MultiTerminal.MCPServer.Services
             {
                 // No active task - make this task active regardless of priority. No prior active sibling to
                 // pause, so ActivateExclusively pauses nothing (empty set) and there is no pause side-effect.
-                if (!MakeTaskActive(task, assignee, taskId, allowReassign, expectedProjectId).Ok)
+                if (!MakeTaskActive(task, assignee, taskId, allowReassign, expectedProjectId, expectedTodoRevision).Ok)
                 {
                     return new ClaimTaskResult { Success = false, Error = claimPersistFailed };
                 }
@@ -591,10 +596,16 @@ namespace MultiTerminal.MCPServer.Services
         }
 
 
+        // A card dispatch carries the To Do revision the user selected.
+        private static bool MatchesTodoRevision(KanbanTask task, DateTime? expected) =>
+            !expected.HasValue || task.Status == "todo" && task.UpdatedAt.ToUniversalTime() == expected.Value.ToUniversalTime();
+
         // Recheck under the existing per-task mutation lock. The initial ClaimTask snapshot
         // can become stale while a different terminal claims or moves the same task.
-        private static void ValidateClaimOwnership(KanbanTask task, string assignee, bool allowReassign, string expectedProjectId)
+        private static void ValidateClaimOwnership(KanbanTask task, string assignee, bool allowReassign, string expectedProjectId, DateTime? expectedTodoRevision)
         {
+            if (!MatchesTodoRevision(task, expectedTodoRevision))
+                throw new InvalidOperationException("The task changed before the claim was persisted.");
             if (task.Status == "done")
                 throw new InvalidOperationException("Completed tasks must be returned to To Do before claiming them.");
             if (!string.IsNullOrEmpty(expectedProjectId)
@@ -610,7 +621,8 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         /// <returns>true if the claim persisted; false (not found OR DB write failed) so ClaimTask aborts
         /// with Success=false. The core claim persist is FATAL (P5 pipeline A); summary is best-effort.</returns>
-        private bool QueueTaskForTerminal(KanbanTask task, string assignee, bool allowReassign, string expectedProjectId, bool isLowPriority = false)
+        private bool QueueTaskForTerminal(KanbanTask task, string assignee, bool allowReassign, string expectedProjectId,
+            DateTime? expectedTodoRevision, bool isLowPriority = false)
         {
             // Core claim persist through the write path, no broadcast — the ClaimTask caller broadcasts
             // once after the whole claim. Low priority tasks get a past timestamp to sort to the bottom.
@@ -618,7 +630,7 @@ namespace MultiTerminal.MCPServer.Services
             {
                 if (MutateTaskInternal(task.Id, t =>
                 {
-                    ValidateClaimOwnership(t, assignee, allowReassign, expectedProjectId);
+                    ValidateClaimOwnership(t, assignee, allowReassign, expectedProjectId, expectedTodoRevision);
                     t.Assignee = assignee;
                     t.Status = "in_progress";
                     t.SubStatus = "queued";
@@ -722,7 +734,8 @@ namespace MultiTerminal.MCPServer.Services
         /// are the sibling(s) ActivateExclusively ACTUALLY paused (atomically, under the assignee lock) — the
         /// caller emits their pause summary/activity side-effects OFF this set, never by re-writing state
         /// (7c59c004 Codex class-close: an off-lock re-pause can clobber a concurrent serialized re-activation).</returns>
-        private (bool Ok, List<string> PausedIds, List<string> PausedTitles) MakeTaskActive(KanbanTask task, string assignee, string taskId, bool allowReassign, string expectedProjectId)
+        private (bool Ok, List<string> PausedIds, List<string> PausedTitles) MakeTaskActive(KanbanTask task, string assignee, string taskId, bool allowReassign,
+            string expectedProjectId, DateTime? expectedTodoRevision)
         {
             List<string> pausedIds;
             List<string> pausedTitles;
@@ -737,7 +750,7 @@ namespace MultiTerminal.MCPServer.Services
             {
                 if (MutateTaskInternal(taskId, t =>
                 {
-                    ValidateClaimOwnership(t, assignee, allowReassign, expectedProjectId);
+                    ValidateClaimOwnership(t, assignee, allowReassign, expectedProjectId, expectedTodoRevision);
                     t.Assignee = assignee;
                     t.Status = "in_progress";
                 }) == null)
@@ -842,7 +855,7 @@ namespace MultiTerminal.MCPServer.Services
                 return new UpdateTaskStatusResult { Success = false, Error = $"Cannot change status: task {taskId} is a quick-task (immutable; status is permanently 'done')." };
 
             var validStatuses = new[] { "todo", "in_progress", "done", "suggestion" };
-            if (!validStatuses.Contains(status))
+            if (status != "paused" && !validStatuses.Contains(status))
             {
                 return new UpdateTaskStatusResult { Success = false, Error = $"Invalid status: {status}" };
             }
@@ -872,6 +885,15 @@ namespace MultiTerminal.MCPServer.Services
                     previousStatus = t.Status;
                     previousSubStatus = t.SubStatus;
                     assignee = t.Assignee;
+                    // Pause keeps both the assignment and its checklist settings.
+                    if (status == "paused")
+                    {
+                        if (expectedProjectId == null || string.IsNullOrWhiteSpace(assignee) || t.Status != "in_progress")
+                            throw new InvalidOperationException("Pause requires a current assignment and revision.");
+                        t.SubStatus = "paused";
+                        t.PausedAt = DateTime.UtcNow;
+                        return;
+                    }
                     t.Status = status;
 
                     // Manual override: if user explicitly sets status while AutoStatus is on, disable
@@ -921,7 +943,9 @@ namespace MultiTerminal.MCPServer.Services
             }
 
             // Auto-generate summary on status change
-            if (previousStatus != status && _host.SummaryService != null)
+            if (status == "paused")
+                EmitPauseSummaries(new[] { taskId }, new[] { task.Title }, assignee);
+            else if (previousStatus != status && _host.SummaryService != null)
             {
                 try
                 {
@@ -1333,21 +1357,13 @@ namespace MultiTerminal.MCPServer.Services
                 });
             }
 
-            // Generate changelog entry if task is marked as done and associated with a project
-            if (status == "done" && !string.IsNullOrEmpty(task.ProjectId) && _host.ChangelogService != null)
+            // A repeated Done request must not bump the project version again.
+            if (status == "done" && previousStatus != "done" && !string.IsNullOrEmpty(task.ProjectId) && _host.ChangelogService != null)
             {
                 try
                 {
-                    // Get the project to find its path
-                    if (_host.TryGetProject(task.ProjectId, out var project) && !string.IsNullOrEmpty(project.Path))
-                    {
-                        _host.ChangelogService.AddChangelogEntry(task, project.Path);
-                        _host.LogTrace($"[TaskService] Generated changelog entry for task {taskId} in project {project.Name}");
-                    }
-                    else
-                    {
-                        _host.LogTrace($"[TaskService] Skipping changelog: Project {task.ProjectId} has no path set");
-                    }
+                    _host.ChangelogService.AddChangelogEntry(task);
+                    _host.LogTrace($"[TaskService] Generated changelog entry for task {taskId} in project {task.ProjectId}");
                 }
                 catch (Exception ex)
                 {
@@ -2039,7 +2055,7 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Settle the work owned by a conversation after its lead and helpers finish.
         /// Explicitly completed cards stay Done. A successful turn can also close cards
-        /// with a fully completed checklist. Preserve all other work in To Do.
+        /// with a fully completed checklist. Interrupted work remains owned.
         /// </summary>
         public List<string> SettleConversationTasks(string projectId, string identity, bool completed, string reopenedTaskId = null)
         {
@@ -2051,7 +2067,9 @@ namespace MultiTerminal.MCPServer.Services
             foreach (var task in ownedTasks)
             {
                 // A reopened card's previous checklist can still be complete. Its follow-up requires fresh sign-off.
-                var status = completed && task.Id != reopenedTaskId && HasFinishedChecklist(task) ? "done" : "todo";
+                if (task.SubStatus != "active") continue;
+                if (completed && (task.Id == reopenedTaskId || !HasFinishedChecklist(task))) continue;
+                var status = completed ? "done" : "paused";
                 var result = UpdateTaskStatus(task.Id, status, expectedProjectId: projectId,
                     expectedAssignee: identity, expectedUpdatedAt: task.UpdatedAt, resumePausedTask: false);
                 if (!result.Success) errors.Add($"{task.Title}: {result.Error}");
@@ -2079,6 +2097,8 @@ namespace MultiTerminal.MCPServer.Services
             if (checklist.Count == 0) return; // Zero items → keep manual status
 
             bool allPending = checklist.All(c => c.Status == "pending");
+            // Pending items cannot release a claim. Reopening completed work is explicit.
+            if (task.Status == "done" || (allPending && (task.Status == "in_progress" || !string.IsNullOrEmpty(task.Assignee)))) return;
             bool allDone = checklist.All(c => c.Status == "done");
             bool anyActive = checklist.Any(c => c.Status == "coding" || c.Status == "testing");
 
@@ -2239,13 +2259,17 @@ namespace MultiTerminal.MCPServer.Services
         // Kanban Workflow: Enhanced Checklist Operations
         // =============================================
 
-        /// <summary>
-        /// Transition a checklist item to a new status with mandatory notes.
-        /// Enforces the state machine: pending→coding→testing→done (with cycling).
-        /// Agent can: pending→coding, coding→testing.
-        /// PM/tester can: testing→coding, testing→done.
-        /// </summary>
-        public UpdateChecklistItemResult TransitionChecklistItem(string taskId, int itemIndex, string newStatus, string notes, string updatedBy)
+        // Check against the current record while the write lock is held.
+        private static void RequireManagedAssignment(KanbanTask task, string projectId, string identity)
+        {
+            if (projectId == null) return;
+            if (string.IsNullOrWhiteSpace(identity) || task.Status != "in_progress" ||
+                !string.Equals(task.ProjectId, projectId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(task.Assignee, identity, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The managed conversation no longer owns this active assignment.");
+        }
+
+        public UpdateChecklistItemResult TransitionChecklistItem(string taskId, int itemIndex, string newStatus, string notes, string updatedBy, string managedProjectId = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
@@ -2275,7 +2299,7 @@ namespace MultiTerminal.MCPServer.Services
                 // Validate the transition
                 var validTransitions = new Dictionary<string, string[]>
                 {
-                    { "pending", new[] { "coding" } },
+                    { "pending", new[] { "coding", "done" } },
                     { "coding", new[] { "testing" } },
                     { "testing", new[] { "coding", "done" } }
                 };
@@ -2289,8 +2313,8 @@ namespace MultiTerminal.MCPServer.Services
                     };
                 }
 
-                // Notes are mandatory for coding→testing, testing→coding, testing→done
-                if ((previousStatus == "coding" || previousStatus == "testing") && string.IsNullOrWhiteSpace(notes))
+                // Non-code deliverables can go directly to Done with their evidence.
+                if ((previousStatus != "pending" || newStatus == "done") && string.IsNullOrWhiteSpace(notes))
                 {
                     return new UpdateChecklistItemResult
                     {
@@ -2327,6 +2351,7 @@ namespace MultiTerminal.MCPServer.Services
                 {
                     if (MutateTaskInternal(taskId, t =>
                     {
+                        RequireManagedAssignment(t, managedProjectId, updatedBy);
                         t.SetChecklist(checklist);
                         RecalculateAutoStatus(t);
                     }) == null)
@@ -2467,7 +2492,7 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Update a task's continuation notes for session handoff.
         /// </summary>
-        public UpdateContinuationResult UpdateTaskContinuation(string taskId, string continuationNotes, string updatedBy)
+        public UpdateContinuationResult UpdateTaskContinuation(string taskId, string continuationNotes, string updatedBy, string managedProjectId = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
@@ -2477,7 +2502,11 @@ namespace MultiTerminal.MCPServer.Services
             var assignee = task.Assignee;
             var title = task.Title;
 
-            if (!TryMutateTask(taskId, t => t.ContinuationNotes = continuationNotes))
+            if (!TryMutateTask(taskId, t =>
+            {
+                RequireManagedAssignment(t, managedProjectId, updatedBy);
+                t.ContinuationNotes = continuationNotes;
+            }))
             {
                 return new UpdateContinuationResult { Success = false, Error = "Failed to persist continuation notes" };
             }
@@ -2498,7 +2527,7 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Update a task's plan field.
         /// </summary>
-        public UpdateTaskResult UpdateTaskPlan(string taskId, string plan, string updatedBy)
+        public UpdateTaskResult UpdateTaskPlan(string taskId, string plan, string updatedBy, string managedProjectId = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
@@ -2511,7 +2540,11 @@ namespace MultiTerminal.MCPServer.Services
             var assignee = task.Assignee;
             var title = task.Title;
 
-            if (!TryMutateTask(taskId, t => t.Plan = plan))
+            if (!TryMutateTask(taskId, t =>
+            {
+                RequireManagedAssignment(t, managedProjectId, updatedBy);
+                t.Plan = plan;
+            }))
             {
                 return new UpdateTaskResult { Success = false, Error = "Failed to persist plan change" };
             }
@@ -2532,7 +2565,7 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Update a task's implementation summary and/or test results.
         /// </summary>
-        public UpdateTaskResult UpdateTaskSummaryFields(string taskId, string implementationSummary, string testResults, string updatedBy)
+        public UpdateTaskResult UpdateTaskSummaryFields(string taskId, string implementationSummary, string testResults, string updatedBy, string managedProjectId = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
             {
@@ -2547,6 +2580,7 @@ namespace MultiTerminal.MCPServer.Services
 
             if (!TryMutateTask(taskId, t =>
             {
+                RequireManagedAssignment(t, managedProjectId, updatedBy);
                 if (implementationSummary != null) t.ImplementationSummary = implementationSummary;
                 if (testResults != null) t.TestResults = testResults;
             }))
@@ -2932,7 +2966,22 @@ namespace MultiTerminal.MCPServer.Services
         // Task File Links
         // =============================================
 
-        public LinkFileResult LinkFile(string taskId, string filePath, string description, int? lineStart, int? lineEnd, string addedBy, int? checklistItemIndex = null)
+        // Serialize the ownership check and side-table write with task reassignment.
+        private void WithManagedSideTableWrite(string taskId, string managedProjectId, string updatedBy, Action write)
+        {
+            lock (TaskWriteLock(taskId))
+            {
+                if (managedProjectId != null)
+                {
+                    if (!_tasks.TryGetValue(taskId, out var current))
+                        throw new InvalidOperationException($"Task not found: {taskId}");
+                    RequireManagedAssignment(current, managedProjectId, updatedBy);
+                }
+                write();
+            }
+        }
+
+        public LinkFileResult LinkFile(string taskId, string filePath, string description, int? lineStart, int? lineEnd, string addedBy, int? checklistItemIndex = null, string updatedBy = null, string managedProjectId = null)
         {
             if (!_tasks.TryGetValue(taskId, out var task))
                 return new LinkFileResult { Success = false, Error = $"Task not found: {taskId}" };
@@ -2984,7 +3033,8 @@ namespace MultiTerminal.MCPServer.Services
             try
             {
                 var id = Guid.NewGuid().ToString("N").Substring(0, 8);
-                _taskDb.AddFileLink(id, taskId, filePath, description, lineStart, lineEnd, addedBy, checklistItemIndex);
+                WithManagedSideTableWrite(taskId, managedProjectId, updatedBy, () =>
+                    _taskDb.AddFileLink(id, taskId, filePath, description, lineStart, lineEnd, addedBy, checklistItemIndex));
                 var files = _taskDb.GetFileLinksForTask(taskId);
                 return new LinkFileResult { Success = true, FileCount = files.Count };
             }
@@ -2996,14 +3046,15 @@ namespace MultiTerminal.MCPServer.Services
         }
 
 
-        public UnlinkFileResult UnlinkFile(string taskId, string filePath)
+        public UnlinkFileResult UnlinkFile(string taskId, string filePath, string updatedBy = null, string managedProjectId = null)
         {
             if (!_tasks.ContainsKey(taskId))
                 return new UnlinkFileResult { Success = false, Error = $"Task not found: {taskId}" };
 
             try
             {
-                _taskDb.RemoveFileLink(taskId, filePath);
+                WithManagedSideTableWrite(taskId, managedProjectId, updatedBy, () =>
+                    _taskDb.RemoveFileLink(taskId, filePath));
                 return new UnlinkFileResult { Success = true };
             }
             catch (Exception ex)

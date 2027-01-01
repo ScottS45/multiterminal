@@ -6,6 +6,18 @@ namespace MultiTerminal.Tests;
 
 public class HelperTaskBindingTests
 {
+    [Theory]
+    [InlineData("handoff required", "idle", "completed", true)]
+    [InlineData("disconnected", "running", "completed", false)]
+    [InlineData("handoff required", "idle", "interrupted", false)]
+    [InlineData("failed", "idle", "completed", false)]
+    [InlineData("disconnected", "completed", "interrupted", false)]
+    [InlineData("disconnected", "completed", null, true)]
+    public void RecognizesCompletedResponsesWithoutTreatingAStalePriorTurnAsCurrent(string status, string previous, string turn, bool finished)
+    {
+        Assert.Equal(finished, ConversationDocument.HelperHasFinishedResponse(status, previous, turn));
+    }
+
     [Fact]
     public async Task NativeDispatchLinksOnceAndCompletionLeavesBoardWorkOutstanding()
     {
@@ -28,11 +40,15 @@ public class HelperTaskBindingTests
                     var session = (ConversationSession)typeof(ConversationDocument).GetField("_session", flags).GetValue(view);
                     session.ThreadId = Guid.NewGuid().ToString("D");
                     session.AutoCheckpoint = false;
+                    typeof(ConversationDocument).GetField("_ownership", flags).SetValue(view, new ConversationStore().AcquireOwnership(session));
                     var identity = (Dictionary<string, string>)typeof(ConversationDocument).GetMethod("RegisterIdentity", flags).Invoke(view, null);
+                    var foreground = broker.CreateTask("Foreground", "Lead work", "User", "todo", "normal", session.ProjectId);
+                    Assert.True(broker.ClaimTask(foreground.TaskId, identity["MULTITERMINAL_NAME"], expectedProjectId: session.ProjectId).Success);
                     var created = broker.CreateTask("Implement fixture", "One writer", "User", "todo", "normal", session.ProjectId);
                     Assert.True(created.Success);
                     Assert.True(broker.ClaimTask(created.TaskId, identity["MULTITERMINAL_NAME"], expectedProjectId: session.ProjectId).Success);
                     var task = broker.GetTask(created.TaskId);
+                    Assert.Equal("queued", task.SubStatus);
                     var notify = typeof(ConversationDocument).GetMethod("HandleNotification", flags);
                     string helper = Guid.NewGuid().ToString("D");
                     void Notify(string method, object data) => notify.Invoke(view, new object[] { method, JsonSerializer.SerializeToElement(data) });
@@ -47,8 +63,24 @@ public class HelperTaskBindingTests
                     Notify("item/completed", dispatch);
                     Assert.Equal(task.Id, session.HelperTaskIds[helper]);
                     Assert.Single(session.HelperTaskBindings);
+                    var second = broker.CreateTask("Independent fixture", "Separate writer", "User", "todo", "normal", session.ProjectId);
+                    Assert.True(broker.ClaimTask(second.TaskId, identity["MULTITERMINAL_NAME"], expectedProjectId: session.ProjectId).Success);
+                    var secondTask = broker.GetTask(second.TaskId);
+                    string secondHelper = Guid.NewGuid().ToString("D");
+                    verified.Add(secondHelper);
+                    Notify("item/completed", new { threadId = session.ThreadId, item = new { id = "second-dispatch",
+                        type = "collabAgentToolCall", tool = "spawnAgent", senderThreadId = session.ThreadId,
+                        receiverThreadIds = new[] { secondHelper }, status = "completed",
+                        prompt = $"MultiTerminal assignment: {secondTask.Id} {secondTask.UpdatedAt:O}\nImplement the independent fixture." } });
+                    Assert.Equal(secondTask.Id, session.HelperTaskIds[secondHelper]);
+                    Notify("turn/started", new { threadId = secondHelper });
                     Notify("turn/completed", new { threadId = helper, turn = new { status = "completed" } });
-                    Assert.Equal("in_progress", broker.GetTask(task.Id).Status);
+                    Assert.Throws<InvalidOperationException>(() => view.CloseHelperView(secondHelper));
+                    Assert.Equal("queued", broker.GetTask(secondTask.Id).SubStatus);
+                    Notify("turn/completed", new { threadId = secondHelper, turn = new { status = "completed" } });
+                    view.CloseHelperView(secondHelper);
+                    Assert.Equal("queued", broker.GetTask(task.Id).SubStatus);
+                    Assert.Equal("active", broker.GetTask(foreground.TaskId).SubStatus);
                     view.CloseHelperView(helper);
                     Assert.True(session.Helpers[helper].GetProperty("viewClosed").GetBoolean());
                     Assert.Equal(task.Id, session.HelperTaskIds[helper]);
@@ -57,7 +89,8 @@ public class HelperTaskBindingTests
                     Assert.False(session.Helpers[helper].GetProperty("viewClosed").GetBoolean());
                     Assert.Throws<InvalidOperationException>(() => view.CloseHelperView(helper));
                     var saved = new ConversationStore().Load(session.Id, session.ProjectId);
-                    Assert.Equal(task.Id, Assert.Single(saved.HelperTaskBindings).TaskId);
+                    Assert.Contains(saved.HelperTaskBindings, entry => entry.TaskId == task.Id);
+                    Assert.Contains(saved.HelperTaskBindings, entry => entry.TaskId == secondTask.Id);
                 }
                 outcome.SetResult();
             }
@@ -90,6 +123,8 @@ public class HelperTaskBindingTests
         Assert.False(ConversationDocument.CurrentNativeAssignment(binding, task));
         task.UpdatedAt = revision;
         task.SubStatus = "queued";
+        Assert.True(ConversationDocument.CurrentNativeAssignment(binding, task));
+        task.SubStatus = "paused";
         Assert.False(ConversationDocument.CurrentNativeAssignment(binding, task));
         task.SubStatus = "active";
         task.Assignee = "other";

@@ -19,4 +19,5 @@ using System.Runtime.InteropServices;
 [assembly: Guid("a1b2c3d4-e5f6-7890-abcd-ef1234567890")]
 
 [assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
+// Local editions use YYYY.MM.DD.build. Increment the build number for each release.
+[assembly: AssemblyFileVersion("2026.12.30.217")]

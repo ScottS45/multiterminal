@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -60,7 +60,7 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Create a new team member profile.
         /// </summary>
-        public CreateProfileResult CreateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null)
+        public CreateProfileResult CreateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null, string runtimeProvider = null)
         {
             if (string.IsNullOrWhiteSpace(id))
             {
@@ -81,7 +81,8 @@ namespace MultiTerminal.MCPServer.Services
                 Bio = bio,
                 AgentInstructions = agentInstructions,
                 PreferredModel = preferredModel ?? "sonnet",
-                PreferredReasoningEffort = AiModelService.NormalizeEffort(preferredReasoningEffort),
+                RuntimeProvider = runtimeProvider,
+                PreferredReasoningEffort = preferredReasoningEffort,
                 IsTeamLead = isTeamLead ?? false,
                 CreatedAt = DateTime.UtcNow,
                 UpdatedAt = DateTime.UtcNow
@@ -111,7 +112,7 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Update an existing team member profile. Only provided fields are updated.
         /// </summary>
-        public UpdateProfileResult UpdateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null)
+        public UpdateProfileResult UpdateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null, string runtimeProvider = null)
         {
             if (!_profiles.ContainsKey(id))
             {
@@ -134,7 +135,8 @@ namespace MultiTerminal.MCPServer.Services
                     if (projectIds != null) p.SetProjectIds(projectIds);
                     if (agentInstructions != null) p.AgentInstructions = agentInstructions;
                     if (preferredModel != null) p.PreferredModel = preferredModel;
-                    if (preferredReasoningEffort != null) p.PreferredReasoningEffort = AiModelService.NormalizeEffort(preferredReasoningEffort);
+                    if (runtimeProvider != null) p.RuntimeProvider = string.IsNullOrWhiteSpace(runtimeProvider) ? null : runtimeProvider;
+                    if (preferredReasoningEffort != null) p.PreferredReasoningEffort = AiModelService.ProfileEffort(p, preferredReasoningEffort);
                     if (isTeamLead.HasValue) p.IsTeamLead = isTeamLead.Value;
                     p.UpdatedAt = DateTime.UtcNow;
                 });

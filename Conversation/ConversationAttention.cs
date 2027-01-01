@@ -21,7 +21,8 @@ namespace MultiTerminal.Conversation
         private bool _waitingForAgent;
         private bool _leadTurnCompleted;
         internal bool HasUserAttention => _approvals.Count > 0 || _leadNativeWait != null || NeedsAttention(_status) ||
-            _helpers.Values.Any(helper => NeedsAttention(String(helper, "status")));
+            _helpers.Values.Any(helper => NeedsAttention(String(helper, "status"))) ||
+            WorkspaceSessions().Any(worker => NeedsAttention(WorkspaceWorkerStatus(worker)));
 
         internal IReadOnlyList<ConversationAttentionRow> GetAttentionRows()
         {
@@ -58,6 +59,16 @@ namespace MultiTerminal.Conversation
                     Model = String(helper, "model"), Effort = String(helper, "effort"),
                     Assignment = assigned?.Title ?? String(helper, "assignment"), HelperId = id,
                     Priority = NeedsAttention(status) ? 0 : 1
+                });
+            }
+            foreach (var worker in WorkspaceSessions())
+            {
+                string status = WorkspaceWorkerStatus(worker);
+                rows.Add(new ConversationAttentionRow
+                {
+                    Project = _project.Name, Name = _broker.GetProfile(worker.ProfileId)?.Profile?.DisplayName ?? worker.ProfileId,
+                    Status = status, Model = worker.Delegation.Model ?? worker.Model, Effort = worker.Delegation.Effort ?? worker.Effort,
+                    Assignment = worker.Title, HelperId = worker.Id, Priority = NeedsAttention(status) ? 0 : 1
                 });
             }
             return rows;

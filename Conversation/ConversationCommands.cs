@@ -56,6 +56,8 @@ namespace MultiTerminal.Conversation
 
     internal sealed record ConversationGoal(string Objective, string Status, long TokensUsed, long? TokenBudget, long ElapsedSeconds)
     {
+        internal long? CreatedAt { get; init; }
+
         internal static ConversationGoal Read(JsonElement payload, string threadId)
         {
             if (!payload.TryGetProperty("goal", out var goal) || goal.ValueKind == JsonValueKind.Null) return null;
@@ -64,7 +66,28 @@ namespace MultiTerminal.Conversation
             return new(goal.GetProperty("objective").GetString(), goal.GetProperty("status").GetString(),
                 goal.GetProperty("tokensUsed").GetInt64(),
                 goal.TryGetProperty("tokenBudget", out var budget) && budget.ValueKind == JsonValueKind.Number ? budget.GetInt64() : null,
-                goal.GetProperty("timeUsedSeconds").GetInt64());
+                goal.GetProperty("timeUsedSeconds").GetInt64())
+            {
+                CreatedAt = goal.TryGetProperty("createdAt", out var created) && created.ValueKind == JsonValueKind.Number
+                    ? created.GetInt64() : null
+            };
+        }
+
+        internal static async Task<ConversationGoal> ClearCompletedAsync(Func<string, object, Task<JsonElement>> request,
+            string threadId, ConversationGoal expected, Func<bool> stillCurrent)
+        {
+            if (expected?.Status != "complete") return expected;
+
+            // Native clear has no goal-ID precondition. Re-read before mutating and use
+            // notifications from the owning connection to detect intervening changes.
+            var latest = Read(await request("thread/goal/get", new { threadId }), threadId);
+            if (latest?.Status != "complete" || latest.CreatedAt != expected.CreatedAt ||
+                latest.Objective != expected.Objective || !stillCurrent())
+                return latest;
+
+            var cleared = await request("thread/goal/clear", new { threadId, origin = "automatic" });
+            return cleared.GetProperty("cleared").GetBoolean()
+                ? null : Read(await request("thread/goal/get", new { threadId }), threadId);
         }
 
         internal object ToView() => new { objective = Objective, status = Status, tokensUsed = TokensUsed,
@@ -76,6 +99,7 @@ namespace MultiTerminal.Conversation
         private ConversationGoal _conversationGoal;
         private bool _goalCommandRunning;
         private int _goalNotificationVersion;
+        private Task _goalAutoClear = Task.CompletedTask;
 
         private static async Task<ConversationGoal> ReadConversationGoalAsync(CodexConversationClient client, string threadId)
         {
@@ -94,7 +118,41 @@ namespace MultiTerminal.Conversation
             _conversationGoal = goal;
             Post("conversationGoal", goal?.ToView());
             SettleFinishedTurnTasks();
+            ScheduleCompletedGoalClear();
         }
+
+        private void ScheduleCompletedGoalClear()
+        {
+            if (_disposing || !_threadReady || _working || _goalCommandRunning || !_goalAutoClear.IsCompleted ||
+                _ownership == null || _codex == null || _conversationGoal?.Status != "complete")
+                return;
+
+            _goalAutoClear = AutoClearCompletedGoalAsync(_codex, _conversationGoal);
+        }
+
+        private async Task AutoClearCompletedGoalAsync(CodexConversationClient client, ConversationGoal expected)
+        {
+            try { await ClearCompletedGoalAsync(client, expected); }
+            catch (Exception error) when (IsGoalCommandError(error))
+            {
+                // Keep the completed goal available for a retry through the next /goal command.
+                System.Diagnostics.Debug.WriteLine("Could not automatically clear the completed Codex goal: " + error.Message);
+            }
+        }
+
+        private async Task<ConversationGoal> ClearCompletedGoalAsync(CodexConversationClient client, ConversationGoal expected)
+        {
+            string threadId = _session.ThreadId;
+            int version = _goalNotificationVersion;
+            bool StillCurrent() => !_disposing && _session.ThreadId == threadId && version == _goalNotificationVersion;
+            var latest = await ConversationGoal.ClearCompletedAsync(client.RequestAsync, threadId, expected, StillCurrent);
+            if (StillCurrent()) UpdateConversationGoal(latest);
+            return _conversationGoal;
+        }
+
+        private static bool IsGoalCommandError(Exception error) =>
+            error is InvalidOperationException or IOException or TimeoutException or OperationCanceledException or
+                JsonException or KeyNotFoundException or System.ComponentModel.Win32Exception or System.Net.WebSockets.WebSocketException;
 
         private async Task HandleConversationCommandAsync(JsonElement request)
         {
@@ -126,6 +184,7 @@ namespace MultiTerminal.Conversation
                 _goalCommandRunning = true;
                 try
                 {
+                    await _goalAutoClear;
                     await RunGoalCommandAsync(command, request, text);
                 }
                 finally
@@ -133,9 +192,10 @@ namespace MultiTerminal.Conversation
                     _goalCommandRunning = false;
                     if (!heldOwnership && _codex == null) ReleaseOwnership();
                     SettleFinishedTurnTasks();
+                    ScheduleCompletedGoalClear();
                 }
             }
-            catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException or OperationCanceledException or JsonException or KeyNotFoundException or System.ComponentModel.Win32Exception or System.Net.WebSockets.WebSocketException)
+            catch (Exception error) when (IsGoalCommandError(error))
             {
                 Post("conversationCommandResult", new { text, title = "Command failed", summary = error.Message, error = true });
             }
@@ -151,6 +211,12 @@ namespace MultiTerminal.Conversation
             var current = client == null ? null : await ReadConversationGoalAsync(client, _session.ThreadId);
             if (version == _goalNotificationVersion) UpdateConversationGoal(current);
             else current = _conversationGoal;
+
+            if (current?.Status == "complete" && command.Kind != ConversationCommandKind.ClearGoal)
+            {
+                EnsureOwnership();
+                current = await ClearCompletedGoalAsync(client, current);
+            }
 
             if (command.Kind == ConversationCommandKind.ViewGoal)
             {

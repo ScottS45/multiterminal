@@ -47,6 +47,22 @@ namespace MultiTerminal.Tests
             GC.SuppressFinalize(this);
         }
 
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData(" ")]
+        public void InvalidRegistrationDoesNotPreventTheNextManagedConversation(string name)
+        {
+            using var broker = new MessageBroker();
+            Assert.False(broker.RegisterTerminal(name, "invalid").Success);
+            Assert.Null(broker.GetTerminal("invalid"));
+
+            string docId = Guid.NewGuid().ToString("N");
+            string identity = "Conversation-" + docId;
+            Assert.True(broker.RegisterTerminalUnique(identity, out _, docId, nonce: docId, requireExactName: true).Success);
+            Assert.Equal(identity, broker.GetTerminal(docId).Name);
+        }
+
         [Fact]
         public void NativeLineageRefinesOnlyMatchingProvisionalDescendants()
         {

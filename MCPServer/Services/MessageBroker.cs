@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -1796,6 +1796,9 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         public RegisterResult RegisterTerminal(string name, string docId = null, bool isTeamLead = false, int? channelPort = null, string nonce = null)
         {
+            // A missing name cannot enter the terminal index. Other broker paths assume a named registration.
+            if (string.IsNullOrWhiteSpace(name))
+                return new RegisterResult { Success = false, Error = "A terminal name is required." };
             LogInfo($"RegisterTerminal ENTRY: name='{name}', docId='{docId ?? "null"}', channelPort={channelPort?.ToString() ?? "null"}, noncePresented={!string.IsNullOrEmpty(nonce)}, stack={new System.Diagnostics.StackTrace(1, false).GetFrame(0)?.GetMethod()?.Name ?? "?"}");
 
             // Validate channel port range to prevent SSRF — only allow ports in the assigned range
@@ -3689,8 +3692,8 @@ namespace MultiTerminal.MCPServer.Services
         /// ReportSaved so kanban badges refresh. Overload for the REST TaskReportsController, which
         /// owns id generation; the id-less overload above auto-generates the id for in-app callers.
         /// </summary>
-        public void SaveTaskReport(string id, string taskId, string invocationId, string agentName, string reportType, string reportContent, string verdict, int? score, string createdBy)
-            => _taskService.SaveTaskReport(id, taskId, invocationId, agentName, reportType, reportContent, verdict, score, createdBy);
+        public void SaveTaskReport(string id, string taskId, string invocationId, string agentName, string reportType, string reportContent, string verdict, int? score, string createdBy, string updatedBy = null, string managedProjectId = null)
+            => _taskService.SaveTaskReport(id, taskId, invocationId, agentName, reportType, reportContent, verdict, score, createdBy, updatedBy, managedProjectId);
 
         /// <summary>List agent reports for a task (metadata only, no content).</summary>
         public List<Dictionary<string, object>> GetTaskReports(string taskId, string agentName = null, int limit = 50)
@@ -3951,8 +3954,9 @@ namespace MultiTerminal.MCPServer.Services
         /// <param name="priorityOverride">Optional priority override. If specified, uses this instead of task's priority.</param>
         /// <param name="allowReassign">When true, a task already claimed by another agent is reassigned to <paramref name="assignee"/> (task cf32b08f).</param>
         /// <param name="expectedProjectId">When set, ANY claim (unassigned claim or takeover) is refused unless the task belongs to this project (cf32b08f HIGH-2/HIGH-3 — write bound to the project-scoped read contract).</param>
-        public ClaimTaskResult ClaimTask(string taskId, string assignee, string priorityOverride = null, bool allowReassign = false, string expectedProjectId = null)
-            => _taskService.ClaimTask(taskId, assignee, priorityOverride, allowReassign, expectedProjectId);
+        public ClaimTaskResult ClaimTask(string taskId, string assignee, string priorityOverride = null, bool allowReassign = false,
+            string expectedProjectId = null, DateTime? expectedTodoRevision = null)
+            => _taskService.ClaimTask(taskId, assignee, priorityOverride, allowReassign, expectedProjectId, expectedTodoRevision);
 
         /// <summary>
         /// Check if a terminal is currently in a critical section.
@@ -4081,8 +4085,8 @@ namespace MultiTerminal.MCPServer.Services
         /// Agent can: pending→coding, coding→testing.
         /// PM/tester can: testing→coding, testing→done.
         /// </summary>
-        public UpdateChecklistItemResult TransitionChecklistItem(string taskId, int itemIndex, string newStatus, string notes, string updatedBy)
-            => _taskService.TransitionChecklistItem(taskId, itemIndex, newStatus, notes, updatedBy);
+        public UpdateChecklistItemResult TransitionChecklistItem(string taskId, int itemIndex, string newStatus, string notes, string updatedBy, string managedProjectId = null)
+            => _taskService.TransitionChecklistItem(taskId, itemIndex, newStatus, notes, updatedBy, managedProjectId);
 
         /// <summary>
         /// Assign a checklist item to a specific agent (or unassign by passing null).
@@ -4093,20 +4097,20 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Update a task's continuation notes for session handoff.
         /// </summary>
-        public UpdateContinuationResult UpdateTaskContinuation(string taskId, string continuationNotes, string updatedBy)
-            => _taskService.UpdateTaskContinuation(taskId, continuationNotes, updatedBy);
+        public UpdateContinuationResult UpdateTaskContinuation(string taskId, string continuationNotes, string updatedBy, string managedProjectId = null)
+            => _taskService.UpdateTaskContinuation(taskId, continuationNotes, updatedBy, managedProjectId);
 
         /// <summary>
         /// Update a task's plan field.
         /// </summary>
-        public UpdateTaskResult UpdateTaskPlan(string taskId, string plan, string updatedBy)
-            => _taskService.UpdateTaskPlan(taskId, plan, updatedBy);
+        public UpdateTaskResult UpdateTaskPlan(string taskId, string plan, string updatedBy, string managedProjectId = null)
+            => _taskService.UpdateTaskPlan(taskId, plan, updatedBy, managedProjectId);
 
         /// <summary>
         /// Update a task's implementation summary and/or test results.
         /// </summary>
-        public UpdateTaskResult UpdateTaskSummaryFields(string taskId, string implementationSummary, string testResults, string updatedBy)
-            => _taskService.UpdateTaskSummaryFields(taskId, implementationSummary, testResults, updatedBy);
+        public UpdateTaskResult UpdateTaskSummaryFields(string taskId, string implementationSummary, string testResults, string updatedBy, string managedProjectId = null)
+            => _taskService.UpdateTaskSummaryFields(taskId, implementationSummary, testResults, updatedBy, managedProjectId);
 
         /// <summary>
         /// Set a task as active, auto-pausing all other active tasks for the same assignee.
@@ -4138,11 +4142,11 @@ namespace MultiTerminal.MCPServer.Services
         // Task File Links
         // =============================================
 
-        public LinkFileResult LinkFile(string taskId, string filePath, string description, int? lineStart, int? lineEnd, string addedBy, int? checklistItemIndex = null)
-            => _taskService.LinkFile(taskId, filePath, description, lineStart, lineEnd, addedBy, checklistItemIndex);
+        public LinkFileResult LinkFile(string taskId, string filePath, string description, int? lineStart, int? lineEnd, string addedBy, int? checklistItemIndex = null, string updatedBy = null, string managedProjectId = null)
+            => _taskService.LinkFile(taskId, filePath, description, lineStart, lineEnd, addedBy, checklistItemIndex, updatedBy, managedProjectId);
 
-        public UnlinkFileResult UnlinkFile(string taskId, string filePath)
-            => _taskService.UnlinkFile(taskId, filePath);
+        public UnlinkFileResult UnlinkFile(string taskId, string filePath, string updatedBy = null, string managedProjectId = null)
+            => _taskService.UnlinkFile(taskId, filePath, updatedBy, managedProjectId);
 
         public GetTaskFilesResult GetTaskFiles(string taskId)
             => _taskService.GetTaskFiles(taskId);
@@ -4759,11 +4763,11 @@ namespace MultiTerminal.MCPServer.Services
         // delegations — controllers/panels are untouched. The terminal-registration region reaches the
         // relocated cache through _profileService's read accessors (TryGetProfile/ContainsProfile) plus its
         // public write path (MutateProfile/InsertProfile) — persist-first since e1643ccc, no cache-only bypass.
-        public CreateProfileResult CreateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null)
-            => _profileService.CreateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead, preferredReasoningEffort);
+        public CreateProfileResult CreateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null, string runtimeProvider = null)
+            => _profileService.CreateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead, preferredReasoningEffort, runtimeProvider);
 
-        public UpdateProfileResult UpdateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null)
-            => _profileService.UpdateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead, preferredReasoningEffort);
+        public UpdateProfileResult UpdateProfile(string id, string displayName, string avatarUrl, string role, string bio, List<string> skills, List<string> interests, List<string> projectIds = null, string agentInstructions = null, string preferredModel = null, bool? isTeamLead = null, string preferredReasoningEffort = null, string runtimeProvider = null)
+            => _profileService.UpdateProfile(id, displayName, avatarUrl, role, bio, skills, interests, projectIds, agentInstructions, preferredModel, isTeamLead, preferredReasoningEffort, runtimeProvider);
 
         public GetProfileResult GetProfile(string id) => _profileService.GetProfile(id);
 

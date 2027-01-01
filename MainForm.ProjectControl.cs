@@ -39,7 +39,7 @@ namespace MultiTerminal
             var actions = new Dictionary<TaskDialogButton, (ConversationDocument Pane, bool Close)>();
             foreach (var blocker in blockers)
             {
-                string label = $"{blocker.ExternalProjectName} · {blocker.TabText}";
+                string label = $"{blocker.ExternalProjectName} · {blocker.Text}";
                 var focus = new TaskDialogCommandLinkButton($"Go to {label}");
                 actions.Add(focus, (blocker, false));
                 page.Buttons.Add(focus);
@@ -150,6 +150,22 @@ namespace MultiTerminal
                 () => ActivateConversation(project, conversation, helper),
                 new ExternalConversationResult("unavailable", 503, Error: "MultiTerminal's window did not respond."));
             control.OnSendRequested = RequestExternalMessageAsync;
+            control.OnDesktopCodexRequested = DispatchDesktopCodexAsync;
+            control.RunProjectCommand = async (project, id, nonce, shell, script, request) =>
+            {
+                var run = await DispatchProjectControlAsync(() => DelegationPanes(project)
+                    .FirstOrDefault(pane => pane.AuthenticatesDelegation(id, nonce))
+                    ?.StartScopedProjectCommand(shell, script, request), (Task<ProjectShellResult>)null).ConfigureAwait(false);
+                return run == null ? null : await run.ConfigureAwait(false);
+            };
+            control.OnDelegateRequested = (project, request, nonce) => DispatchProjectControlAsync(
+                () => DispatchManagedDelegation(project, request, nonce), UnavailableDelegation);
+            control.OnDelegationStatusRequested = (project, parent, child, nonce) => DispatchProjectControlAsync(
+                () => ReadManagedDelegation(project, parent, child, nonce), UnavailableDelegation);
+            control.OnDelegationHandled = (project, parent, child, nonce) => DispatchProjectControlAsync(
+                () => ReadManagedDelegation(project, parent, child, nonce, handled: true), UnavailableDelegation);
+            control.OnManagedUsageRequested = (project, parent, nonce, limit) => DispatchProjectControlAsync(
+                () => EnumerateManagedUsage(project, parent, nonce, limit), (ManagedUsageEnumeration)null);
         }
 
         private async Task<T> DispatchProjectControlAsync<T>(Func<T> work, T unavailable)
@@ -176,7 +192,7 @@ namespace MultiTerminal
             if (existing != null)
             {
                 BringConversationForward(existing);
-                return new(ProjectOpenResult.Focused, project.Id, project.Name, existing.TabText,
+                return new(ProjectOpenResult.Focused, project.Id, project.Name, existing.Text,
                     existing.DockState == DockState.Float, panes.Length - 1);
             }
 

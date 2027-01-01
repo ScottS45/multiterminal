@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -418,6 +418,13 @@
             font-size: 11px;
             margin: 3px 0 0;
             overflow-wrap: anywhere;
+        }
+
+        .task-completion {
+            display: block;
+            color: var(--timestamp-color);
+            font-size: 11px;
+            margin-top: 3px;
         }
 
         .task-card {
@@ -1099,14 +1106,17 @@
         /* Delete popover */
         .delete-popover {
             display: none;
-            position: absolute;
+            position: fixed;
+            box-sizing: border-box;
             background-color: #2d2d2d;
             border: 1px solid var(--border-color);
             border-radius: 6px;
             padding: 12px;
             z-index: 150;
             box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-            min-width: 180px;
+            width: min(180px, calc(100% - 16px));
+            max-height: calc(100% - 16px);
+            overflow: auto;
         }
 
         .delete-popover.open {
@@ -1120,6 +1130,7 @@
 
         .delete-popover-actions {
             display: flex;
+            flex-wrap: wrap;
             justify-content: flex-end;
             gap: 8px;
         }
@@ -1604,8 +1615,10 @@
                 groups.get(projectId).tasks.push(task);
             }
 
+            // Done cards arrive newest first, so each group's first card gives its latest completion.
             const orderedGroups = [...groups.values()].sort((a, b) =>
                 Number(!a.projectId) - Number(!b.projectId) ||
+                (status === 'done' ? (b.tasks[0].completedAt || '').localeCompare(a.tasks[0].completedAt || '') : 0) ||
                 a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) ||
                 a.projectId.localeCompare(b.projectId));
             return orderedGroups.map(group => {
@@ -1662,10 +1675,18 @@
             sendToHost({type:'open_task_artifact',taskId:link.closest('.task-card').dataset.taskId,target:link.dataset.taskProposal});
         });
 
+        const localCompletionFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
         function renderTaskCard(task, status, projectLabel = '') {
             const assigneeColor = task.assignee ? getTerminalColor(task.assignee) : '#808080';
             const statusClass = status === 'in_progress' ? 'in-progress' : status;
             const priority = task.Priority || 'normal';
+
+            // Format the saved instant for display. The board still sorts by the recorded completion.
+            const completion = status === 'done' && task.completedAt ? new Date(task.completedAt) : null;
+            const completionLabel = completion && Number.isFinite(completion.getTime())
+                ? `<time class="task-completion" datetime="${completion.toISOString()}" title="Local completion time">Completed ${escapeHtml(localCompletionFormat.format(completion))}</time>`
+                : '';
 
             // Trigger async report fetch for in_progress tasks (for status popup + review icon)
             if (status === 'in_progress' && !taskReportsCache[task.id]) {
@@ -1679,7 +1700,7 @@
             } else if (status === 'todo') {
                 actions = `<button class="task-btn claim" onclick="openProfilePicker('run', '${task.id}')">Run task</button>`;
             }
-            actions = `<button class="task-btn" onclick="openProfilePicker('assign', '${task.id}')">Assign</button>` + actions;
+            actions = `<button class="task-btn" onclick="openProfilePicker('assign', '${task.id}')">Assign</button><button class="task-btn" onclick="event.stopPropagation(); sendToHost({type:'open_task_chatgpt',taskId:'${task.id}'})">Open ChatGPT</button>` + actions;
 
             // Show priority badge only for non-normal priorities
             const priorityBadge = priority !== 'normal'
@@ -1714,6 +1735,7 @@
                         </div>
                         <div class="task-title" onclick="event.stopPropagation(); openLifecycleBoard('${task.id}')" title="Open lifecycle board (id: ${escapeHtml(task.id || '')})"><span class="task-id">[${escapeHtml((task.id || '').substring(0, 8))}]</span>${escapeHtml(task.title)}${priorityBadge}</div>
                         ${projectLabel ? `<div class="task-project-label">${escapeHtml(projectLabel)}</div>` : ''}
+                        ${completionLabel}
                     </div>
                     ${task.Helpers && task.Helpers.length > 0 ? `
                         <div class="task-helpers">
@@ -2111,24 +2133,40 @@
 
         // Delete popover state
         let currentDeleteTaskId = null;
+        let deletePopoverAnchor = null;
 
         function openDeletePopover(event, taskId) {
             event.stopPropagation();
             currentDeleteTaskId = taskId;
+            deletePopoverAnchor = event.currentTarget;
+            document.getElementById('deletePopover').classList.add('open');
+            positionDeletePopover();
+        }
 
+        // Measure the open popover and keep it inside the docked WebView at either edge.
+        function positionDeletePopover() {
+            if (!deletePopoverAnchor) return;
+            if (!deletePopoverAnchor.isConnected) {
+                closeDeletePopover();
+                return;
+            }
             const popover = document.getElementById('deletePopover');
-            const button = event.currentTarget;
-            const rect = button.getBoundingClientRect();
-
-            // Position popover near the delete button
-            popover.style.top = (rect.bottom + 4) + 'px';
-            popover.style.left = (rect.left - 100) + 'px';
-            popover.classList.add('open');
+            const rect = deletePopoverAnchor.getBoundingClientRect();
+            const {width, height} = popover.getBoundingClientRect();
+            const margin = 8, gap = 4;
+            const rightmost = document.documentElement.clientWidth - width - margin;
+            const lowest = document.documentElement.clientHeight - height - margin;
+            const centered = rect.left + (rect.width - width) / 2;
+            const below = rect.bottom + gap;
+            const top = below <= lowest ? below : rect.top - height - gap;
+            popover.style.left = Math.max(margin, Math.min(centered, rightmost)) + 'px';
+            popover.style.top = Math.max(margin, Math.min(top, lowest)) + 'px';
         }
 
         function closeDeletePopover() {
             document.getElementById('deletePopover').classList.remove('open');
             currentDeleteTaskId = null;
+            deletePopoverAnchor = null;
         }
 
         function confirmDelete() {
@@ -2140,6 +2178,8 @@
             }
             closeDeletePopover();
         }
+
+        window.addEventListener('resize', positionDeletePopover);
 
         // Close popover when clicking outside
         document.addEventListener('click', (e) => {
@@ -2517,6 +2557,7 @@
         // See task 3007abb0 item 3 fix.
         let _oleBridgeStarted = false;
         let _pendingDragTitle = null;
+        let _pendingDragRevision = null;
 
         function handleDragStart(event) {
             const card = event.target.closest('.task-card');
@@ -2525,16 +2566,20 @@
             draggedTaskId = card.dataset.taskId;
             _oleBridgeStarted = false;
             card.classList.add('dragging');
-            event.dataTransfer.effectAllowed = 'move';
+            event.dataTransfer.effectAllowed = 'copyMove';
             // Include task title for cross-control drag (kanban → terminal drop)
             const task = tasks.find(t => t.id === draggedTaskId);
             _pendingDragTitle = task ? task.title : '';
+            _pendingDragRevision = task?.updatedAt ?? null;
             const dragPayload = JSON.stringify({
                 taskId: draggedTaskId,
                 title: _pendingDragTitle,
+                updatedAt: _pendingDragRevision,
                 source: 'multiterminal-kanban'
             });
             event.dataTransfer.setData('text/plain', dragPayload);
+            event.dataTransfer.setData('application/x-multiterminal-task', dragPayload);
+            sendToHost({ type: 'task_drag_begin', taskId: draggedTaskId, title: _pendingDragTitle, updatedAt: _pendingDragRevision });
             console.log('[TasksPanel drag] dragstart taskId=' + draggedTaskId);
 
             // NOTE: previously this method posted `task_drag_start` to the host
@@ -2560,7 +2605,7 @@
             if (!draggedTaskId) return;
             _oleBridgeStarted = true;
             console.log('[TasksPanel drag] cursor left WebView, handing off to OLE bridge taskId=' + draggedTaskId);
-            sendToHost({ type: 'task_drag_start', taskId: draggedTaskId, title: _pendingDragTitle || '' });
+            sendToHost({ type: 'task_drag_start', taskId: draggedTaskId, title: _pendingDragTitle || '', updatedAt: _pendingDragRevision });
         }
         document.addEventListener('dragleave', handleDocumentDragLeave);
 
@@ -2573,6 +2618,7 @@
             draggedTaskId = null;
             _oleBridgeStarted = false;
             _pendingDragTitle = null;
+            _pendingDragRevision = null;
             _dragOverTraced = false;
 
             // Remove drag-over from all columns

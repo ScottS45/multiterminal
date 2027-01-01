@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
@@ -160,7 +160,8 @@ namespace MultiTerminal.ProfilePanel
                     profile.AgentInstructions,
                     profile.PreferredModel,
                     profile.IsTeamLead,
-                    profile.PreferredReasoningEffort
+                    profile.PreferredReasoningEffort,
+                    profile.RuntimeProvider ?? ""
                 );
 
                 if (result.Success)
@@ -202,7 +203,8 @@ namespace MultiTerminal.ProfilePanel
                     profile.AgentInstructions,
                     profile.PreferredModel,
                     profile.IsTeamLead,
-                    profile.PreferredReasoningEffort
+                    profile.PreferredReasoningEffort,
+                    profile.RuntimeProvider ?? ""
                 );
 
                 if (result.Success)

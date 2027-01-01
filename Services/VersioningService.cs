@@ -49,23 +49,23 @@ namespace MultiTerminal.Services
             if (string.IsNullOrEmpty(projectPath))
                 throw new ArgumentException("Project path is required", nameof(projectPath));
 
-            // Load the project
+            var registered = _projectService.FindRegisteredProjectByPath(projectPath);
+            if (registered != null) return BumpRegisteredVersion(registered.Id, bumpType);
+
             var project = _projectService.LoadProject(projectPath);
             if (project == null)
                 throw new InvalidOperationException($"Project not found at path: {projectPath}");
 
-            // Parse current version (default to 0.1.0 if not set)
-            var currentVersion = ParseVersion(project.CurrentVersion ?? "0.1.0");
-
-            // Bump the version
-            var newVersion = Bump(currentVersion, bumpType);
-
-            // Update project
-            project.CurrentVersion = FormatVersion(newVersion);
+            project.CurrentVersion = NextVersion(project.CurrentVersion, bumpType);
             _projectService.SaveProject(project);
 
             return project.CurrentVersion;
         }
+
+        internal string BumpRegisteredVersion(string projectId, BumpType bumpType, Func<string, string> formatEntry = null) =>
+            _projectService.UpdateReleaseMetadata(projectId, current => NextVersion(current, bumpType), formatEntry);
+
+        private string NextVersion(string current, BumpType bumpType) => FormatVersion(Bump(ParseVersion(current), bumpType));
 
         /// <summary>
         /// Parse a version string into components.
@@ -119,7 +119,7 @@ namespace MultiTerminal.Services
         /// </summary>
         public string GetCurrentVersion(string projectPath)
         {
-            var project = _projectService.LoadProject(projectPath);
+            var project = _projectService.FindRegisteredProjectByPath(projectPath) ?? _projectService.LoadProject(projectPath);
             return project?.CurrentVersion ?? "0.1.0";
         }
     }

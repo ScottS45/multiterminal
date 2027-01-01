@@ -342,7 +342,7 @@ namespace MultiTerminal.API.Controllers
         [HttpPost("{taskId}/checklist/{itemIndex}/transition")]
         public IActionResult TransitionChecklistItem(string taskId, int itemIndex, [FromBody] TransitionChecklistRequest request)
         {
-            var result = _broker.TransitionChecklistItem(taskId, itemIndex, request.NewStatus, request.Notes, request.UpdatedBy);
+            var result = _broker.TransitionChecklistItem(taskId, itemIndex, request.NewStatus, request.Notes, request.UpdatedBy, request.ManagedProjectId);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
@@ -375,7 +375,7 @@ namespace MultiTerminal.API.Controllers
         [HttpPatch("{taskId}/continuation")]
         public IActionResult UpdateContinuation(string taskId, [FromBody] UpdateContinuationRequest request)
         {
-            var result = _broker.UpdateTaskContinuation(taskId, request.ContinuationNotes, request.UpdatedBy);
+            var result = _broker.UpdateTaskContinuation(taskId, request.ContinuationNotes, request.UpdatedBy, request.ManagedProjectId);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
@@ -388,7 +388,7 @@ namespace MultiTerminal.API.Controllers
         [HttpPatch("{taskId}/plan")]
         public IActionResult UpdatePlan(string taskId, [FromBody] UpdatePlanRequest request)
         {
-            var result = _broker.UpdateTaskPlan(taskId, request.Plan, request.UpdatedBy);
+            var result = _broker.UpdateTaskPlan(taskId, request.Plan, request.UpdatedBy, request.ManagedProjectId);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
@@ -401,7 +401,7 @@ namespace MultiTerminal.API.Controllers
         [HttpPatch("{taskId}/summary")]
         public IActionResult UpdateSummary(string taskId, [FromBody] UpdateSummaryRequest request)
         {
-            var result = _broker.UpdateTaskSummaryFields(taskId, request.ImplementationSummary, request.TestResults, request.UpdatedBy);
+            var result = _broker.UpdateTaskSummaryFields(taskId, request.ImplementationSummary, request.TestResults, request.UpdatedBy, request.ManagedProjectId);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
@@ -668,7 +668,7 @@ namespace MultiTerminal.API.Controllers
         [HttpPost("{taskId}/files")]
         public IActionResult LinkFile(string taskId, [FromBody] LinkFileRequest request)
         {
-            var result = _broker.LinkFile(taskId, request.FilePath, request.Description, request.LineStart, request.LineEnd, request.AddedBy, request.ChecklistItemIndex);
+            var result = _broker.LinkFile(taskId, request.FilePath, request.Description, request.LineStart, request.LineEnd, request.AddedBy, request.ChecklistItemIndex, request.UpdatedBy, request.ManagedProjectId);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
@@ -681,7 +681,7 @@ namespace MultiTerminal.API.Controllers
         [HttpPost("{taskId}/files/unlink")]
         public IActionResult UnlinkFile(string taskId, [FromBody] UnlinkFileRequest request)
         {
-            var result = _broker.UnlinkFile(taskId, request.FilePath);
+            var result = _broker.UnlinkFile(taskId, request.FilePath, request.UpdatedBy, request.ManagedProjectId);
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
@@ -920,6 +920,7 @@ namespace MultiTerminal.API.Controllers
         public string NewStatus { get; set; }
         public string Notes { get; set; }
         public string UpdatedBy { get; set; }
+        public string ManagedProjectId { get; set; }
     }
 
     public class AssignChecklistRequest
@@ -931,12 +932,14 @@ namespace MultiTerminal.API.Controllers
     {
         public string ContinuationNotes { get; set; }
         public string UpdatedBy { get; set; }
+        public string ManagedProjectId { get; set; }
     }
 
     public class UpdatePlanRequest
     {
         public string Plan { get; set; }
         public string UpdatedBy { get; set; }
+        public string ManagedProjectId { get; set; }
     }
 
     public class UpdateSummaryRequest
@@ -944,6 +947,7 @@ namespace MultiTerminal.API.Controllers
         public string ImplementationSummary { get; set; }
         public string TestResults { get; set; }
         public string UpdatedBy { get; set; }
+        public string ManagedProjectId { get; set; }
     }
 
     public class SetActiveRequest
@@ -974,6 +978,8 @@ namespace MultiTerminal.API.Controllers
 
     public class LinkFileRequest
     {
+        public string UpdatedBy { get; set; }
+        public string ManagedProjectId { get; set; }
         public string FilePath { get; set; }
         public string Description { get; set; }
         public int? LineStart { get; set; }
@@ -986,6 +992,8 @@ namespace MultiTerminal.API.Controllers
 
     public class UnlinkFileRequest
     {
+        public string UpdatedBy { get; set; }
+        public string ManagedProjectId { get; set; }
         public string FilePath { get; set; }
     }
 }

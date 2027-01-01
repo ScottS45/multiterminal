@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Data.SQLite;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
 // Use fully-qualified names to distinguish two Project classes:
 //   MultiTerminal.MCPServer.Models.Project  — lightweight kanban-grouping model used by MessageBroker
 //   MultiTerminal.Models.Project            — rich file-based project model with all new fields
@@ -196,7 +198,8 @@ namespace MultiTerminal.Services
                 ("team_lead",          "TEXT"),
                 ("default_terminal",   "TEXT NOT NULL DEFAULT 'claude-code'"),
                 ("source_control_account_id", "TEXT"),
-                ("status",             "TEXT DEFAULT 'active'")
+                ("status",             "TEXT DEFAULT 'active'"),
+                ("codex_helper_limit", "INTEGER")
             };
 
             foreach (var (colName, colDef) in newColumns)
@@ -265,6 +268,13 @@ namespace MultiTerminal.Services
                     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_project_paths_project ON project_paths(project_id);
+
+                -- Owner-edited sandbox rules are separate from agent-editable project path metadata.
+                CREATE TABLE IF NOT EXISTS project_folder_access (
+                    project_id TEXT PRIMARY KEY NOT NULL,
+                    folders_json TEXT NOT NULL,
+                    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
 
                 -- Prompts/instructions for a project
                 CREATE TABLE IF NOT EXISTS project_prompts (
@@ -505,6 +515,40 @@ namespace MultiTerminal.Services
             }
         }
 
+        // Keep the new version and its changelog entry consistent across concurrent task completions.
+        internal string UpdateReleaseMetadata(string projectId, Func<string, string> nextVersion,
+            Func<string, string> formatEntry)
+        {
+            lock (_dbLock)
+            {
+                using var transaction = _connection.BeginTransaction();
+                string currentVersion;
+                string changeLog;
+                using (var read = new SQLiteCommand(
+                    "SELECT current_version, change_log FROM projects WHERE id = @id", _connection, transaction))
+                {
+                    read.Parameters.AddWithValue("@id", projectId);
+                    using var row = read.ExecuteReader();
+                    if (!row.Read()) throw new InvalidOperationException($"Project '{projectId}' is no longer registered.");
+                    currentVersion = row.IsDBNull(0) ? null : row.GetString(0);
+                    changeLog = row.IsDBNull(1) ? null : row.GetString(1);
+                }
+
+                string version = nextVersion(currentVersion);
+                if (formatEntry != null) changeLog = formatEntry(version) + "\n\n" + (changeLog ?? "");
+                using var write = new SQLiteCommand(
+                    "UPDATE projects SET current_version = @version, change_log = @log, updated_at = @updated WHERE id = @id",
+                    _connection, transaction);
+                write.Parameters.AddWithValue("@id", projectId);
+                write.Parameters.AddWithValue("@version", version);
+                write.Parameters.AddWithValue("@log", (object)changeLog ?? DBNull.Value);
+                write.Parameters.AddWithValue("@updated", DateTime.UtcNow);
+                write.ExecuteNonQuery();
+                transaction.Commit();
+                return version;
+            }
+        }
+
         /// <summary>
         /// Delete a project by ID.
         /// </summary>
@@ -583,7 +627,7 @@ namespace MultiTerminal.Services
                            source_path, deploy_path, build_output_path, build_command, deploy_command,
                            launch_command, project_type, current_version, change_log, is_pinned,
                            icon, icon_color, last_opened_at, git_repo_url, git_default_branch, git_auto_commit,
-                           team_lead, default_terminal, source_control_account_id, status
+                           team_lead, default_terminal, source_control_account_id, status, codex_helper_limit
                     FROM projects
                     WHERE id = @id
                 ";
@@ -615,7 +659,7 @@ namespace MultiTerminal.Services
                            source_path, deploy_path, build_output_path, build_command, deploy_command,
                            launch_command, project_type, current_version, change_log, is_pinned,
                            icon, icon_color, last_opened_at, git_repo_url, git_default_branch, git_auto_commit,
-                           team_lead, default_terminal, source_control_account_id, status
+                           team_lead, default_terminal, source_control_account_id, status, codex_helper_limit
                     FROM projects
                     ORDER BY is_pinned DESC, created_at DESC
                 ";
@@ -701,12 +745,12 @@ namespace MultiTerminal.Services
                            source_path, deploy_path, build_output_path, build_command, deploy_command,
                            launch_command, project_type, current_version, change_log, is_pinned,
                            icon, icon_color, last_opened_at, git_repo_url, git_default_branch, git_auto_commit,
-                           team_lead, default_terminal, source_control_account_id, status)
+                           team_lead, default_terminal, source_control_account_id, status, codex_helper_limit)
                     VALUES (@id, @name, @description, @path, @createdBy, @createdAt, @updatedAt,
                            @sourcePath, @deployPath, @buildOutputPath, @buildCommand, @deployCommand,
                            @launchCommand, @projectType, @currentVersion, @changeLog, @isPinned,
                            @icon, @iconColor, @lastOpenedAt, @gitRepoUrl, @gitDefaultBranch, @gitAutoCommit,
-                           @teamLead, @defaultTerminal, @sourceControlAccountId, @status)
+                           @teamLead, @defaultTerminal, @sourceControlAccountId, @status, @codexHelperLimit)
                     ON CONFLICT(id) DO UPDATE SET
                         name = COALESCE(@name, projects.name),
                         description = COALESCE(@description, projects.description),
@@ -731,7 +775,8 @@ namespace MultiTerminal.Services
                         team_lead = COALESCE(@teamLead, projects.team_lead),
                         default_terminal = COALESCE(@defaultTerminal, projects.default_terminal),
                         source_control_account_id = COALESCE(@sourceControlAccountId, projects.source_control_account_id),
-                        status = COALESCE(@status, projects.status)
+                        status = COALESCE(@status, projects.status),
+                        codex_helper_limit = COALESCE(@codexHelperLimit, projects.codex_helper_limit)
                 ";
 
                 using var command = new SQLiteCommand(sql, _connection);
@@ -765,6 +810,9 @@ namespace MultiTerminal.Services
                 command.Parameters.AddWithValue("@defaultTerminal",
                     (object)MultiTerminal.Models.TerminalKindHelper.Normalize(project.DefaultTerminal) ?? DBNull.Value);
                 command.Parameters.AddWithValue("@sourceControlAccountId", (object)project.SourceControlAccountId ?? DBNull.Value);
+                if (project.CodexHelperLimit is < 1)
+                    throw new ArgumentOutOfRangeException(nameof(project), "The Codex helper limit must be a positive integer.");
+                command.Parameters.AddWithValue("@codexHelperLimit", (object)project.CodexHelperLimit ?? DBNull.Value);
                 // NULL when the caller didn't set a status (e.g. a project.json re-save) so the
                 // COALESCE preserves an existing Parked/Archived — mirrors team_lead. When set,
                 // normalize to the lowercased canonical form so an unrecognized string can never
@@ -860,7 +908,8 @@ namespace MultiTerminal.Services
                     reader.IsDBNull(24) ? null : reader.GetString(24)),
                 SourceControlAccountId = reader.IsDBNull(25) ? null : reader.GetString(25),
                 Status = MultiTerminal.Models.Project.NormalizeStatus(
-                    reader.IsDBNull(26) ? null : reader.GetString(26))
+                    reader.IsDBNull(26) ? null : reader.GetString(26)),
+                CodexHelperLimit = reader.IsDBNull(27) ? null : reader.GetInt32(27)
             };
         }
 
@@ -877,6 +926,11 @@ namespace MultiTerminal.Services
 
             lock (_dbLock)
             {
+                // A standalone ProjectDatabase can be opened before TaskDatabase creates profiles.
+                using var profiles = new SQLiteCommand(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'team_member_profiles'", _connection);
+                if (profiles.ExecuteScalar() == null) return result;
+
                 const string sql = @"
                     SELECT id, display_name, avatar_url
                     FROM team_member_profiles
@@ -1202,6 +1256,95 @@ namespace MultiTerminal.Services
 
         #region Project Paths
 
+        private const string ProductionFolderPathType = "production";
+
+        internal IReadOnlyList<ProjectFolderAccess> GetFolderAccess(string projectId)
+        {
+            lock (_dbLock)
+            {
+                using var command = new SQLiteCommand(
+                    "SELECT folders_json FROM project_folder_access WHERE project_id = @project", _connection);
+                command.Parameters.AddWithValue("@project", projectId);
+                return command.ExecuteScalar() is string json
+                    ? ProjectFolderAccess.Normalize(JsonSerializer.Deserialize<ProjectFolderAccess[]>(json))
+                    : Array.Empty<ProjectFolderAccess>();
+            }
+        }
+
+        internal void SaveFolderAccess(string projectId, IEnumerable<ProjectFolderAccess> folders,
+            IReadOnlyDictionary<string, string> productionFolders = null)
+        {
+            string json = JsonSerializer.Serialize(ProjectFolderAccess.Normalize(folders));
+            lock (_dbLock)
+            {
+                // Changing the access mode moves the folder between stores in one transaction.
+                using var transaction = _connection.BeginTransaction();
+                using var command = new SQLiteCommand(
+                    "INSERT INTO project_folder_access (project_id, folders_json) VALUES (@project, @json) "
+                    + "ON CONFLICT(project_id) DO UPDATE SET folders_json = excluded.folders_json", _connection, transaction);
+                command.Parameters.AddWithValue("@project", projectId);
+                command.Parameters.AddWithValue("@json", json);
+                command.ExecuteNonQuery();
+                if (productionFolders != null) ReplaceProductionFolders(projectId, productionFolders, transaction);
+                transaction.Commit();
+            }
+        }
+
+        internal static string NormalizeProductionFolder(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+                throw new ArgumentException("Choose an absolute production folder path.", nameof(path));
+
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+
+        internal IReadOnlyList<string> GetProductionFolders(string projectId) => GetProductionFolderRules(projectId).Keys.ToArray();
+
+        internal IReadOnlyDictionary<string, string> GetProductionFolderRules(string projectId) => GetProjectPaths(projectId)
+            .Where(path => string.Equals(path.PathType, ProductionFolderPathType, StringComparison.OrdinalIgnoreCase))
+            .Where(path => !string.IsNullOrWhiteSpace(path.PathValue) && Path.IsPathFullyQualified(path.PathValue))
+            .GroupBy(path => NormalizeProductionFolder(path.PathValue), StringComparer.OrdinalIgnoreCase)
+            .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First().Description ?? "", StringComparer.OrdinalIgnoreCase);
+
+        // The folder list is saved as a unit, alongside any existing project path categories.
+        internal void SaveProductionFolders(string projectId, IEnumerable<string> folders)
+        {
+            var paths = folders.Select(NormalizeProductionFolder).Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(path => path, _ => "");
+
+            lock (_dbLock)
+            {
+                using var transaction = _connection.BeginTransaction();
+                ReplaceProductionFolders(projectId, paths, transaction);
+                transaction.Commit();
+            }
+        }
+
+        private void ReplaceProductionFolders(string projectId, IReadOnlyDictionary<string, string> folders, SQLiteTransaction transaction)
+        {
+            using var delete = new SQLiteCommand(
+                "DELETE FROM project_paths WHERE project_id = @project AND path_type = @type COLLATE NOCASE",
+                _connection, transaction);
+            delete.Parameters.AddWithValue("@project", projectId);
+            delete.Parameters.AddWithValue("@type", ProductionFolderPathType);
+            delete.ExecuteNonQuery();
+
+            using var insert = new SQLiteCommand(
+                "INSERT INTO project_paths (project_id, path_type, path_value, description) VALUES (@project, @type, @path, @rules)",
+                _connection, transaction);
+            insert.Parameters.AddWithValue("@project", projectId);
+            insert.Parameters.AddWithValue("@type", ProductionFolderPathType);
+            var pathParameter = insert.Parameters.AddWithValue("@path", "");
+            var rulesParameter = insert.Parameters.AddWithValue("@rules", DBNull.Value);
+            foreach (var folder in folders)
+            {
+                pathParameter.Value = folder.Key;
+                rulesParameter.Value = string.IsNullOrWhiteSpace(folder.Value) ? DBNull.Value : folder.Value;
+                insert.ExecuteNonQuery();
+            }
+        }
+
         /// <summary>
         /// Get all paths for a project.
         /// </summary>
@@ -1406,6 +1549,21 @@ namespace MultiTerminal.Services
                 cmd.ExecuteNonQuery();
             using (var cmd = new SQLiteCommand("DROP TABLE IF EXISTS mcp_registry", _connection))
                 cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>Read an explicit project MCP override, or null when the project inherits policy.</summary>
+        public bool? GetProjectMcpServerEnabled(string projectId, string server)
+        {
+            lock (_dbLock)
+            {
+                using var command = new SQLiteCommand(
+                    "SELECT is_enabled FROM project_mcp_servers WHERE project_id = @projectId AND server_name = @server COLLATE NOCASE",
+                    _connection);
+                command.Parameters.AddWithValue("@projectId", projectId);
+                command.Parameters.AddWithValue("@server", server);
+                object value = command.ExecuteScalar();
+                return value == null || value == DBNull.Value ? null : Convert.ToInt64(value) != 0;
+            }
         }
 
         /// <summary>

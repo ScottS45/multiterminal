@@ -11,12 +11,10 @@ namespace MultiTerminal.Services
     /// </summary>
     public class ChangelogService
     {
-        private readonly ProjectService _projectService;
         private readonly VersioningService _versioningService;
 
-        public ChangelogService(ProjectService projectService, VersioningService versioningService)
+        public ChangelogService(VersioningService versioningService)
         {
-            _projectService = projectService;
             _versioningService = versioningService;
         }
 
@@ -25,54 +23,17 @@ namespace MultiTerminal.Services
         /// Parses the task title for conventional commit prefix, bumps the version, and updates the changelog.
         /// </summary>
         /// <param name="task">The completed kanban task</param>
-        /// <param name="projectPath">Path to the project</param>
-        public void AddChangelogEntry(KanbanTask task, string projectPath)
+        public void AddChangelogEntry(KanbanTask task)
         {
             if (task == null)
                 throw new ArgumentNullException(nameof(task));
 
-            if (string.IsNullOrEmpty(projectPath))
-                throw new ArgumentException("Project path is required", nameof(projectPath));
+            if (string.IsNullOrWhiteSpace(task.ProjectId))
+                throw new ArgumentException("A registered project is required.", nameof(task));
 
-            // Load the project
-            var project = _projectService.LoadProject(projectPath);
-            if (project == null)
-            {
-                System.Diagnostics.Debug.WriteLine($"[ChangelogService] Project not found at path: {projectPath}");
-                return;
-            }
-
-            // Parse the task title for conventional commit format
             var (bumpType, message) = ParseConventionalCommit(task.Title);
-
-            // Bump the version
-            string newVersion;
-            try
-            {
-                newVersion = _versioningService.BumpVersion(projectPath, bumpType);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[ChangelogService] Failed to bump version: {ex.Message}");
-                return;
-            }
-
-            // Generate changelog entry
-            var entry = FormatChangelogEntry(newVersion, message, task);
-
-            // Append to changelog
-            project.ChangeLog = entry + "\n\n" + (project.ChangeLog ?? "");
-
-            // Save project
-            try
-            {
-                _projectService.SaveProject(project);
-                System.Diagnostics.Debug.WriteLine($"[ChangelogService] Added changelog entry for task {task.Id}: {message}");
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[ChangelogService] Failed to save project: {ex.Message}");
-            }
+            _versioningService.BumpRegisteredVersion(task.ProjectId, bumpType,
+                version => FormatChangelogEntry(version, message, task));
         }
 
         /// <summary>

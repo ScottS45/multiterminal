@@ -39,6 +39,7 @@ namespace MultiTerminal.DashboardHeader
         public event Action ToggleThemeRequested;
         public event Action SettingsRequested;
         public event Action DocsRequested;
+        public event Action LiveDashboardRequested;
         public event Action AboutRequested;
         public event Action<string> TogglePanelRequested;
         public event Action<string> GridLayoutRequested;
@@ -248,6 +249,7 @@ namespace MultiTerminal.DashboardHeader
                 case "toggle_history": ShowChatHistoryRequested?.Invoke(); break;
 
                 // Panel toggles
+                case "toggle_productivity": TogglePanelRequested?.Invoke("productivity"); break;
                 case "toggle_tasks": TogglePanelRequested?.Invoke("tasks"); break;
                 case "toggle_chat": TogglePanelRequested?.Invoke("chat"); break;
                 case "toggle_activity": TogglePanelRequested?.Invoke("activity"); break;
@@ -278,6 +280,7 @@ namespace MultiTerminal.DashboardHeader
 
             _logoMenu.Items.Add("Toggle Theme", null, (s, e) => ToggleThemeRequested?.Invoke());
             _logoMenu.Items.Add("Documentation", null, (s, e) => DocsRequested?.Invoke());
+            _logoMenu.Items.Add("Live Dashboard", null, (s, e) => LiveDashboardRequested?.Invoke());
             _logoMenu.Items.Add("Settings", null, (s, e) => SettingsRequested?.Invoke());
             _logoMenu.Items.Add(new ToolStripSeparator());
 

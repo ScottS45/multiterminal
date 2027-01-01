@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using MultiTerminal.Conversation;
 using MultiTerminal.MCPServer.Services;
 
 namespace MultiTerminal.API.Controllers
@@ -70,6 +71,62 @@ namespace MultiTerminal.API.Controllers
         }
 
         public sealed record ExternalMessage(string Text);
+
+        [HttpPost("{projectId}/delegations")]
+        [RequestSizeLimit(4096)]
+        public async Task<IActionResult> Delegate(string projectId, ManagedDelegationRequest request,
+            [FromHeader(Name = "X-MultiTerminal-Launch-Nonce")] string nonce)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.TaskId) || string.IsNullOrWhiteSpace(request.ProfileId))
+                return Problem(detail: "Supply a Task Board card and target profile.", statusCode: 400);
+            var dispatch = _openService.OnDelegateRequested;
+            return dispatch == null ? Problem(detail: "MultiTerminal's window is not ready.", statusCode: 503)
+                : DelegationResponse(await dispatch(projectId, request, nonce).ConfigureAwait(false));
+        }
+
+        [HttpGet("{projectId}/delegations/{conversationId}")]
+        public async Task<IActionResult> DelegationStatus(string projectId, string conversationId, [FromQuery] string parentConversationId,
+            [FromHeader(Name = "X-MultiTerminal-Launch-Nonce")] string nonce)
+        {
+            var read = _openService.OnDelegationStatusRequested;
+            return read == null ? Problem(detail: "MultiTerminal's window is not ready.", statusCode: 503)
+                : DelegationResponse(await read(projectId, parentConversationId, conversationId, nonce).ConfigureAwait(false));
+        }
+
+        /// <summary>
+        /// Enumerates at most 100 child session identity records for one nonce-authenticated parent in this project.
+        /// It does not return helper output or provider usage values.
+        /// </summary>
+        [HttpGet("{projectId}/delegations")]
+        public async Task<IActionResult> ManagedUsage(string projectId, [FromQuery] string parentConversationId,
+            [FromQuery] int limit = 100, [FromHeader(Name = "X-MultiTerminal-Launch-Nonce")] string nonce = null)
+        {
+            if (string.IsNullOrWhiteSpace(projectId) || !Guid.TryParseExact(parentConversationId, "N", out _))
+                return Problem(detail: "Supply a project and an exact parent conversation ID.", statusCode: 400);
+            if (string.IsNullOrWhiteSpace(nonce))
+                return Problem(detail: "The parent launch nonce is required.", statusCode: 403);
+            if (limit is < 1 or > 100)
+                return Problem(detail: "The enumeration limit must be between 1 and 100.", statusCode: 400);
+
+            var enumerate = _openService.OnManagedUsageRequested;
+            if (enumerate == null) return Problem(detail: "MultiTerminal's window is not ready.", statusCode: 503);
+            var result = await enumerate(projectId, parentConversationId, nonce, limit).ConfigureAwait(false);
+            return result == null ? Problem(detail: "MultiTerminal's window did not respond.", statusCode: 503)
+                : result.Error == null ? StatusCode(result.Status, result)
+                : Problem(detail: result.Error, statusCode: result.Status);
+        }
+
+        private IActionResult DelegationResponse(ManagedDelegationResult result) => result.Error == null
+            ? StatusCode(result.Status, result) : Problem(detail: result.Error, statusCode: result.Status);
+
+        [HttpPost("{projectId}/delegations/{conversationId}/handled")]
+        public async Task<IActionResult> DelegationHandled(string projectId, string conversationId, [FromQuery] string parentConversationId,
+            [FromHeader(Name = "X-MultiTerminal-Launch-Nonce")] string nonce)
+        {
+            var handle = _openService.OnDelegationHandled;
+            return handle == null ? Problem(detail: "MultiTerminal's window is not ready.", statusCode: 503)
+                : DelegationResponse(await handle(projectId, parentConversationId, conversationId, nonce).ConfigureAwait(false));
+        }
 
         [HttpPost("{projectId}/conversations/{conversationId}/messages")]
         [RequestSizeLimit(32768)]

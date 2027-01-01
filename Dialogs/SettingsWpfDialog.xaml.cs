@@ -15,8 +15,7 @@ using MultiTerminal.Services;
 namespace MultiTerminal.Dialogs
 {
     /// <summary>
-    /// WPF replacement for SettingsDialog. Dark-themed window with 4 sections:
-    /// Font Sizes, Terminal Placement, Agent Panel, and Claude Commands.
+    /// WPF settings window for general, provider, integration, and Antigravity approval settings.
     /// Uses WindowInteropHelper so it can be owned by the WinForms MainForm handle.
     /// </summary>
     public partial class SettingsWpfDialog : Window
@@ -97,6 +96,7 @@ namespace MultiTerminal.Dialogs
             LoadSettings();
             LoadProfileSummary();
             LoadMultiConnect();
+            LoadAntigravityAudit();
 
             // Source control accounts manager is only available when its service is injected.
             ManageSourceControlAccountsButton.IsEnabled = _sourceControlAccountService != null;
@@ -147,6 +147,7 @@ namespace MultiTerminal.Dialogs
 
         private void LoadSettings()
         {
+            AntigravityAutoAllowCheck.IsChecked = _settings.GetAutoAllowAntigravityApprovals();
             // Font sizes
             SelectFontSize(ToolbarFontCombo, _settings.GetToolbarFontSize());
             SelectFontSize(TerminalFontCombo, _settings.GetTerminalFontSize());
@@ -225,6 +226,7 @@ namespace MultiTerminal.Dialogs
             _settings.BeginBatch();
             try
             {
+                _settings.SetAutoAllowAntigravityApprovals(AntigravityAutoAllowCheck.IsChecked == true);
                 _settings.SetToolbarFontSize(GetSelectedFontSize(ToolbarFontCombo));
                 _settings.SetTerminalFontSize(GetSelectedFontSize(TerminalFontCombo));
                 _settings.SetPromptsFontSize(GetSelectedFontSize(ProjectPanelFontCombo));
@@ -274,6 +276,28 @@ namespace MultiTerminal.Dialogs
             finally
             {
                 _settings.EndBatch();
+            }
+        }
+
+        private void RefreshAntigravityAudit_Click(object sender, RoutedEventArgs e)
+        {
+            LoadAntigravityAudit();
+        }
+
+        private void LoadAntigravityAudit()
+        {
+            try
+            {
+                var entries = AntigravityApprovalAudit.ReadRecent();
+                AntigravityAuditList.ItemsSource = entries;
+                AntigravityAuditStatus.Text = $"{entries.Count} recent decision(s). Source: user_setting = automatic allow; scoped_policy = scoped approval.";
+            }
+            catch (Exception)
+            {
+                AntigravityAuditList.ItemsSource = null;
+                AntigravityAuditStatus.Text = "Report unavailable.";
+                MessageBox.Show(this, "Could not load the Antigravity approval report.",
+                    "Approval report", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 

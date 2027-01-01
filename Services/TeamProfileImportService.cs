@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -31,7 +31,12 @@ namespace MultiTerminal.Services
                         var changed = current.Clone();
                         changed.SkillsJson = profile.SkillsJson;
                         changed.InterestsJson = profile.InterestsJson;
-                        changed.PreferredReasoningEffort = AiModelService.NormalizeEffort(profile.PreferredReasoningEffort);
+                        if (!string.IsNullOrWhiteSpace(profile.RuntimeProvider))
+                        {
+                            changed.RuntimeProvider = AiModelService.GetRuntimeProvider(profile);
+                            changed.PreferredModel = profile.PreferredModel;
+                        }
+                        changed.PreferredReasoningEffort = AiModelService.ProfileEffort(changed, profile.PreferredReasoningEffort);
                         database.SaveProfile(changed);
                         updated.Add(profile.Id);
                     }
@@ -57,6 +62,7 @@ namespace MultiTerminal.Services
                 {
                     profile.Id,
                     profile.Role,
+                    profile.RuntimeProvider,
                     profile.PreferredModel,
                     profile.PreferredReasoningEffort,
                     profile.IsTeamLead,

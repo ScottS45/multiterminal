@@ -18,6 +18,7 @@ const conversationCommands = (() => {
     let matches = [], selected = -1, dismissed = false, pendingText = null;
 
     function isLocal(text) {
+        if ($('provider').value === 'antigravity') return false;
         return /^\s*\/[a-z][a-z0-9_-]*(?=\s|$)/i.test(text) &&
             !/^\s*\/(compact|clear)(?=\s|$)/i.test(text);
     }
@@ -34,7 +35,12 @@ const conversationCommands = (() => {
         if (dismissed || !text.startsWith('/') || text.includes('\n')) return hideMenu();
         const menu = $('conversationSlashMenu');
         const search = text.trimEnd();
-        matches = entries.filter(entry => (!entry.codex || $('provider').value === 'codex') && entry.command.startsWith(search));
+        const available = $('provider').value === 'antigravity'
+            ? (state.antigravity?.commands || []).map(item => ({ command: '/' + item.name,
+                label: item.description || 'Antigravity command', draft: item.hint ? '/' + item.name + ' ' : null,
+                display: item.hint ? '/' + item.name + ' <' + item.hint + '>' : '/' + item.name }))
+            : entries.filter(entry => !entry.codex || $('provider').value === 'codex');
+        matches = available.filter(entry => entry.command.toLowerCase().startsWith(search));
         if (!matches.length && $('provider').value === 'codex' && isLocal(search) && !/^\/(goal|status)(?=\s|$)/i.test(search))
             matches = [{ command: $('prompt').value.trim(), label: 'Open this command in the native Codex menu', local: true }];
         if (!matches.length) return hideMenu();
@@ -45,7 +51,7 @@ const conversationCommands = (() => {
             option.setAttribute('role', 'option');
             option.setAttribute('aria-selected', 'false');
             const command = document.createElement('strong');
-            command.textContent = entry.draft ? '/goal <objective>' : entry.command;
+            command.textContent = entry.display || (entry.draft ? '/goal <objective>' : entry.command);
             const label = document.createElement('span');
             label.textContent = entry.label;
             option.append(command, label);
@@ -155,7 +161,13 @@ const conversationCommands = (() => {
     }
 
     function init() {
-        $('prompt').addEventListener('input', () => { dismissed = false; showMenu(); leadUi.renderState(); });
+        const prompt = $('prompt');
+        prompt.addEventListener('input', () => {
+            dismissed = false;
+            if (prompt.value.trimStart().startsWith('/') || !$('conversationSlashMenu').hidden) showMenu();
+            // Ordinary typing and held editing keys don't change the lead controls.
+            leadUi.promptChanged();
+        });
         $('prompt').addEventListener('focus', showMenu);
         $('dismissCommandResult').onclick = () => { $('conversationCommandResult').hidden = true; $('prompt').focus(); };
         document.addEventListener('click', event => {
@@ -163,5 +175,5 @@ const conversationCommands = (() => {
         });
     }
 
-    return { init, isLocal, keydown, submit, result, goal };
+    return { init, isLocal, keydown, submit, result, goal, catalogChanged: showMenu };
 })();

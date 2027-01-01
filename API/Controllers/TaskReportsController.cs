@@ -68,7 +68,9 @@ namespace MultiTerminal.API.Controllers
             var id = request.Id ?? Guid.NewGuid().ToString("N").Substring(0, 8);
 
             // Broker persists AND fires ReportSaved so kanban card badges refresh.
-            _broker.SaveTaskReport(
+            try
+            {
+                _broker.SaveTaskReport(
                 id,
                 taskId,
                 request.InvocationId,
@@ -77,7 +79,14 @@ namespace MultiTerminal.API.Controllers
                 request.ReportContent,
                 request.Verdict,
                 request.Score,
-                request.CreatedBy);
+                request.CreatedBy,
+                request.UpdatedBy,
+                request.ManagedProjectId);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Problem(detail: ex.Message, statusCode: 400);
+            }
 
             return Ok(new { reportId = id });
         }
@@ -85,6 +94,8 @@ namespace MultiTerminal.API.Controllers
 
     public class SaveReportRequest
     {
+        public string UpdatedBy { get; set; }
+        public string ManagedProjectId { get; set; }
         public string Id { get; set; }
         public string AgentName { get; set; }
         public string InvocationId { get; set; }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Windows.Interop;
@@ -33,6 +34,8 @@ namespace MultiTerminal
     /// </summary>
     public partial class MainForm : Form
     {
+        private static readonly string WindowTitle = "MultiTerminal - Build "
+            + typeof(MainForm).Assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version;
         private DockPanel _dockPanel;
         private ToolStrip _toolStrip; // Legacy — kept for fallback, replaced by _dashboardHeader
         private DashboardHeader.DashboardHeaderControl _dashboardHeader;
@@ -172,7 +175,6 @@ namespace MultiTerminal
         {
             InitializeComponent();
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            Text = "MultiTerminal - Local Codex Edition";
             InitializeDockPanel();
             InitializeDashboardHeader();
             LoadSettings();
@@ -369,8 +371,7 @@ namespace MultiTerminal
         {
             SuspendLayout();
 
-            var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-            Text = $"MultiTerminal v{version.Major}.{version.Minor}.{version.Build}.{version.Revision}";
+            Text = WindowTitle;
             Size = new Size(1200, 800);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(30, 30, 30);
@@ -841,6 +842,7 @@ namespace MultiTerminal
                 _debugLogService?.Trace("InitializeMcpServerAndChatPanel", "Step 13: Wiring tasks panel events");
                 _tasksPanel.InjectRequested += OnChatInjectRequested;
                 _tasksPanel.RunTaskRequested += RunTaskWithProfile;
+                _tasksPanel.OpenChatGptRequested += OpenTaskChatGpt;
                 _tasksPanel.ArtifactRequested += OnTaskArtifactRequested;
 
                 // Save zoom level to settings whenever user ctrl+wheels in a standalone panel
@@ -1010,7 +1012,7 @@ namespace MultiTerminal
                             _debugLogService?.Info("MainForm", successMsg);
 
                             // Also write to status (if status bar exists, we'll add it later)
-                            Text = $"MultiTerminal - REST API: Running on port {_mcpServer.Port}";
+                            Text = $"{WindowTitle} - REST API: Running on port {_mcpServer.Port}";
                         }));
                     }
                     catch (Exception ex)
@@ -1786,6 +1788,20 @@ namespace MultiTerminal
             }
         }
 
+        // Legacy terminal launch always starts Claude Code. Preserve the profile's explicit runtime.
+        private string NativeClaudeProfileLaunchError(string agentName)
+        {
+            if (string.IsNullOrWhiteSpace(agentName)) return null;
+            var broker = _mcpServer.Broker;
+            var exact = broker.GetProfile(agentName)?.Profile;
+            var candidates = exact != null ? [exact] : (broker.ListProfiles().Profiles ?? [])
+                .Where(profile => string.Equals(profile.DisplayName, agentName, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return candidates.Any(profile => AiModelService.GetRuntimeProvider(profile) != "claude-code" ||
+                    !string.IsNullOrWhiteSpace(profile.PreferredModel) || !string.IsNullOrWhiteSpace(profile.PreferredReasoningEffort))
+                ? "The legacy terminal cannot apply this profile's runtime or model settings. Open it in a managed desktop conversation."
+                : null;
+        }
+
         /// <summary>
         /// Callback for spawning new teammate terminals via MCP tool.
         /// </summary>
@@ -1803,6 +1819,9 @@ namespace MultiTerminal
                 // Oracle is always-on — reject spawn requests, it's managed by OracleService
                 if (agentName.Equals(OracleService.OracleName, StringComparison.OrdinalIgnoreCase))
                     return (false, null, "Oracle is always-on and managed by OracleService. Send messages directly.");
+
+                if (NativeClaudeProfileLaunchError(agentName) is string runtimeError)
+                    return (false, null, runtimeError);
 
                 _debugLogService.Info("MainForm", $"Spawning teammate: {agentName} ({agentType})");
 
@@ -1892,6 +1911,8 @@ namespace MultiTerminal
         {
             try
             {
+                if (NativeClaudeProfileLaunchError(agentName) is string runtimeError)
+                    return (false, null, runtimeError);
                 _debugLogService.Info("MainForm", $"AgentProcess spawn requested: {agentName} by {spawnerName}");
 
                 if (string.IsNullOrWhiteSpace(workingDir))
@@ -2393,11 +2414,13 @@ namespace MultiTerminal
             // missing docs/html/index.html surfaces a MessageBox instead of silently
             // no-op'ing, and the open logic lives in one place.
             _dashboardHeader.DocsRequested += () => OpenHelpDocs();
+            _dashboardHeader.LiveDashboardRequested += async () => await OpenLiveDashboardAsync();
 
             _dashboardHeader.TogglePanelRequested += (panel) =>
             {
                 switch (panel)
                 {
+                    case "productivity": new ProductivityMetricsForm(ProductivityMetricsForm.RegisteredFolder(_currentProject?.SourcePath) is string registered && registered.Length > 0 ? registered : _currentProject?.Path).Show(this); break;
                     case "tasks": ToggleTasksPanel(); break;
                     case "chat": ToggleChatPanel(); break;
                     case "activity": ToggleActivityPanel(); break;
@@ -2452,6 +2475,59 @@ namespace MultiTerminal
             Controls.Add(_dashboardHeader);
         }
 
+        private System.Diagnostics.Process _liveDashboardProcess;
+        private bool _openingLiveDashboard;
+
+        private async Task OpenLiveDashboardAsync()
+        {
+            if (_openingLiveDashboard) return;
+            _openingLiveDashboard = true;
+            try
+            {
+                string root = MultiTerminal.Services.CodexEdition.CompanionToolsRoot;
+                var dashboard = Path.Combine(root, "services", "local-helper", "dashboard.html");
+                if (_liveDashboardProcess == null || _liveDashboardProcess.HasExited)
+                {
+                    _liveDashboardProcess?.Dispose();
+                    var previousWrite = File.Exists(dashboard) ? File.GetLastWriteTimeUtc(dashboard) : DateTime.MinValue;
+                    var start = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = Path.Combine(root, "environments", "analysis", "Scripts", "python.exe"),
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+                    };
+                    start.ArgumentList.Add("-B");
+                    start.ArgumentList.Add(Path.Combine(root, "operations", "local-dashboard.py"));
+                    start.ArgumentList.Add("--watch");
+                    _liveDashboardProcess = System.Diagnostics.Process.Start(start)
+                        ?? throw new InvalidOperationException("The dashboard generator did not start.");
+
+                    // Wait for this watcher to produce a fresh page before opening the browser.
+                    var deadline = DateTime.UtcNow.AddSeconds(20);
+                    while ((!File.Exists(dashboard) || File.GetLastWriteTimeUtc(dashboard) <= previousWrite)
+                        && !_liveDashboardProcess.HasExited && DateTime.UtcNow < deadline)
+                        await Task.Delay(200);
+                    if (!File.Exists(dashboard) || File.GetLastWriteTimeUtc(dashboard) <= previousWrite)
+                    {
+                        if (!_liveDashboardProcess.HasExited) _liveDashboardProcess.Kill();
+                        _liveDashboardProcess.Dispose();
+                        _liveDashboardProcess = null;
+                        throw new InvalidOperationException("The dashboard generator did not create a fresh page. Try again or check the local generator.");
+                    }
+                }
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dashboard) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not open the live dashboard:\n" + ex.Message,
+                    "Live Dashboard", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                _openingLiveDashboard = false;
+            }
+        }
         private void RefreshDashboardProjectInfo()
         {
             if (_dashboardHeader == null) return;
@@ -3255,6 +3331,37 @@ namespace MultiTerminal
         /// Wires the start screen events on a newly created TerminalDocument and injects the project database.
         /// Call this at every TerminalDocument creation site.
         /// </summary>
+        private void OpenTaskChatGpt(string projectId, string taskId)
+        {
+            try
+            {
+                var task = _mcpServer?.Broker?.GetTask(taskId);
+                var project = _sharedProjectDatabase?.GetRichProject(projectId);
+                if (task == null || project == null || task.ProjectId != projectId)
+                    throw new InvalidOperationException("The selected project or task is unavailable.");
+                var store = new Conversation.ConversationStore();
+                var saved = store.ListMetadata(projectId, int.MaxValue)
+                    .FirstOrDefault(item => item.Provider == TerminalKindHelper.ChatGptValue && item.LinkedTaskId == taskId);
+                if (saved != null) saved = store.Load(saved.Id, projectId);
+                else
+                {
+                    saved = new Conversation.ConversationSession
+                    {
+                        ProjectId = projectId, ProjectName = project.Name,
+                        WorkingDirectory = string.IsNullOrWhiteSpace(project.SourcePath) ? project.Path : project.SourcePath,
+                        Provider = TerminalKindHelper.ChatGptValue, LinkedTaskId = taskId,
+                        Title = "ChatGPT · " + task.Title, HasCustomTitle = true
+                    };
+                    store.Save(saved);
+                }
+                OpenConversation(project, TerminalKind.ChatGpt, saved: saved);
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, error.Message, "Open ChatGPT", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         private void RunTaskWithProfile(string taskId, string profileId, string terminalKind)
         {
             try
@@ -3271,6 +3378,8 @@ namespace MultiTerminal
                     throw new InvalidOperationException("Select a project in Task settings before running this task.");
 
                 var kind = Models.TerminalKindHelper.ParseOrDefault(string.IsNullOrEmpty(terminalKind) ? project.DefaultTerminal : terminalKind);
+                if (profile.RuntimeProvider != null)
+                    kind = TerminalKindHelper.ParseOrDefault(AiModelService.GetRuntimeProvider(profile));
                 OpenConversation(project, kind, profile.Id, taskId: task.Id, taskPrompt: Conversation.ConversationDocument.TaskRunPrompt(task), taskRevision: task.UpdatedAt);
             }
             catch (Exception error)
@@ -3284,6 +3393,22 @@ namespace MultiTerminal
         {
             if (saved != null)
             {
+                string parentId = Conversation.ManagedDelegationPolicy.WorkspaceParent(saved);
+                if (parentId != null && OpenProjectPanes(project.Id)
+                    .FirstOrDefault(item => item.ConversationId == parentId) is { } lead)
+                {
+                    BringConversationForward(lead);
+                    lead.RevealWorkspaceWorker(saved.Id);
+                    return;
+                }
+                if (parentId != null)
+                {
+                    var parent = new Conversation.ConversationStore().Load(parentId, project.Id);
+                    OpenConversation(project, TerminalKindHelper.ParseOrDefault(parent.Provider), parent.ProfileId, parent);
+                    OpenProjectPanes(project.Id).FirstOrDefault(item => item.ConversationId == parentId)
+                        ?.RevealWorkspaceWorker(saved.Id);
+                    return;
+                }
                 var existing = _dockPanel.Contents.OfType<Conversation.ConversationDocument>().FirstOrDefault(item => item.ConversationId == saved.Id);
                 if (existing != null) { existing.Activate(); return; }
             }
@@ -3310,7 +3435,7 @@ namespace MultiTerminal
         {
             var store = new Conversation.ConversationStore();
             sessions ??= store.ListMetadata(project.Id, int.MaxValue);
-            if (sessions.Count == 0 && !allowAdditional) { OpenConversation(project, kind, project.TeamLead); return; }
+            if (sessions.Count == 0 && !allowAdditional) { OpenConversation(project, kind); return; }
             var openIds = OpenProjectPanes(project.Id).Select(pane => pane.ConversationId).ToHashSet(StringComparer.Ordinal);
             if (!Dialogs.ConversationSelectionDialog.ChooseLaunch(this, sessions, _currentTheme, out var selected,
                 out bool browseCodexDesktop, openIds, project.Name)) return;
@@ -3333,7 +3458,7 @@ namespace MultiTerminal
                 return;
             }
             OpenConversation(project, selected == null ? kind : TerminalKindHelper.ParseOrDefault(selected.Provider),
-                selected == null ? project.TeamLead : selected.ProfileId, selected);
+                selected?.ProfileId, selected);
         }
 
         private void OpenCodexDesktopHistory(Models.Project project)
@@ -3364,6 +3489,7 @@ namespace MultiTerminal
             {
                 var conversations = _dockPanel.Contents.OfType<Conversation.ConversationDocument>().Where(item => !item.IsDisposed).ToArray();
                 foreach (var conversation in conversations) conversation.SaveForRestore();
+                foreach (var worker in _managedWorkspaceWorkers.Values.Where(worker => !worker.IsDisposed)) worker.SaveForRestore();
                 _settings.Set("OpenConversations", System.Text.Json.JsonSerializer.Serialize(conversations.Select(item => item.RestoreIdentity).ToArray()));
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is InvalidOperationException)
@@ -3377,7 +3503,7 @@ namespace MultiTerminal
             Conversation.ConversationSession saved = null, string taskId = null, string taskPrompt = null, DateTime? taskRevision = null)
         {
             var view = new Conversation.ConversationDocument(_mcpServer.Broker, project, kind,
-                profileId, saved, taskId, taskPrompt, taskRevision);
+                profileId, saved, taskId, taskPrompt, taskRevision, _sharedProjectDatabase);
             view.SetTheme(_currentTheme);
             view.SetCliStatus(_cliStatus);
             view.CliStatusRequested += () => _ = ActivateCodexCliStatusAsync();
@@ -3399,12 +3525,17 @@ namespace MultiTerminal
             view.TasksRequested += () => ToggleTasksPanel();
             view.ProjectSettingsRequested += () => EditConversationProjectSettings(project.Id);
             view.ProjectConversationsRequested += () => OpenProjectConversation(project, kind, chooseAnother: true);
+            view.AntigravityHistoryRequested += () => _ = OpenAntigravityHistoryAsync(project);
             view.ResolveConversationLockRequested += () => ResolveConversationLock(view);
             view.CompletionAvailable += (heading, subject) => NotifyConversationCompleted(view, heading, subject);
+            view.ManagedDelegationEnded += notice => OpenProjectPanes(project.Id)
+                .FirstOrDefault(lead => lead.ConversationId == notice.ParentConversationId)
+                ?.ReceiveManagedDelegationNotice(notice);
             view.ArtifactRequested += OpenArtifactPreview;
             view.ArtifactFolderRequested += OpenArtifactFolder;
             view.RunTaskRequested += RunTaskWithProfile;
             view.NewConversationRequested += next => OpenConversation(project, TerminalKindHelper.ParseOrDefault(next.Provider), next.ProfileId, next);
+            view.ReplaceConversationRequested += (next, draft) => ReplaceConversation(project, view, next, draft);
             view.TerminalRequested += () => AddNewTerminal(workingDirectory: string.IsNullOrWhiteSpace(project.SourcePath) ? project.Path : project.SourcePath);
             view.HistoryRequested += id =>
             {
@@ -3417,8 +3548,66 @@ namespace MultiTerminal
                 }
                 catch (Exception error) { MessageBox.Show(this, error.Message, "Open conversation"); }
             };
+            foreach (var worker in _managedWorkspaceWorkers.Values.Where(worker => !worker.IsDisposed &&
+                worker.ProjectId == project.Id && worker.WorkspaceParentId == view.ConversationId))
+                view.TrackWorkspaceWorker(worker, reveal: false);
             _currentProject = project;
             return view;
+        }
+
+        private void ReplaceConversation(Models.Project project, Conversation.ConversationDocument previous,
+            Conversation.ConversationSession next, string draft)
+        {
+            // Open the replacement beside the old content before closing it, so a failed renderer launch leaves history usable.
+            previous.SaveForRestore();
+#pragma warning disable CA2000 // DockPanel owns the replacement after Show succeeds.
+            var replacement = CreateConversation(project, TerminalKindHelper.ParseOrDefault(next.Provider), next.ProfileId, next);
+#pragma warning restore CA2000
+            try
+            {
+                previous.CopyComposerDraftTo(replacement, draft);
+                if (previous.Pane is { } pane) replacement.Show(pane, previous);
+                else replacement.Show(_dockPanel, DockState.Document);
+            }
+            catch { replacement.Dispose(); throw; }
+            replacement.Activate();
+            previous.Close();
+            SaveOpenConversations();
+            RefreshAttentionPanel();
+        }
+
+        private async Task OpenAntigravityHistoryAsync(Models.Project project)
+        {
+            try
+            {
+                Conversation.AntigravityConversationClient.CheckSubscriptionSettings();
+                string directory = Path.GetFullPath(string.IsNullOrWhiteSpace(project.SourcePath) ? project.Path : project.SourcePath);
+                using var client = new Conversation.AntigravityConversationClient(directory);
+                using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+                var native = await client.ListAsync(directory, timeout.Token);
+                if (IsDisposed) return;
+                if (native.Count == 0)
+                {
+                    MessageBox.Show(this, "Antigravity reported no saved conversations for this workspace.", "Antigravity history");
+                    return;
+                }
+                var store = new Conversation.ConversationStore();
+                var saved = store.ListMetadata(project.Id, int.MaxValue).Where(item => item.Provider == "antigravity").ToLookup(item => item.ThreadId);
+                var sessions = native.Select(item => saved[item.Id].FirstOrDefault() ?? new Conversation.ConversationSession
+                {
+                    Provider = "antigravity", ThreadId = item.Id, WorkingDirectory = item.Directory,
+                    ProjectId = project.Id, ProjectName = project.Name, Title = item.Title, UpdatedUtc = item.UpdatedUtc,
+                }).ToArray();
+                var selected = Dialogs.ConversationSelectionDialog.ChooseAntigravity(this, sessions, _currentTheme);
+                if (selected == null) return;
+                var existing = saved[selected.ThreadId].FirstOrDefault();
+                if (existing != null) selected = store.Load(existing.Id, project.Id);
+                OpenConversation(project, TerminalKind.Antigravity, selected.ProfileId, selected);
+            }
+            catch (Exception error)
+            {
+                if (!IsDisposed) MessageBox.Show(this, error.Message, "Antigravity history", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void WireStartScreenEvents(TerminalDocument doc)
@@ -3513,7 +3702,7 @@ namespace MultiTerminal
                     : TerminalKindHelper.ParseOrDefault(project.DefaultTerminal);
                 _debugLogService?.Trace("MainForm", $"#PROJ# [MainForm.OnStartScreenProjectLaunched] Resolved kind='{kind}' (override='{e.TerminalKindOverride ?? "(none)"}' projectDefault='{project.DefaultTerminal ?? "(none)"}')");
 
-                if (e.ChooseConversation || Environment.GetEnvironmentVariable("MULTITERMINAL_LEGACY_TERMINAL") != "1")
+                if (e.ChooseConversation || kind == TerminalKind.Antigravity || Environment.GetEnvironmentVariable("MULTITERMINAL_LEGACY_TERMINAL") != "1")
                 {
                     OpenProjectConversation(project, kind, chooseAnother: e.ChooseConversation);
                     return;
@@ -5125,6 +5314,7 @@ namespace MultiTerminal
             var terminals = _gridManager.GetTerminalDocuments();
             var conversations = _dockPanel.Contents.OfType<Conversation.ConversationDocument>().ToArray();
             foreach (var conversation in conversations) conversation.SaveForRestore();
+            foreach (var worker in _managedWorkspaceWorkers.Values.Where(worker => !worker.IsDisposed)) worker.SaveForRestore();
             _settings.Set("OpenConversations", System.Text.Json.JsonSerializer.Serialize(conversations.Select(conversation => conversation.RestoreIdentity).ToArray()));
 
             // Save terminal states
@@ -5652,6 +5842,7 @@ namespace MultiTerminal
                         _tasksPanel.Initialize(_mcpServer.Broker, _mcpServer.Broker.ActivityService, _settings);
                         _tasksPanel.InjectRequested += OnChatInjectRequested;
                         _tasksPanel.RunTaskRequested += RunTaskWithProfile;
+                        _tasksPanel.OpenChatGptRequested += OpenTaskChatGpt;
                         _tasksPanel.ArtifactRequested += OnTaskArtifactRequested;
                     }
                 }
@@ -6698,6 +6889,7 @@ namespace MultiTerminal
                     _tasksPanel.Initialize(_mcpServer.Broker, _mcpServer.Broker.ActivityService, _settings);
                     _tasksPanel.InjectRequested += OnChatInjectRequested;
                     _tasksPanel.RunTaskRequested += RunTaskWithProfile;
+                    _tasksPanel.OpenChatGptRequested += OpenTaskChatGpt;
                     _tasksPanel.ArtifactRequested += OnTaskArtifactRequested;
                 }
                 _tasksPanel.ApplyTheme(_currentTheme.IsDark);
@@ -7242,6 +7434,8 @@ namespace MultiTerminal
             {
                 _completionTrayIcon?.Dispose();
                 foreach (var conversation in _dockPanel.Contents.OfType<Conversation.ConversationDocument>().ToArray()) conversation.Dispose();
+                foreach (var worker in _managedWorkspaceWorkers.Values) worker.Dispose();
+                _managedWorkspaceWorkers.Clear();
                 _oracleDigestTimer?.Stop();
                 _oracleDigestTimer?.Dispose();
                 _oracleService?.Dispose();

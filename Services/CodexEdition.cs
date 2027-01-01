@@ -22,6 +22,12 @@ namespace MultiTerminal.Services
                 return Directory.Exists(adjacent) ? adjacent : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MultiTerminal.Codex", "state");
             }
         }
+        // Companion integrations are optional. The fallback keeps lookups inside local application state.
+        internal static string CompanionToolsRoot =>
+            Environment.GetEnvironmentVariable("MULTITERMINAL_AI_TOOLS_ROOT") is { Length: > 0 } configured
+                ? Path.GetFullPath(configured)
+                : Path.Combine(StateRoot, "companion-tools");
+
         public static string RoamingRoot => Path.Combine(StateRoot, "roaming");
         public static string LocalRoot => Path.Combine(StateRoot, "local");
 

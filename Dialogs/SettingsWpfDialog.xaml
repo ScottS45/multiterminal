@@ -1143,6 +1143,46 @@
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
+            <TabItem Header="Antigravity" Style="{StaticResource DarkTabItem}">
+                <Grid Margin="16">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <CheckBox x:Name="AntigravityAutoAllowCheck"
+                              Content="Automatically allow Antigravity approval requests"
+                              Foreground="#E0E0E0" FontFamily="Segoe UI" FontSize="13"/>
+                    <TextBlock Grid.Row="1" Margin="22,6,0,14" TextWrapping="Wrap"
+                               Foreground="#C0C0C0" FontSize="12"
+                               Text="Allows broad unattended execution of Antigravity approval requests, independently of scoped automatic approvals. This setting does not sandbox commands. Changes apply to new requests after saving."/>
+                    <DockPanel Grid.Row="2" Margin="0,0,0,8">
+                        <Button DockPanel.Dock="Right" Content="Refresh" Width="80" Height="28"
+                                Style="{StaticResource SmallActionButton}" Click="RefreshAntigravityAudit_Click"/>
+                        <TextBlock Text="Recent automatic approval decisions" Foreground="#E0E0E0"
+                                   FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <ListView x:Name="AntigravityAuditList" Grid.Row="3" Background="#252526"
+                              Foreground="#E0E0E0" BorderBrush="#3E3E42"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                        <ListView.View>
+                            <GridView>
+                                <GridViewColumn Header="Time (UTC)" Width="150" DisplayMemberBinding="{Binding TimestampUtc, StringFormat=yyyy-MM-dd HH:mm:ss}"/>
+                                <GridViewColumn Header="Project" Width="100" DisplayMemberBinding="{Binding ProjectId}"/>
+                                <GridViewColumn Header="Conversation" Width="150" DisplayMemberBinding="{Binding ConversationId}"/>
+                                <GridViewColumn Header="Agent" Width="100" DisplayMemberBinding="{Binding Agent}"/>
+                                <GridViewColumn Header="Tool" Width="120" DisplayMemberBinding="{Binding Tool}"/>
+                                <GridViewColumn Header="Source" Width="100" DisplayMemberBinding="{Binding Source}"/>
+                                <GridViewColumn Header="Decision" Width="80" DisplayMemberBinding="{Binding Decision}"/>
+                            </GridView>
+                        </ListView.View>
+                    </ListView>
+                    <TextBlock x:Name="AntigravityAuditStatus" Grid.Row="4" Margin="0,8,0,0"
+                               Foreground="#A0A0A0" FontSize="11" TextWrapping="Wrap"/>
+                </Grid>
+            </TabItem>
         </TabControl>
 
         <!-- Bottom bar with OK / Cancel -->

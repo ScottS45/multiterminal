@@ -21,27 +21,58 @@ namespace MultiTerminal.Tests
     public sealed class ActivityFeedDeliveryTests : IDisposable
     {
         private readonly string _testDbPath;
+        private readonly string _messageDbPath;
+        private readonly string _previousTestDb;
+        private readonly string _previousMessageDb;
         private readonly TaskDatabase _taskDb;
         private readonly ActivityFeedService _activity;
 
         public ActivityFeedDeliveryTests()
         {
             _testDbPath = Path.Combine(Path.GetTempPath(), $"multiterminal_actfeed_{Guid.NewGuid():N}.db");
+            _messageDbPath = Path.ChangeExtension(_testDbPath, ".messages.db");
+            _previousTestDb = Environment.GetEnvironmentVariable("MULTITERMINAL_TEST_DB");
+            _previousMessageDb = Environment.GetEnvironmentVariable("MULTITERMINAL_TEST_MSGDB");
             Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_DB", _testDbPath);
-            _taskDb = new TaskDatabase();            // creates the base schema on the shared test DB
-            _activity = new ActivityFeedService();   // owns its own connection; creates the activity_feed table
+            // A full broker opens its own queue as well as the task database.
+            Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_MSGDB", _messageDbPath);
+            try
+            {
+                _taskDb = new TaskDatabase();            // creates the base schema on the shared test DB
+                _activity = new ActivityFeedService();   // owns its own connection; creates the activity_feed table
+            }
+            catch (Exception setupError)
+            {
+                try
+                {
+                    Dispose();
+                }
+                catch (Exception cleanupError)
+                {
+                    throw new AggregateException("Activity feed fixture setup and cleanup failed.", setupError, cleanupError);
+                }
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            _activity?.Dispose();
-            _taskDb?.Dispose();
-            SQLiteConnection.ClearAllPools(); // release file locks before deletion
-            foreach (var p in new[] { _testDbPath, _testDbPath + "-wal", _testDbPath + "-shm" })
+            try
             {
-                if (File.Exists(p)) File.Delete(p);
+                _activity?.Dispose();
+                _taskDb?.Dispose();
+                SQLiteConnection.ClearAllPools(); // release file locks before deletion
+                foreach (string database in new[] { _testDbPath, _messageDbPath })
+                {
+                    foreach (string suffix in new[] { "", "-wal", "-shm" })
+                        File.Delete(database + suffix);
+                }
             }
-            Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_DB", null);
+            finally
+            {
+                Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_DB", _previousTestDb);
+                Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_MSGDB", _previousMessageDb);
+            }
             GC.SuppressFinalize(this);
         }
 

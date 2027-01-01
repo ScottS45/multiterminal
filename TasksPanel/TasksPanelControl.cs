@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -38,29 +38,90 @@ namespace MultiTerminal.TasksPanel
         private static readonly object _dragLock = new object();
         private static string _pendingDragTaskId;
         private static string _pendingDragTitle;
+        private static string _pendingDragRevision;
+        internal static event Action<bool> TaskDragActivityChanged;
+        private bool _nativeTaskDragRunning;
+        private bool _browserTaskDragEnded;
 
         /// <summary>
         /// Try to get the current drag data set by the kanban board.
         /// Returns true if a kanban drag is in progress.
         /// </summary>
-        public static bool TryGetPendingDragData(out string taskId, out string title)
+        public static bool TryGetPendingDragData(out string taskId, out string title) =>
+            TryGetPendingDragData(out taskId, out title, out _);
+
+        // The conversation checks the revision shown when the board drag began.
+        internal static bool TryGetPendingDragData(out string taskId, out string title, out string revision)
         {
             lock (_dragLock)
             {
                 taskId = _pendingDragTaskId;
                 title = _pendingDragTitle;
+                revision = _pendingDragRevision;
                 return !string.IsNullOrEmpty(taskId);
             }
+        }
+
+        // Accept only the current board gesture, even when Chromium supplies the data directly.
+        internal static bool MatchesTaskDrag(IDataObject data, string taskId, string revision)
+        {
+            if (string.IsNullOrEmpty(taskId) || string.IsNullOrEmpty(revision) || data == null) return false;
+            // Chromium and the native fallback can advertise the same payload under different text formats.
+            var text = data.GetData(DataFormats.UnicodeText) as string ?? data.GetData(DataFormats.Text) as string;
+            return MatchesTaskDragText(text, taskId, revision);
+        }
+
+        internal static bool MatchesTaskDragText(string text, string taskId, string revision)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(taskId) || string.IsNullOrEmpty(revision)) return false;
+            try
+            {
+                using var payload = JsonDocument.Parse(text);
+                var root = payload.RootElement;
+                return root.ValueKind == JsonValueKind.Object &&
+                    root.TryGetProperty("source", out var source) && source.ValueKind == JsonValueKind.String &&
+                    source.GetString() == "multiterminal-kanban" &&
+                    root.TryGetProperty("taskId", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == taskId &&
+                    root.TryGetProperty("updatedAt", out var updated) && updated.ValueKind == JsonValueKind.String &&
+                    updated.GetString() == revision;
+            }
+            catch (JsonException) { return false; }
         }
 
         /// <summary>Clear pending drag data (called on drag end or drop).</summary>
         public static void ClearPendingDragData()
         {
+            bool wasDragging;
             lock (_dragLock)
             {
+                wasDragging = !string.IsNullOrEmpty(_pendingDragTaskId) && !string.IsNullOrEmpty(_pendingDragRevision);
                 _pendingDragTaskId = null;
                 _pendingDragTitle = null;
+                _pendingDragRevision = null;
             }
+            if (wasDragging) TaskDragActivityChanged?.Invoke(false);
+        }
+
+        internal DragDropEffects RunNativeTaskDrag(Func<DragDropEffects> start)
+        {
+            _nativeTaskDragRunning = true;
+            _browserTaskDragEnded = false;
+            var effect = DragDropEffects.None;
+            try { return effect = start(); }
+            finally
+            {
+                _nativeTaskDragRunning = false;
+                // A rejected native handoff can leave Chromium's original drag in progress.
+                // If its drag-end arrived during the modal loop, clear only after that loop exits.
+                if (_browserTaskDragEnded || effect != DragDropEffects.None) ClearPendingDragData();
+                _browserTaskDragEnded = false;
+            }
+        }
+
+        internal void EndBrowserTaskDrag()
+        {
+            if (_nativeTaskDragRunning) _browserTaskDragEnded = true;
+            else ClearPendingDragData();
         }
         private bool _isDarkTheme = true;
         private double _pendingZoom = 1.0;
@@ -70,6 +131,7 @@ namespace MultiTerminal.TasksPanel
         /// </summary>
         public event EventHandler<InjectMessageEventArgs> InjectRequested;
         public event Action<string, string, string> RunTaskRequested;
+        internal event Action<string, string> OpenChatGptRequested;
         internal event Action<string, string> ArtifactRequested;
 
         /// <summary>
@@ -376,40 +438,46 @@ namespace MultiTerminal.TasksPanel
                             CollapseRequested?.Invoke(collapsed.GetBoolean());
                         break;
 
-                    case "task_drag_start":
+                    case "task_drag_begin":
                         {
                             var dragTaskId = root.TryGetProperty("taskId", out var dtid) ? dtid.GetString() : null;
                             var dragTitle = root.TryGetProperty("title", out var dtt) ? dtt.GetString() : "";
                             if (!string.IsNullOrEmpty(dragTaskId))
                             {
+                                var dragRevision = root.TryGetProperty("updatedAt", out var revision) ? revision.GetString() : null;
                                 lock (_dragLock)
                                 {
                                     _pendingDragTaskId = dragTaskId;
                                     _pendingDragTitle = dragTitle;
+                                    _pendingDragRevision = dragRevision;
                                 }
-                                DebugLog($"Drag started: task={dragTaskId}");
-
-                                // Bridge WebView2 HTML5 drag → WinForms OLE drag.
-                                // HTML5 drag events don't cross the WebView2 boundary, so we
-                                // start a proper OLE DoDragDrop while the mouse button is still held.
-                                var payload = JsonSerializer.Serialize(new { taskId = dragTaskId, title = dragTitle, source = "multiterminal-kanban" });
-                                var dataObj = new DataObject(DataFormats.Text, payload);
-                                BeginInvoke(new Action(() =>
-                                {
-                                    // Deferred until the cursor left the WebView (see tasks-panel.html
-                                    // handleDocumentDragLeave) so the modal OLE loop doesn't starve
-                                    // the in-page HTML5 drop pipeline that same-WebView reorder uses.
-                                    var oleEffect = _webView.DoDragDrop(dataObj, DragDropEffects.Move | DragDropEffects.Copy);
-                                    DebugLog($"DoDragDrop returned effect={oleEffect} for task={dragTaskId}");
-                                    // OLE drag ended (user released mouse) — clear side-channel
-                                    ClearPendingDragData();
-                                }));
+                                TaskDragActivityChanged?.Invoke(!string.IsNullOrEmpty(dragRevision));
                             }
                         }
                         break;
 
+                    case "task_drag_start":
+                        // Keep the native bridge for WebView versions that don't deliver the original drag.
+                        if (TryGetPendingDragData(out var taskIdToDrag, out var titleToDrag, out var revisionToDrag) &&
+                            root.TryGetProperty("taskId", out var dragId) && dragId.GetString() == taskIdToDrag)
+                        {
+                            var payload = JsonSerializer.Serialize(new
+                            {
+                                taskId = taskIdToDrag, title = titleToDrag, updatedAt = revisionToDrag, source = "multiterminal-kanban"
+                            });
+                            var data = new DataObject(DataFormats.UnicodeText, payload);
+                            BeginInvoke(new Action(() =>
+                            {
+                                if (!TryGetPendingDragData(out var pendingId, out _, out var pendingRevision) ||
+                                    pendingId != taskIdToDrag || pendingRevision != revisionToDrag) return;
+                                var effect = RunNativeTaskDrag(() => _webView.DoDragDrop(data, DragDropEffects.Move | DragDropEffects.Copy));
+                                DebugLog($"DoDragDrop returned effect={effect} for task={taskIdToDrag}");
+                            }));
+                        }
+                        break;
+
                     case "task_drag_end":
-                        ClearPendingDragData();
+                        EndBrowserTaskDrag();
                         DebugLog("Drag ended");
                         break;
 
@@ -551,6 +619,14 @@ namespace MultiTerminal.TasksPanel
                         string target = artifactTarget.GetString();
                         if (FilePreviewPanel.VisualProposalLink.FromTask(artifactTask).Any(link => link.Target == target))
                             ArtifactRequested?.Invoke(artifactTask.ProjectId, target);
+                        break;
+                    case "open_task_chatgpt":
+                        if (e.Source != MultiTerminal.API.PanelHosting.Origin + "/tasks-panel.html") break;
+                        if (!root.TryGetProperty("taskId", out var chatTaskId) || chatTaskId.ValueKind != JsonValueKind.String) break;
+                        var chatTask = _broker?.GetTask(chatTaskId.GetString());
+                        if (chatTask != null && !string.IsNullOrWhiteSpace(chatTask.ProjectId))
+                            OpenChatGptRequested?.Invoke(chatTask.ProjectId, chatTask.Id);
+                        else PostErrorMessage("Task or project is unavailable.");
                         break;
                     case "run_task_with_profile":
                         if (root.TryGetProperty("taskId", out var runTaskEl) && root.TryGetProperty("profileId", out var runProfileEl))

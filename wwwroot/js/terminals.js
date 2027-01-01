@@ -168,12 +168,17 @@ async function showLaunchSheet(projectId, projectName) {
             const name = p.name;
             if (!name) return;
             seenNames.add(name.toLowerCase());
+            if (p.profileId) seenNames.add(p.profileId.toLowerCase());
             allAgents.push({
                 name: name,
-                isLead: p.isTeamLead || name === teamLead,
+                isLead: p.isTeamLead || name === teamLead || p.profileId === teamLead,
                 isOnline: p.isOnline || activeNames.has(name.toLowerCase()),
                 role: p.role || '',
-                isProjectAgent: projectAgentNames.has(name.toLowerCase())
+                profileId: p.profileId,
+                runtime: p.runtimeProvider,
+                model: p.preferredModel,
+                effort: p.preferredReasoningEffort,
+                isProjectAgent: projectAgentNames.has(name.toLowerCase()) || projectAgentNames.has(p.profileId?.toLowerCase())
             });
         });
 
@@ -208,40 +213,44 @@ async function showLaunchSheet(projectId, projectName) {
             return a.name.localeCompare(b.name);
         });
 
-        const leadBusy = teamLead && activeNames.has(teamLead.toLowerCase());
-
         // Find the project's assigned agent — team lead first, then first project-specific agent
         const assignedAgent = teamLead
             || (projectAgents.length > 0 ? projectAgents[0].agentName : '')
             || (allAgents.length > 0 ? allAgents[0].name : '');
-        const assignedBusy = assignedAgent && activeNames.has(assignedAgent.toLowerCase());
+        const assignedKey = assignedAgent.toLowerCase();
+        const assigned = allAgents.find(a => a.name.toLowerCase() === assignedKey || a.profileId?.toLowerCase() === assignedKey);
+        const supportsTerminalLaunch = a => !a?.runtime || (a.runtime === 'claude-code' && !a.model && !a.effort);
+        const assignedBusy = assigned?.isOnline || (assignedAgent && activeNames.has(assignedAgent.toLowerCase()));
 
         // Auto-launch the assigned agent if they're not busy
-        if (assignedAgent && !assignedBusy) {
+        if (assignedAgent && !assignedBusy && supportsTerminalLaunch(assigned)) {
             closeLaunchSheet();
             await doLaunch(assignedAgent);
             return;
         }
 
         // Show picker — assigned agent is busy, offer alternatives
-        subtitle.innerHTML = `<i class="bi bi-exclamation-circle text-warning"></i> <strong>${escapeHtml(assignedAgent)}</strong> is busy. Choose another agent:`;
+        subtitle.textContent = supportsTerminalLaunch(assigned) && assignedBusy
+            ? `${assignedAgent} is busy. Choose another agent.`
+            : 'Choose a Claude Code terminal profile that uses native defaults. Use a managed desktop conversation for profiles with specific launch settings.';
 
         // Build tappable agent list — only show available (not busy) agents
         let html = '';
         allAgents.forEach(a => {
             if (a.isOnline) return; // skip busy agents entirely
             const lead = a.isLead ? ' <span class="text-warning">★</span>' : '';
-            const role = a.role ? `<span class="text-muted"> — ${escapeHtml(a.role)}</span>` : '';
+            const runtime = { codex: 'Codex', antigravity: 'Antigravity', 'claude-code': 'Claude Code' }[a.runtime];
+            const details = [runtime, a.model, a.effort, a.role].filter(Boolean).map(escapeHtml).join(' · ');
+            const canLaunch = supportsTerminalLaunch(a);
 
             html += `
-                <div class="launch-agent-item" style="cursor: pointer;"
-                     onclick="pickAndLaunch('${escapeAttr(a.name)}')">
+                <div class="launch-agent-item" ${canLaunch ? `style="cursor:pointer" data-launch-name="${escapeAttr(a.name)}"` : ''}>
                     <div class="terminal-avatar" style="width:36px;height:36px;font-size:1rem;">${a.name.charAt(0).toUpperCase()}</div>
                     <div style="flex:1;min-width:0;">
                         <div class="fw-semibold">${escapeHtml(a.name)}${lead}</div>
-                        <div class="small text-muted">${role}</div>
+                        <div class="small text-muted">${details}</div>
                     </div>
-                    <span class="badge bg-success ms-auto">available</span>
+                    ${canLaunch ? '<span class="badge bg-success ms-auto">available</span>' : '<span class="small text-muted ms-auto">Desktop conversation</span>'}
                 </div>`;
         });
 
@@ -262,6 +271,9 @@ async function showLaunchSheet(projectId, projectName) {
             </div>`;
 
         agentList.innerHTML = html;
+        agentList.querySelectorAll('[data-launch-name]').forEach(item => {
+            item.addEventListener('click', () => pickAndLaunch(item.dataset.launchName));
+        });
     } else {
         // Just Claude — no project, show simple name entry
         subtitle.textContent = 'A new Claude Code terminal will open.';

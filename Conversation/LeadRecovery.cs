@@ -32,6 +32,7 @@ namespace MultiTerminal.Conversation
             _codex = null;
             client?.Dispose();
             _claude?.Dispose(); _claude = null;
+            DisconnectAntigravity();
             _threadReady = false; _turnId = null; _working = false;
             foreach (string id in _helpers.Keys.ToArray()) SetHelperStatus(id, "stopped");
             _approvals.Clear();

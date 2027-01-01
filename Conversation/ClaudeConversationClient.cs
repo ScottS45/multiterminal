@@ -33,7 +33,7 @@ namespace MultiTerminal.Conversation
         private void Emit(string method, object value) => Notification?.Invoke(method, JsonSerializer.SerializeToElement(value));
         private static string Text(JsonElement value, string name) => value.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.String ? item.GetString() : null;
 
-        public async Task SendAsync(ConversationSession session, string instructions, string text, IReadOnlyList<ConversationAttachment> attachments, IReadOnlyDictionary<string, string> identity)
+        public async Task<IReadOnlyList<ClaudeResultUsage>> SendAsync(ConversationSession session, string instructions, string text, IReadOnlyList<ConversationAttachment> attachments, IReadOnlyDictionary<string, string> identity)
         {
             if (_process != null && !_process.HasExited) throw new InvalidOperationException("Claude is already responding.");
             string config = Path.Combine(CodexEdition.LocalRoot, "Conversations", "claude-mcp-" + session.Id + ".json");
@@ -53,6 +53,7 @@ namespace MultiTerminal.Conversation
             };
             foreach (string arg in new[] { "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "plan", "--mcp-config", config, "--append-system-prompt", instructions }) start.ArgumentList.Add(arg);
             if (!string.IsNullOrWhiteSpace(session.Model)) { start.ArgumentList.Add("--model"); start.ArgumentList.Add(session.Model); }
+            if (!string.IsNullOrWhiteSpace(session.Effort)) { start.ArgumentList.Add("--effort"); start.ArgumentList.Add(session.Effort); }
             if (!string.IsNullOrWhiteSpace(session.ThreadId)) { start.ArgumentList.Add("--resume"); start.ArgumentList.Add(session.ThreadId); }
             foreach (var pair in identity) start.Environment[pair.Key] = pair.Value;
             _process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Claude Code.");
@@ -66,14 +67,20 @@ namespace MultiTerminal.Conversation
             if (!string.IsNullOrWhiteSpace(text)) content.Add(new { type = "text", text });
             await _process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { type = "user", message = new { role = "user", content } }));
             _process.StandardInput.Close();
-            var errors = _process.StandardError.ReadToEndAsync();
+            return await ReadTurnAsync(_process, session);
+        }
+
+        internal async Task<IReadOnlyList<ClaudeResultUsage>> ReadTurnAsync(Process process, ConversationSession session)
+        {
+            var errors = process.StandardError.ReadToEndAsync();
             string currentMessage = "claude-" + Guid.NewGuid().ToString("N");
+            var resultUsage = new List<ClaudeResultUsage>();
             bool sawAnswer = false;
             bool sawResult = false;
             try
             {
                 string line;
-                while ((line = await _process.StandardOutput.ReadLineAsync()) != null)
+                while ((line = await process.StandardOutput.ReadLineAsync()) != null)
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     using var document = JsonDocument.Parse(line);
@@ -110,15 +117,16 @@ namespace MultiTerminal.Conversation
                     else if (type == "result")
                     {
                         sawResult = true;
+                        resultUsage.Add(ClaudeResultUsage.FromResult(root, session, currentMessage));
                         bool failed = root.TryGetProperty("is_error", out var error) && error.ValueKind == JsonValueKind.True;
                         if (failed) throw new InvalidOperationException(Text(root, "result") ?? "Claude could not complete this turn.");
                         if (!sawAnswer && Text(root, "result") is string resultText)
                             Emit("item/completed", new { item = new { id = currentMessage, type = "agentMessage", text = resultText } });
                     }
                 }
-                await _process.WaitForExitAsync();
+                await process.WaitForExitAsync();
                 string errorText = await errors;
-                if (!_disposed && (_process.ExitCode != 0 || !sawResult))
+                if (!_disposed && (process.ExitCode != 0 || !sawResult))
                     throw new InvalidOperationException(string.IsNullOrWhiteSpace(errorText) ? "Claude exited before completing this turn." : errorText.Substring(0, Math.Min(1800, errorText.Length)));
                 if (!_disposed) Emit("turn/completed", new { turn = new { id = currentMessage, status = "completed" } });
             }
@@ -126,6 +134,7 @@ namespace MultiTerminal.Conversation
             {
                 if (!_disposed) Failed?.Invoke(error.Message);
             }
+            return resultUsage;
         }
 
         public void Dispose()

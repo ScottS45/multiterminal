@@ -51,9 +51,15 @@ namespace MultiTerminal.Docking
             private Point _dragStart;
             private Cursor _previousCursor;
             private bool _reordering;
+            private Conversation.ConversationDocument _taskDropTab;
 
             internal void Attach()
             {
+                strip.AllowDrop = true;
+                strip.DragEnter += OnTaskDragOver;
+                strip.DragOver += OnTaskDragOver;
+                strip.DragLeave += (_, _) => HighlightTaskDropTab(null);
+                strip.DragDrop += OnTaskDrop;
                 strip.HandleCreated += OnHandleCreated;
                 strip.HandleDestroyed += OnHandleDestroyed;
                 if (strip.IsHandleCreated) AssignHandle(strip.Handle);
@@ -66,7 +72,7 @@ namespace MultiTerminal.Docking
             {
                 const int paint = 0x000F;
                 const int print = 0x0317;
-                if (ShowTabColorMenu(ref message)) return;
+                if (ShowConversationTabMenu(ref message)) return;
                 if (ReorderInTabStrip(ref message)) return;
                 base.WndProc(ref message);
                 if ((message.Msg != paint && message.Msg != print) || !strip.IsHandleCreated || strip.IsDisposed) return;
@@ -80,7 +86,12 @@ namespace MultiTerminal.Docking
                         Color? fill = (content as Conversation.ConversationDocument)?.TabColor;
                         bool completed = !ReferenceEquals(content, pane.DockPanel.ActiveDocument) &&
                             theme._completed.TryGetValue(content, out _);
-                        if (!fill.HasValue && !completed) continue;
+                        bool receivingTask = ReferenceEquals(content, _taskDropTab);
+                        if (pane.Appearance == DockPane.AppearanceStyle.Document && ReferenceEquals(content, pane.ActiveContent))
+                            fill = SystemInformation.HighContrast ? SystemColors.Highlight :
+                                fill ?? (theme.ColorPalette.MainWindowActive.Background.GetBrightness() < .5f
+                                    ? Color.FromArgb(25, 69, 109) : Color.FromArgb(188, 221, 255));
+                        if (!fill.HasValue && !completed && !receivingTask) continue;
 
                         var bounds = TabBounds(index);
                         if (bounds.Width < 5 || bounds.Height < 4) continue;
@@ -91,6 +102,11 @@ namespace MultiTerminal.Docking
                             int height = Math.Max(2, (int)Math.Round(3 * strip.DeviceDpi / 96.0));
                             using var brush = new SolidBrush(theme.CompletionAccent);
                             graphics.FillRectangle(brush, bounds.Left + 2, bounds.Bottom - height - 1, bounds.Width - 4, height);
+                        }
+                        if (receivingTask)
+                        {
+                            using var outline = new Pen(SystemColors.Highlight, 2);
+                            graphics.DrawRectangle(outline, Rectangle.Inflate(bounds, -1, -1));
                         }
                     }
                 }
@@ -111,7 +127,36 @@ namespace MultiTerminal.Docking
                 return -1;
             }
 
-            private bool ShowTabColorMenu(ref Message message)
+            // Hit-test the tab under the pointer so a drop can target an inactive conversation.
+            private Conversation.ConversationDocument TaskDropTab(DragEventArgs args)
+            {
+                int index = TabAt(strip.PointToClient(new Point(args.X, args.Y)));
+                return index < 0 ? null : pane.DisplayingContents[index] as Conversation.ConversationDocument;
+            }
+
+            private void OnTaskDragOver(object sender, DragEventArgs args)
+            {
+                var tab = TaskDropTab(args);
+                args.Effect = tab == null ? DragDropEffects.None : Conversation.ConversationDocument.TaskDropEffect(args);
+                HighlightTaskDropTab(args.Effect == DragDropEffects.None ? null : tab);
+            }
+
+            private async void OnTaskDrop(object sender, DragEventArgs args)
+            {
+                HighlightTaskDropTab(null);
+                var tab = TaskDropTab(args);
+                if (tab != null) await tab.ReceiveTaskDropAsync(args);
+                else args.Effect = DragDropEffects.None;
+            }
+
+            private void HighlightTaskDropTab(Conversation.ConversationDocument tab)
+            {
+                if (ReferenceEquals(_taskDropTab, tab)) return;
+                _taskDropTab = tab;
+                strip.Invalidate();
+            }
+
+            private bool ShowConversationTabMenu(ref Message message)
             {
                 const int rightUp = 0x0205;
                 if (message.Msg != rightUp) return false;
@@ -119,7 +164,7 @@ namespace MultiTerminal.Docking
                 var point = new Point(unchecked((short)position), unchecked((short)(position >> 16)));
                 int index = TabAt(point);
                 if (index < 0 || pane.DisplayingContents[index] is not Conversation.ConversationDocument tab) return false;
-                tab.ShowTabColorMenu(strip, point);
+                tab.ShowTabMenu(strip, point);
                 return true;
             }
 
@@ -192,11 +237,14 @@ namespace MultiTerminal.Docking
             {
                 graphics.IntersectClip(bounds);
                 using var background = new SolidBrush(fill);
-                graphics.FillRectangle(background, bounds);
-
-                var foreground = TabForeground(fill);
                 bool selected = ReferenceEquals(pane.ActiveContent, content);
                 bool document = pane.Appearance == DockPane.AppearanceStyle.Document;
+                bool raised = selected && document && bounds.Width >= 24 && bounds.Height >= 12;
+                var foreground = raised && SystemInformation.HighContrast ? SystemColors.HighlightText : TabForeground(fill);
+                if (raised)
+                    PaintRaisedHeader(graphics, bounds, background, foreground, strip.DeviceDpi);
+                else
+                    graphics.FillRectangle(background, bounds);
                 bool mirrored = strip.RightToLeft == RightToLeft.Yes;
                 var text = Rectangle.Inflate(bounds, -6, 0);
                 var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
@@ -209,8 +257,9 @@ namespace MultiTerminal.Docking
                 {
                     int size = PatchController.EnableHighDpi == true ? bounds.Height - 6 : 15;
                     var close = new Rectangle(bounds.Right - size - 3, bounds.Top + 3, size, size);
-                    text.Width -= size;
-                    if (size >= 8 && (selected || ReferenceEquals(pane.MouseOverTab, content)))
+                    text.Width = Math.Max(0, close.Left - text.Left - 4);
+                    if (size >= 8 && bounds.Contains(close) &&
+                        (selected || ReferenceEquals(pane.MouseOverTab, content)))
                         PaintCloseGlyph(graphics, close, foreground,
                             close.Contains(strip.PointToClient(Control.MousePosition)));
                 }
@@ -226,16 +275,43 @@ namespace MultiTerminal.Docking
                         text.Width -= size + 3;
                     }
                 }
+                var font = Skin.DockPaneStripSkin.TextFont;
+                using var bold = raised ? new Font(font, font.Style | FontStyle.Bold) : null;
+                if (raised) flags |= TextFormatFlags.NoPadding;
                 if (text.Width > 0)
-                    TextRenderer.DrawText(graphics, content.TabText, Skin.DockPaneStripSkin.TextFont, text, foreground, flags);
+                    TextRenderer.DrawText(graphics, content.TabText, bold ?? font, text, foreground, flags);
 
-                if (selected)
+                if (selected && !raised)
                 {
                     using var outline = new Pen(Color.FromArgb(150, foreground));
                     graphics.DrawRectangle(outline, bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
                 }
             }
             finally { graphics.Restore(restore); }
+        }
+
+        private void PaintRaisedHeader(Graphics graphics, Rectangle bounds, SolidBrush fill, Color foreground, int dpi)
+        {
+            // Stay inside the native hit rectangle and leave the bottom edge open toward the document.
+            bool dark = ColorPalette.MainWindowActive.Background.GetBrightness() < .5f;
+            using var gutter = new SolidBrush(ColorPalette.MainWindowActive.Background);
+            graphics.FillRectangle(gutter, bounds);
+            int left = bounds.Left, right = bounds.Right - 1, top = bounds.Top + 1, bottom = bounds.Bottom;
+            int shoulder = Math.Min(bounds.Width / 4, Math.Min(bounds.Height / 2, 4 * dpi / 96));
+            using var path = new System.Drawing.Drawing2D.GraphicsPath();
+            path.AddBezier(left, bottom, left + shoulder, bottom, left, top, left + shoulder, top);
+            path.AddLine(left + shoulder, top, right - shoulder, top);
+            path.AddBezier(right - shoulder, top, right, top, right - shoulder, bottom, right, bottom);
+            var previous = graphics.SmoothingMode;
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            graphics.FillPath(fill, path);
+            using var edge = new Pen(Color.FromArgb(150, foreground), Math.Max(1f, dpi / 96f));
+            graphics.DrawPath(edge, path);
+            graphics.SmoothingMode = previous;
+            var accent = dark ? Color.FromArgb(112, 217, 255) : Color.FromArgb(8, 98, 207);
+            using var marker = new SolidBrush(SystemInformation.HighContrast || TabForeground(accent) == foreground
+                ? foreground : accent);
+            graphics.FillRectangle(marker, left + shoulder, bounds.Top, bounds.Width - 2 * shoulder, Math.Max(2, 3 * dpi / 96));
         }
 
         private static void PaintCloseGlyph(Graphics graphics, Rectangle bounds, Color foreground, bool hovered)
@@ -247,7 +323,7 @@ namespace MultiTerminal.Docking
             }
             int centerX = bounds.Left + bounds.Width / 2;
             int centerY = bounds.Top + bounds.Height / 2;
-            int radius = Math.Max(3, bounds.Height / 4);
+            int radius = Math.Clamp(bounds.Height / 4, 3, 6);
             using var stroke = new Pen(foreground, 1.5f);
             graphics.DrawLine(stroke, centerX - radius, centerY - radius, centerX + radius, centerY + radius);
             graphics.DrawLine(stroke, centerX + radius, centerY - radius, centerX - radius, centerY + radius);

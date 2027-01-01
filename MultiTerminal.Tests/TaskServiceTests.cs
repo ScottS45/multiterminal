@@ -47,6 +47,28 @@ namespace MultiTerminal.Tests
             GC.SuppressFinalize(this);
         }
 
+        [Fact]
+        public void ClaimTask_WithDroppedCardRevision_RejectsChangesAndClaimsCurrentCard()
+        {
+            var id = _svc.CreateTask("task", "description", "user", projectId: "project").TaskId;
+            var stale = _svc.GetTask(id).UpdatedAt;
+            Assert.True(_svc.UpdateTaskAssignee(id, "profile").Success);
+            var task = _svc.GetTask(id);
+
+            var rejected = _svc.ClaimTask(id, "conversation", allowReassign: true,
+                expectedProjectId: "project", expectedTodoRevision: stale);
+            Assert.False(rejected.Success);
+            Assert.Equal("profile", _svc.GetTask(id).Assignee);
+            Assert.Equal("todo", _svc.GetTask(id).Status);
+
+            var claimed = _svc.ClaimTask(id, "conversation", allowReassign: true,
+                expectedProjectId: "project", expectedTodoRevision: task.UpdatedAt);
+            Assert.True(claimed.Success, claimed.Error);
+            Assert.Equal("conversation", _svc.GetTask(id).Assignee);
+            Assert.Equal("active", _svc.GetTask(id).SubStatus);
+            Assert.False(_svc.ClaimTask(id, "conversation", expectedTodoRevision: task.UpdatedAt).Success);
+        }
+
         /// <summary>
         /// Regression for task 60665c6c. AppendChecklistItems rebuilds each item from a server-side
         /// whitelist; DependsOn/Gloss were missing from it, so a planning agent could write both,
@@ -154,7 +176,7 @@ namespace MultiTerminal.Tests
 
         [Theory]
         [InlineData(true, "done")]
-        [InlineData(false, "todo")]
+        [InlineData(false, "in_progress")]
         public void FinishedConversation_SettlesOnlyItsScopedCards(bool completed, string checkedCardStatus)
         {
             string Claim(string title, string scope, string owner)
@@ -177,11 +199,12 @@ namespace MultiTerminal.Tests
             Assert.Empty(_svc.SettleConversationTasks("scope", "worker", completed));
             Assert.Equal(checkedCardStatus, _db.GetTask(checkedCard).Status);
             var returned = _db.GetTask(pendingCard);
-            Assert.Equal("todo", returned.Status);
-            Assert.Null(returned.Assignee);
+            Assert.Equal("in_progress", returned.Status);
+            Assert.Equal("worker", returned.Assignee);
+            if (!completed) Assert.Equal("paused", _db.GetTask(checkedCard).SubStatus);
             Assert.Equal(pending, returned.ImplementationChecklistJson);
             Assert.Equal("Resume at verification", returned.ContinuationNotes);
-            Assert.Equal("todo", _db.GetTask(emptyCard).Status);
+            Assert.Equal("in_progress", _db.GetTask(emptyCard).Status);
             Assert.Equal("in_progress", _db.GetTask(otherOwner).Status);
             Assert.Equal("in_progress", _db.GetTask(otherProject).Status);
             Assert.Empty(_svc.SettleConversationTasks("scope", "worker", completed));
@@ -896,6 +919,89 @@ namespace MultiTerminal.Tests
             Assert.Equal("done", _db.GetTask(id).Status);
         }
 
+        [Theory]
+        [InlineData("todo", null, null, false)]
+        [InlineData("in_progress", "queued", "worker", false)]
+        [InlineData("in_progress", "paused", "worker", false)]
+        [InlineData("in_progress", "active", "other", false)]
+        [InlineData("in_progress", "active", "worker", true)]
+        public void LinkedCardAllowsChatWithoutClaimingInactiveWork(string status, string subStatus, string assignee, bool taskReady)
+        {
+            var task = new KanbanTask { Id = "card", ProjectId = "scope", Status = status, SubStatus = subStatus, Assignee = assignee };
+            bool ready = ConversationDocument.EnsureTaskReadyForExecution(task.Id, "worker", "scope", _ => task,
+                () => throw new Xunit.Sdk.XunitException("Ordinary chat must not claim the linked card."), allowConversationOnly: true);
+            Assert.Equal(taskReady, ready);
+
+            string prompt = ConversationDocument.WithTaskCloseout("What is left?", task.Id, ready);
+            Assert.StartsWith("What is left?", prompt);
+            Assert.Contains(ready ? "Task Board guidance" : "remains linked for context", prompt);
+        }
+
+        [Fact]
+        public void LinkedCardChatCanReopenItsConversationWhileAnotherConversationOwnsTheCard()
+        {
+            string directory = Path.Combine(Path.GetTempPath(), "mt-returned-card-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var store = new ConversationStore(directory);
+                var previous = new ConversationSession { ProjectId = "scope", TaskId = "card" };
+                using var newOwner = store.AcquireTaskOwnership("scope", "card");
+                var conversation = store.AcquireOwnership(previous, includeTask: false);
+                try
+                {
+                    Assert.Single(conversation);
+                    Assert.Equal("card", previous.TaskId);
+                    Assert.Throws<InvalidOperationException>(() => store.EnsureTaskOwnership(conversation, "scope", "card"));
+                }
+                finally { foreach (var handle in conversation) handle.Dispose(); }
+            }
+            finally { Directory.Delete(directory, recursive: true); }
+        }
+
+        [Theory]
+        [InlineData("todo", "Released")]
+        [InlineData("suggestion", "Released")]
+        [InlineData("paused", "Paused")]
+        public void SummaryDistinguishesReleaseFromPause(string status, string expected)
+        {
+            var id = _svc.CreateTask("Review", "work", "owner").TaskId;
+            var summaries = new SummaryService(_db, null, null);
+            var record = summaries.AutoGenerateSummary(id, "Review", "in_progress", status, "worker", useFastMode: false);
+            Assert.StartsWith(expected, record.WorkCompleted);
+        }
+
+        [Fact]
+        public void ResearchChecklist_RecordsFindingsWithoutCoding()
+        {
+            var id = _svc.CreateTask("Research", "Compare options", "owner").TaskId;
+            Assert.True(_svc.ClaimTask(id, "worker").Success);
+            Assert.True(_svc.UpdateTaskChecklist(id, """[{"item":"Compare","status":"pending"}]""").Success);
+            Assert.False(_svc.TransitionChecklistItem(id, 0, "done", "", "worker").Success);
+            Assert.True(_svc.TransitionChecklistItem(id, 0, "done", "Compared both options in report", "worker").Success);
+            Assert.Equal("done", _db.GetTask(id).GetChecklist()[0].Status);
+        }
+
+        [Fact]
+        public void OwnedPause_PendingChecklistResumeAndRelease()
+        {
+            var id = _svc.CreateTask("Review", "work", "owner", projectId: "scope").TaskId;
+            Assert.True(_svc.ClaimTask(id, "worker", expectedProjectId: "scope").Success);
+            var revision = _svc.GetTask(id).UpdatedAt;
+            Assert.False(_svc.UpdateTaskStatus(id, "paused", null, "scope", "other", revision).Success);
+            Assert.True(_svc.UpdateTaskStatus(id, "paused", null, "scope", "worker", revision).Success);
+            Assert.True(_svc.UpdateTaskChecklist(id, """[{"item":"Review","status":"pending"}]""").Success);
+            Assert.True(_svc.SetAutoStatus(id, true).Success);
+            var paused = _db.GetTask(id);
+            Assert.Equal("in_progress", paused.Status);
+            Assert.Equal("paused", paused.SubStatus);
+            Assert.NotNull(paused.PausedAt);
+            Assert.Equal("worker", paused.Assignee);
+            Assert.True(_svc.SetTaskActive(id, "worker").Success);
+            Assert.Equal("active", _db.GetTask(id).SubStatus);
+            Assert.True(_svc.UpdateTaskStatus(id, "todo").Success);
+            Assert.Null(_db.GetTask(id).Assignee);
+        }
+
         [Fact]
         public void ConversationFollowUp_ReopensOwnedCardWithFreshVerification()
         {
@@ -929,9 +1035,8 @@ namespace MultiTerminal.Tests
             Assert.Equal("Original checks", reopened.TestResults);
 
             Assert.Empty(_svc.SettleConversationTasks("scope", "worker", completed: true, reopenedTaskId: id));
-            Assert.Equal("todo", _db.GetTask(id).Status);
-
-            Assert.True(_svc.ClaimTask(id, "worker", expectedProjectId: "scope").Success);
+            Assert.Equal("in_progress", _db.GetTask(id).Status);
+            Assert.Equal("worker", _db.GetTask(id).Assignee);
             Assert.True(_svc.UpdateTaskStatus(id, "done").Success);
             Assert.True(_db.GetTask(id).CompletedAt > completedTask.CompletedAt);
         }
@@ -963,9 +1068,11 @@ namespace MultiTerminal.Tests
         }
 
         [Theory]
-        [InlineData("MakeTaskActive")]
-        [InlineData("QueueTaskForTerminal")]
-        public void ClaimTask_StaleSnapshotCannotOverwriteNewOwner(string mutation)
+        [InlineData("MakeTaskActive", false)]
+        [InlineData("QueueTaskForTerminal", false)]
+        [InlineData("MakeTaskActive", true)]
+        [InlineData("QueueTaskForTerminal", true)]
+        public void ClaimTask_StaleSnapshotCannotOverwriteNewOwner(string mutation, bool useRevision)
         {
             var id = _svc.CreateTask("race", "bounded work", "owner", projectId: "scope").TaskId;
             var stale = _svc.GetTask(id);
@@ -973,9 +1080,11 @@ namespace MultiTerminal.Tests
             var method = typeof(TaskService).GetMethod(mutation,
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
             Assert.NotNull(method);
+            // A drop can convert a profile assignment, but only at its original board revision.
+            DateTime? expectedTodoRevision = useRevision ? stale.UpdatedAt : null;
             object result = method.Invoke(_svc, mutation == "MakeTaskActive"
-                ? new object[] { stale, "loser", id, false, "scope" }
-                : new object[] { stale, "loser", false, "scope", false });
+                ? new object[] { stale, "loser", id, useRevision, "scope", expectedTodoRevision }
+                : new object[] { stale, "loser", useRevision, "scope", expectedTodoRevision, false });
             bool success = result is bool queued ? queued : (((bool, List<string>, List<string>))result).Item1;
             Assert.False(success);
             Assert.Equal("winner", _svc.GetTask(id).Assignee);

@@ -5,6 +5,7 @@
     <RootNamespace>MultiTerminal</RootNamespace>
     <AssemblyName>MultiTerminal.Codex</AssemblyName>
     <ApplicationIcon>Assets\MultiTerminal.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <UseWindowsForms>true</UseWindowsForms>
     <UseWPF>true</UseWPF>
     <PlatformTarget>x64</PlatformTarget>
@@ -25,6 +26,7 @@
     <Content Remove="MultiTerminal.Tests\**" />
     <None Remove="MultiTerminal.Tests\**" />
     <Compile Remove="AgentProcessTest\**" />
+    <Compile Remove="tools\native-usage-audit\**" />
     <Content Remove="AgentProcessTest\**" />
     <None Remove="AgentProcessTest\**" />
     <Compile Remove="worktrees\**" />
@@ -45,6 +47,7 @@
     <PackageReference Include="SmartComponents.LocalEmbeddings" Version="0.1.0-preview10148" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" />
     <PackageReference Include="System.Data.SQLite.Core" Version="1.0.119" />
+    <PackageReference Include="System.Speech" Version="10.0.0" />
     <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="8.0.0" />
     <PackageReference Include="LibGit2Sharp" Version="0.30.0" />
     <PackageReference Include="MQTTnet" Version="4.3.7.1207" />
@@ -180,5 +183,6 @@
   </PropertyGroup>
   <ItemGroup>
     <None Update="tools\project_intelligence_adapter.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="team-profiles\antigravity-specialists.json" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

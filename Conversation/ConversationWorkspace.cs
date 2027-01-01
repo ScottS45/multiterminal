@@ -37,7 +37,7 @@ namespace MultiTerminal.Conversation
         }
 
         internal static bool CurrentNativeAssignment(HelperTaskBinding binding, KanbanTask task) =>
-            binding != null && task?.Status == "in_progress" && task.SubStatus == "active" &&
+            binding != null && task?.Status == "in_progress" && task.SubStatus is "active" or "queued" &&
             BindingMatches(binding, binding.RootThreadId, task.ProjectId, binding.NativeThreadId, task.Id, task.Assignee, task.UpdatedAt);
 
         private void ConfirmNativeAssignment(string helperId)
@@ -66,6 +66,12 @@ namespace MultiTerminal.Conversation
         internal static string TaskRunPrompt(KanbanTask task)
         {
             string prompt = $"Continue Task Board assignment {task.Id}: {task.Title}\n\n{task.Description}";
+            var checklist = task.GetChecklist();
+            if (checklist.Count > 0)
+                prompt += "\n\nTask checklist:\n" + string.Join("\n", checklist.Select(item => $"- [{item.Status}] {item.Item}"));
+            var implementationChecklist = task.GetImplementationChecklist();
+            if (implementationChecklist.Count > 0)
+                prompt += "\n\nImplementation checklist:\n" + string.Join("\n", implementationChecklist.Select(item => $"- [{item.Status}] {item.Item}"));
             if (!string.IsNullOrWhiteSpace(task.ContinuationNotes)) prompt += "\n\nSaved continuation notes:\n" + task.ContinuationNotes;
             if (!string.IsNullOrWhiteSpace(task.ImplementationSummary)) prompt += "\n\nRecorded work:\n" + task.ImplementationSummary;
             if (!string.IsNullOrWhiteSpace(task.TestResults)) prompt += "\n\nRecorded verification:\n" + task.TestResults;
@@ -88,7 +94,9 @@ namespace MultiTerminal.Conversation
                 leadThreadId = _session.ThreadId,
                 leadIdentity = _identity,
                 relationships,
-                helperTaskIds = _session.HelperTaskIds,
+                helperTaskIds = _session.HelperTaskIds.Concat(WorkspaceSessions().Where(worker => worker.TaskId != null)
+                    .Select(worker => new KeyValuePair<string, string>(worker.Id, worker.TaskId)))
+                    .ToDictionary(link => link.Key, link => link.Value),
                 helperAssignments = _session.HelperTaskIds.Select(link =>
                 {
                     var linkedTask = tasks.FirstOrDefault(task => task.Id == link.Value);
@@ -202,7 +210,7 @@ namespace MultiTerminal.Conversation
                 }
                 else if (action == "delegate")
                 {
-                    Post("draft", new { text = $"{TaskRunPrompt(task)}\n\nClaim the board task if available and use an appropriate native specialist if useful. Keep the board updated with actual progress, blockers and verified results." });
+                    Post("draft", new { text = $"{TaskRunPrompt(task)}\n\nClaim the board task if available. Keep the board updated with actual progress, blockers and verified results." });
                 }
                 else if (action == "openHelper")
                 {
@@ -213,11 +221,13 @@ namespace MultiTerminal.Conversation
                 }
                 else if (action == "openLead")
                 {
-                    if (_session.TaskId == id || (task.Status == "in_progress" && _identity != null &&
+                    if (_session.TaskId == id || (task.Status == "done" && _session.PreviousTaskIds.Contains(id)) ||
+                        (task.Status == "in_progress" && _identity != null &&
                         string.Equals(task.Assignee, _identity, StringComparison.OrdinalIgnoreCase))) Activate();
                     else
                     {
-                        var session = _store.ListMetadata(_project.Id, int.MaxValue).FirstOrDefault(candidate => candidate.TaskId == id &&
+                        var session = _store.ListMetadata(_project.Id, int.MaxValue).FirstOrDefault(candidate =>
+                            (candidate.TaskId == id || (task.Status == "done" && candidate.PreviousTaskIds.Contains(id))) &&
                             string.Equals(candidate.RegisteredIdentity, task.Assignee, StringComparison.OrdinalIgnoreCase));
                         if (session == null) throw new InvalidOperationException("There is no saved conversation for the current assignment.");
                         HistoryRequested?.Invoke(session.Id);

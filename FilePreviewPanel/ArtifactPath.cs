@@ -37,6 +37,19 @@ namespace MultiTerminal.FilePreviewPanel
         internal static bool CanRenderPreview(string path) => !string.IsNullOrWhiteSpace(path) &&
             !string.Equals(Path.GetExtension(path), ".pdf", StringComparison.OrdinalIgnoreCase) && IsPreviewFile(path);
 
+        // A clicked HTML section link has a filesystem target and a separate browser fragment.
+        internal static (string Reference, string Fragment) SplitHtmlSection(string reference)
+        {
+            int separator = reference.IndexOf('#', StringComparison.Ordinal);
+            if (separator <= 0 || separator == reference.Length - 1) return (reference, null);
+            string file = reference[..separator];
+            return Path.GetExtension(file).ToLowerInvariant() is ".html" or ".htm"
+                ? (file, reference[(separator + 1)..]) : (reference, null);
+        }
+
+        internal static string BuildHtmlSectionUri(string path, string fragment) =>
+            new UriBuilder(new Uri(path)) { Fragment = Uri.EscapeDataString(Uri.UnescapeDataString(fragment)) }.Uri.AbsoluteUri;
+
         // An optional image folder is read from desktop state and keyed to the owning project.
         internal static string ReadProjectImageRoot(string settingsPath, string projectId)
         {

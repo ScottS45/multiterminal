@@ -142,6 +142,13 @@ namespace MultiTerminal.Models
         /// </summary>
         public string DefaultTerminal { get; set; } = TerminalKindHelper.CodexValue;
 
+        public const int DefaultCodexHelperLimit = 3;
+
+        // Null on legacy imports preserves any limit already saved in the project database.
+        public int? CodexHelperLimit { get; set; }
+
+        internal int EffectiveCodexHelperLimit => CodexHelperLimit ?? DefaultCodexHelperLimit;
+
         // ── Git configuration ─────────────────────────────────────────────────
 
         /// <summary>

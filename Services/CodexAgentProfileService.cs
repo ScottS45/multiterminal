@@ -57,11 +57,12 @@ namespace MultiTerminal.Services
                     : role.Contains("research") || role.Contains("analyst") || role.Contains("scout") ? "A concise evidence summary with exact source references."
                     : profile.IsTeamLead ? "A scoped plan, coordinated steps and a verified result."
                     : "A focused change, relevant checks and remaining risks.",
-                Budget = model.Contains("luna", StringComparison.OrdinalIgnoreCase) ? "Economy - focused work"
+                Budget = AiModelService.GetRuntimeProvider(profile) == "antigravity" ? "Antigravity client"
+                    : model.Contains("luna", StringComparison.OrdinalIgnoreCase) ? "Economy - focused work"
                     : model.Contains("terra", StringComparison.OrdinalIgnoreCase) ? "Efficient - bounded specialist work"
                     : model.Contains("astra", StringComparison.OrdinalIgnoreCase) ? "Deep - hardest work"
                     : AiModelService.IsClaudeModel(model) ? "Claude client" : "Balanced - complex work",
-                AgentType = AiModelService.IsClaudeModel(model) ? null : AgentName(profile.Id)
+                AgentType = AiModelService.GetRuntimeProvider(profile) != "codex" ? null : AgentName(profile.Id)
             };
         }
 
@@ -104,10 +105,10 @@ namespace MultiTerminal.Services
         public static List<CodexAgentRole> Export(IEnumerable<TeamMemberProfile> profiles, string sessionId, string root = null)
         {
             if (!Guid.TryParseExact(sessionId, "N", out _)) throw new ArgumentException("Invalid conversation identity.");
-            var selected = profiles.Where(profile => !string.IsNullOrWhiteSpace(profile.Id) && !AiModelService.IsClaudeModel(profile.PreferredModel)).OrderBy(profile => profile.Id, StringComparer.Ordinal).ToList();
+            var selected = profiles.Where(profile => !string.IsNullOrWhiteSpace(profile.Id) && AiModelService.GetRuntimeProvider(profile) == "codex").OrderBy(profile => profile.Id, StringComparer.Ordinal).ToList();
             // Include shared instructions in the snapshot identity so existing conversations can reconnect after a policy update.
             string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(selected)
-                + CodexPromptService.DevelopmentGuidance))).Substring(0, 20);
+                + CodexPromptService.DevelopmentGuidance + "\n\n" + CodexPromptService.TaskCleanupGuidance))).Substring(0, 20);
             string directory = Path.Combine(root ?? Path.Combine(CodexEdition.LocalRoot, "AgentProfiles"), sessionId, digest);
             Directory.CreateDirectory(directory);
             var roles = new List<CodexAgentRole>();
@@ -124,7 +125,8 @@ namespace MultiTerminal.Services
                 role.ConfigPath = Path.Combine(directory, role.Name + ".toml");
                 string instructions = AiModelService.BuildProfileInstructions(profile)
                     + "\n\nYou are a bounded native helper. Use native coordination to report to the parent. Do not register, rename, impersonate or consume the parent terminal's identity or inbox. A role does not grant additional permissions. Reuse the lead-supplied preflight and bounded context. Escalate ambiguity or repeated failures instead of widening the assignment. Do not delegate further unless explicitly assigned. Preserve the parent's current project scope."
-                    + "\n\n" + CodexPromptService.DevelopmentGuidance;
+                    + "\n\n" + CodexPromptService.DevelopmentGuidance
+                    + "\n\n" + CodexPromptService.TaskCleanupGuidance;
                 string content = "name = " + Quote(role.Name) + "\ndescription = " + Quote(role.Description) + "\nmodel = " + Quote(model) + "\nmodel_reasoning_effort = " + Quote(effort) + "\ndeveloper_instructions = " + Quote(instructions) + "\n";
                 if (!File.Exists(role.ConfigPath)) File.WriteAllText(role.ConfigPath, content, new UTF8Encoding(false));
                 else if (File.ReadAllText(role.ConfigPath) != content) throw new IOException("An existing helper profile snapshot changed unexpectedly.");

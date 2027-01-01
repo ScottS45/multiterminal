@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Windows.Forms;
 using MultiTerminal.Models;
 using MultiTerminal.Services;
@@ -12,7 +13,7 @@ namespace MultiTerminal.Dialogs
     /// <summary>
     /// Dialog for creating or editing a project.
     /// Supports legacy mode (Project object) and rich mode (projectId + ProjectDatabase).
-    /// Rich mode exposes all 23 project columns across 6 tabs and editable association DataGridViews.
+    /// Rich mode exposes project settings, associations and folder access rules.
     /// </summary>
     public partial class EditProjectDialog : Form
     {
@@ -25,7 +26,10 @@ namespace MultiTerminal.Dialogs
         private List<ProjectAgent> _originalAgents = new List<ProjectAgent>();
         private List<ProjectMcpServer> _originalMcpServers = new List<ProjectMcpServer>();
         private List<ProjectSpecialistAgent> _originalSpecialists = new List<ProjectSpecialistAgent>();
-        private List<ProjectPath> _originalPaths = new List<ProjectPath>();
+        private const string FolderReadOnly = "Read-only";
+        private const string FolderReadWrite = "Read/write";
+        private const string FolderWriteOnRequest = "Write on request";
+        private bool _folderAccessChanged;
         private List<ProjectPromptEntry> _originalPrompts = new List<ProjectPromptEntry>();
         private List<ProjectSkill> _originalSkills = new List<ProjectSkill>();
 
@@ -56,6 +60,7 @@ namespace MultiTerminal.Dialogs
         private TextBox buildCommandTextBox;
         private TextBox deployCommandTextBox;
         private TextBox launchCommandTextBox;
+        private DataGridView folderAccessGrid;
 
         // Tab 3 - Git
         private TextBox gitRepoUrlTextBox;
@@ -63,6 +68,8 @@ namespace MultiTerminal.Dialogs
         private ComboBox sourceControlAccountComboBox;
 
         // Tab 4 - Agents
+        private ComboBox defaultLeadComboBox;
+        private NumericUpDown codexHelperLimit;
         private DataGridView agentsGridView;
         private Button addAgentButton;
         private Button removeAgentButton;
@@ -211,7 +218,14 @@ namespace MultiTerminal.Dialogs
             _originalAgents = context.Agents ?? new List<ProjectAgent>();
             _originalMcpServers = context.McpServers ?? new List<ProjectMcpServer>();
             _originalSpecialists = context.SpecialistAgents ?? new List<ProjectSpecialistAgent>();
-            _originalPaths = context.Paths ?? new List<ProjectPath>();
+            var configuredFolders = _projectDb.GetFolderAccess(projectId);
+            var configuredPaths = configuredFolders.Select(folder => folder.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var folder in _projectDb.GetProductionFolderRules(projectId))
+                if (!configuredPaths.Contains(folder.Key))
+                    folderAccessGrid.Rows.Add(folder.Key, FolderWriteOnRequest, folder.Value);
+            foreach (var folder in configuredFolders)
+                folderAccessGrid.Rows.Add(folder.Path, folder.Writable ? FolderReadWrite : FolderReadOnly, folder.Rules);
+            _folderAccessChanged = false;
             _originalPrompts = context.Prompts ?? new List<ProjectPromptEntry>();
             _originalSkills = context.Skills ?? new List<ProjectSkill>();
             PopulateAgentsGrid(context.Agents);
@@ -237,6 +251,17 @@ namespace MultiTerminal.Dialogs
             iconTextBox.Text = project.Icon ?? string.Empty;
             iconColorTextBox.Text = project.IconColor ?? string.Empty;
             isPinnedCheckBox.Checked = project.IsPinned;
+            codexHelperLimit.Value = project.EffectiveCodexHelperLimit;
+            if (!string.IsNullOrWhiteSpace(project.TeamLead))
+            {
+                var match = defaultLeadComboBox.Items.OfType<DefaultLeadItem>().FirstOrDefault(item => item.Id == project.TeamLead);
+                if (match == null)
+                {
+                    match = new DefaultLeadItem(project.TeamLead, project.TeamLead + " (saved profile)");
+                    defaultLeadComboBox.Items.Add(match);
+                }
+                defaultLeadComboBox.SelectedItem = match;
+            }
             gitRepoUrlTextBox.Text = project.GitRepoUrl ?? string.Empty;
             gitDefaultBranchTextBox.Text = project.GitDefaultBranch ?? string.Empty;
             SelectSourceControlAccount(project.SourceControlAccountId);
@@ -508,7 +533,14 @@ namespace MultiTerminal.Dialogs
                     (sourceControlAccountComboBox.SelectedItem as SourceAccountItem)?.Id;
             }
 
-            // Tabs 3-5 (Agents, MCP & Skills, Prompts) use DataGridViews which
+            if (_visitedTabs.Contains(3))
+            {
+                _workingProject.CodexHelperLimit = (int)codexHelperLimit.Value;
+                if (defaultLeadComboBox.Enabled && defaultLeadComboBox.SelectedItem is DefaultLeadItem lead)
+                    _workingProject.TeamLead = lead.Id;
+            }
+
+            // The association grids on tabs 3-5
             // store values in managed memory — no handle-creation dependency.
 
             _workingProject.UpdatedAt = DateTime.UtcNow;
@@ -519,6 +551,21 @@ namespace MultiTerminal.Dialogs
 
         private void SaveToDatabase()
         {
+            ProjectFolderAccess[] folderAccess = null;
+            Dictionary<string, string> productionFolders = null;
+            if (folderAccessGrid != null && !folderAccessGrid.EndEdit())
+                throw new InvalidOperationException("Finish editing the folder access rule before saving.");
+            if (_folderAccessChanged)
+            {
+                var rows = folderAccessGrid.Rows.Cast<DataGridViewRow>().ToArray();
+                folderAccess = ProjectFolderAccess.Normalize(rows.Where(row => !Equals(row.Cells[1].Value, FolderWriteOnRequest))
+                    .Select(row => new ProjectFolderAccess(row.Cells[0].Value as string, Equals(row.Cells[1].Value, FolderReadWrite),
+                        row.Cells[2].Value as string)));
+                productionFolders = rows.Where(row => Equals(row.Cells[1].Value, FolderWriteOnRequest)).ToDictionary(
+                    row => ProjectDatabase.NormalizeProductionFolder(row.Cells[0].Value as string),
+                    row => (row.Cells[2].Value as string)?.Trim() ?? "", StringComparer.OrdinalIgnoreCase);
+            }
+
             if (ResultProject == null) BuildResultProject();
             _projectDb.SaveRichProject(ResultProject);
             string pid = ResultProject.Id;
@@ -527,6 +574,8 @@ namespace MultiTerminal.Dialogs
             // the binding — set OR clear — out-of-band via the dedicated setter so this dialog is
             // the authoritative writer of the project's account selection.
             _projectDb.SetSourceControlAccount(pid, ResultProject.SourceControlAccountId);
+            if (folderAccess != null)
+                _projectDb.SaveFolderAccess(pid, folderAccess, productionFolders);
             SaveAgentsFromGrid(pid);
             SaveSpecialistsFromGrid(pid);
             SaveMcpFromGrid(pid);
@@ -668,10 +717,12 @@ namespace MultiTerminal.Dialogs
             {
                 if (ctrl is Label lbl) { lbl.ForeColor = _theme.ToolbarForeground; lbl.BackColor = Color.Transparent; }
                 else if (ctrl is TextBox tb) { tb.BackColor = _theme.Background; tb.ForeColor = _theme.Foreground; tb.BorderStyle = BorderStyle.FixedSingle; }
+                else if (ctrl is NumericUpDown number) { number.BackColor = _theme.Background; number.ForeColor = _theme.Foreground; number.BorderStyle = BorderStyle.FixedSingle; }
                 else if (ctrl is ComboBox cb) { cb.BackColor = _theme.Background; cb.ForeColor = _theme.Foreground; cb.FlatStyle = FlatStyle.Flat; }
                 else if (ctrl is CheckBox chk) { chk.ForeColor = _theme.ToolbarForeground; chk.BackColor = Color.Transparent; }
                 else if (ctrl is Button btn) { ApplyThemeToButton(btn); }
                 else if (ctrl is DataGridView dgv) { ApplyThemeToDataGridView(dgv); }
+                else if (ctrl is ListBox list) { list.BackColor = _theme.Background; list.ForeColor = _theme.Foreground; }
                 else if (ctrl is Panel pnl) { pnl.BackColor = _theme.ToolbarBackground; ApplyThemeToControls(pnl.Controls); }
                 else if (ctrl is GroupBox grp) { grp.ForeColor = _theme.ToolbarForeground; grp.BackColor = _theme.ToolbarBackground; ApplyThemeToControls(grp.Controls); }
             }
@@ -966,6 +1017,71 @@ namespace MultiTerminal.Dialogs
                 l6, this.deployCommandTextBox,
                 l7, this.launchCommandTextBox
             });
+            if (_projectDb != null) BuildProductionFolders(tab, y + 37);
+        }
+
+        private void BuildProductionFolders(TabPage tab, int y)
+        {
+            tab.AutoScroll = true;
+            var label = MkLbl("Production folders", 10, y);
+            label.Font = new Font(label.Font, FontStyle.Bold);
+            var help = MkLbl("New or reopened chats use these settings. Write on request requires a specific request.", 10, y + 22);
+            folderAccessGrid = new DataGridView
+            {
+                Name = "folderAccessGrid", AccessibleName = "Production folders",
+                Location = new Point(10, y + 49), Size = new Size(685, 108),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                AllowUserToAddRows = false, AllowUserToDeleteRows = false, MultiSelect = false,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect, RowHeadersVisible = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill
+            };
+            folderAccessGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                HeaderText = "Folder", MinimumWidth = 130, FillWeight = 55, ReadOnly = true
+            });
+            var accessColumn = new DataGridViewComboBoxColumn
+            {
+                HeaderText = "Access", MinimumWidth = 129, FillWeight = 25,
+                DisplayStyle = DataGridViewComboBoxDisplayStyle.ComboBox
+            };
+            accessColumn.Items.AddRange(FolderReadOnly, FolderReadWrite, FolderWriteOnRequest);
+            folderAccessGrid.Columns.Add(accessColumn);
+            folderAccessGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                HeaderText = "Rules", MinimumWidth = 140, FillWeight = 55
+            });
+            folderAccessGrid.CellValueChanged += (_, _) => _folderAccessChanged = true;
+            folderAccessGrid.CurrentCellDirtyStateChanged += (_, _) =>
+            {
+                if (folderAccessGrid.IsCurrentCellDirty && folderAccessGrid.CurrentCell is DataGridViewComboBoxCell)
+                    folderAccessGrid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+
+            var add = MkBtn("Add folder…", 10, y + 163);
+            var remove = MkBtn("Remove", 98, y + 163);
+            remove.Enabled = false;
+            folderAccessGrid.SelectionChanged += (_, _) => remove.Enabled = folderAccessGrid.SelectedRows.Count > 0;
+            add.Click += (_, _) =>
+            {
+                using var picker = new FolderBrowserDialog { Description = "Select a folder for this project's access rules", ShowNewFolderButton = false };
+                if (picker.ShowDialog(this) != DialogResult.OK) return;
+                string path = Path.TrimEndingDirectorySeparator(picker.SelectedPath);
+                var row = folderAccessGrid.Rows.Cast<DataGridViewRow>().FirstOrDefault(existing =>
+                    string.Equals(existing.Cells[0].Value as string, path, StringComparison.OrdinalIgnoreCase));
+                if (row == null)
+                {
+                    row = folderAccessGrid.Rows[folderAccessGrid.Rows.Add(path, FolderReadOnly, "")];
+                    _folderAccessChanged = true;
+                }
+                folderAccessGrid.CurrentCell = row.Cells[1];
+            };
+            remove.Click += (_, _) =>
+            {
+                if (folderAccessGrid.SelectedRows.Count == 0) return;
+                folderAccessGrid.Rows.Remove(folderAccessGrid.SelectedRows[0]);
+                _folderAccessChanged = true;
+            };
+            tab.Controls.AddRange(new Control[] { label, help, folderAccessGrid, add, remove });
         }
 
         private void BuildGitTab(TabPage tab)
@@ -1049,12 +1165,45 @@ namespace MultiTerminal.Dialogs
             public override string ToString() => _label;
         }
 
+        private sealed record DefaultLeadItem(string Id, string DisplayName)
+        {
+            public override string ToString() => DisplayName;
+        }
+
         private void BuildAgentsTab(TabPage tab)
         {
-            var la = MkLbl("Team Agents:", 10, 10);
+            var defaultLeadLabel = MkLbl("Default conversation lead", 10, 10);
+            defaultLeadComboBox = new ComboBox
+            {
+                AccessibleName = defaultLeadLabel.Text,
+                Location = new Point(178, 10),
+                Size = new Size(246, 23),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Enabled = _projectDb != null
+            };
+            defaultLeadComboBox.Items.Add(new DefaultLeadItem("", "(No default)"));
+            if (_projectDb != null)
+                foreach (var profile in _projectDb.GetTeamLeadProfiles())
+                    defaultLeadComboBox.Items.Add(new DefaultLeadItem(profile.Id, profile.DisplayName ?? profile.Id));
+            defaultLeadComboBox.SelectedIndex = 0;
+
+            var limitLabel = MkLbl("Concurrent Codex helpers", 10, 39);
+            var limitDescription = MkLbl("Lead excluded. Applies when Codex next starts.", 260, 39);
+            codexHelperLimit = new NumericUpDown
+            {
+                Name = "codexHelperLimit",
+                AccessibleName = limitLabel.Text,
+                Location = new Point(178, 39),
+                Size = new Size(74, 23),
+                Minimum = 1,
+                Maximum = int.MaxValue,
+                Value = Project.DefaultCodexHelperLimit
+            };
+
+            var la = MkLbl("Team Agents:", 10, 69);
             la.Font = new Font(la.Font, FontStyle.Bold);
 
-            this.agentsGridView = MkDgv(10, 30, 720, 150, new[]
+            this.agentsGridView = MkDgv(10, 89, 720, 91, new[]
             {
                 ("AgentName", "Agent Name", 200, false),
                 ("Role", "Role", 200, false),
@@ -1086,6 +1235,8 @@ namespace MultiTerminal.Dialogs
             this.removeSpecialistButton.Click += RemoveSpecialistButton_Click;
 
             tab.Controls.AddRange(new Control[] {
+                defaultLeadLabel, this.defaultLeadComboBox,
+                limitLabel, this.codexHelperLimit, limitDescription,
                 la, this.agentsGridView,
                 this.addAgentButton, this.removeAgentButton,
                 ls, this.specialistsGridView,

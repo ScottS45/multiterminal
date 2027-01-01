@@ -44,6 +44,32 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public void ManagedAssignmentUpdatesRequireCurrentOwnerAndProject()
+        {
+            using var broker = new MessageBroker();
+            const string project = "fixture-project";
+            var id = broker.CreateTask("t", "d", "tester", projectId: project).TaskId;
+            Assert.True(broker.ClaimTask(id, "worker", expectedProjectId: project).Success);
+            Assert.True(broker.UpdateTaskChecklist(id, """[{"item":"Verify the outcome","status":"pending"}]""").Success);
+            Assert.True(broker.UpdateTaskSummaryFields(id, "Verified", "Test passed", "worker", project).Success);
+            Assert.True(broker.UpdateTaskPlan(id, "Read requirements", "worker", project).Success);
+            Assert.True(broker.UpdateTaskContinuation(id, "Resume from the tests", "worker", project).Success);
+            Assert.True(broker.TransitionChecklistItem(id, 0, "coding", "", "worker", project).Success);
+            var revision = broker.GetTask(id).UpdatedAt;
+
+            Assert.False(broker.UpdateTaskSummaryFields(id, "Wrong project", null, "worker", "foreign").Success);
+            Assert.False(broker.UpdateTaskPlan(id, "Wrong owner", "other", project).Success);
+            Assert.False(broker.UpdateTaskContinuation(id, "Wrong owner", "other", project).Success);
+            Assert.False(broker.TransitionChecklistItem(id, 0, "testing", "", "other", project).Success);
+            var unchanged = broker.GetTask(id);
+            Assert.Equal("Verified", unchanged.ImplementationSummary);
+            Assert.Equal("Read requirements", unchanged.Plan);
+            Assert.Equal("Resume from the tests", unchanged.ContinuationNotes);
+            Assert.Equal("coding", Assert.Single(unchanged.GetChecklist()).Status);
+            Assert.Equal(revision, unchanged.UpdatedAt);
+        }
+
+        [Fact]
         public void UpdateTaskStatus_PersistFails_ReturnsFalse_CacheUnchanged_Coherent()
         {
             using var broker = new MessageBroker();

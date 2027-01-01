@@ -25,6 +25,12 @@ namespace MultiTerminal.Services
         // with whichever dict was last mutated.
         public static SettingsService Default { get; } = new SettingsService();
 
+        public bool GetAutoAllowAntigravityApprovals() =>
+            string.Equals(Get("AutoAllowAntigravityApprovals"), "true", StringComparison.OrdinalIgnoreCase);
+
+        public void SetAutoAllowAntigravityApprovals(bool enabled) =>
+            Set("AutoAllowAntigravityApprovals", enabled ? "true" : "false");
+
         public SettingsService()
         {
             string folder = Path.Combine(global::MultiTerminal.Services.CodexEdition.RoamingRoot, "MultiTerminal");

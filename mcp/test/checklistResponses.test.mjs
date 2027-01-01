@@ -10,7 +10,7 @@ function handler(name) {
   const end = source.indexOf('\n      }\n', start);
   assert(start >= 0 && end > start);
   const body = source.slice(start, end).replace(/^      case "[^"]+": \{/, '').replace(/\}\s*$/, '');
-  return new AsyncFunction('args', 'apiCall', 'seg', body);
+  return new AsyncFunction('args', 'apiCall', 'seg', 'taskUpdateActor', body);
 }
 
 test('checklist changes do not require a pipeline or make extra reads', async () => {
@@ -24,7 +24,7 @@ test('checklist changes do not require a pipeline or make extra reads', async ()
     const result = await handler(name)(args, async (...call) => {
       calls.push(call);
       return {itemName: 'verify', previousStatus: 'coding', newStatus: 'testing'};
-    }, encodeURIComponent);
+    }, encodeURIComponent, toolArgs => ({ updatedBy: toolArgs.updatedBy }));
     assert.equal(calls.length, 1, name);
     if (name === 'append_checklist_items') {
       const item = JSON.parse(calls[0][2].itemsJson)[0];

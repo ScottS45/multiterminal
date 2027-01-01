@@ -134,6 +134,24 @@ namespace MultiTerminal.Services
 
         #region Project CRUD
 
+        internal Project FindRegisteredProjectByPath(string projectPath)
+        {
+            if (string.IsNullOrWhiteSpace(projectPath)) return null;
+            string Normalize(string path) => path?.Replace('/', '\\').TrimEnd('\\');
+            string target = Normalize(projectPath);
+            return _projectDb.GetAllRichProjects().FirstOrDefault(project =>
+                string.Equals(Normalize(project.Path), target, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Normalize(project.SourcePath), target, StringComparison.OrdinalIgnoreCase));
+        }
+
+        internal string UpdateReleaseMetadata(string projectId, Func<string, string> nextVersion, Func<string, string> formatEntry)
+        {
+            var version = _projectDb.UpdateReleaseMetadata(projectId, nextVersion, formatEntry);
+            var project = _projectDb.GetRichProject(projectId);
+            if (project != null) ProjectUpdated?.Invoke(this, new ProjectEventArgs(project));
+            return version;
+        }
+
         /// <summary>
         /// Loads a full project from its .claude/project.json file.
         /// Returns null if file doesn't exist or is invalid.

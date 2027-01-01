@@ -1,12 +1,67 @@
-# MultiTerminal Codex Edition
+# MultiTerminal AI Workspace Edition
 
-A Windows desktop workspace for running Codex conversations, coordinating helpers, and managing project work. This fork adapts [John Hickey's MultiTerminal](https://github.com/ClarionLive/multiterminal). The original MIT license, copyright, and third-party notices are retained.
+**A multi-AI workspace for Windows, with OpenAI Codex, ChatGPT, Claude Code, Gemini and Claude through Google Antigravity, and local Qwen.** Follow conversations, assign tasks, and review helper results from one window.
 
-**Release status.** This README documents the maintained Codex Edition and its integration of selected changes through upstream [MultiTerminal v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1) (November 27, 2026, commit `70549b8`). The Codex Edition source is available on this fork’s main branch. See [Building from source](BUILDING.md) for prerequisites and commands.
+MultiTerminal AI Workspace Edition is a fork of [John Hickey’s MultiTerminal](https://github.com/ClarionLive/multiterminal). It builds on his original Windows multi-terminal workspace and incorporates selected changes through [upstream v3.0.1](https://github.com/ClarionLive/multiterminal/releases/tag/v3.0.1).
 
-For individual changes by subsystem, see the [detailed Codex Edition changelog](CODEX-CHANGELOG.md).
+See the [changelog](CODEX-CHANGELOG.md) and its [illustrated HTML source](CODEX-CHANGELOG-PREVIEW.html) for release notes and earlier changes.
 
-## What changed in this edition
+![Conversation and Agent Workspace with sample data](docs/images/ai-workspace-conversation.png)
+
+## AI providers and local models
+
+| Runtime | What you can do |
+| --- | --- |
+| **OpenAI Codex** | Run docked conversations, reopen saved threads, answer questions and approvals, and assign work to named native or managed Codex helpers. |
+| **Anthropic Claude Code** | Open a native Claude Code conversation from the workspace and select compatible profiles and model settings. |
+| **ChatGPT** | Open a conversation from a Task Board card for code review, ideas, and summaries. The pane keeps its own history on the same card. |
+| **Google Antigravity** | Run supported Gemini and Claude models in their own conversations. A configured Codex lead can delegate to an Antigravity specialist, and an eligible Antigravity lead can send a task to a configured Codex specialist. |
+| **Local AI** | Run a configured Qwen profile for tasks such as evidence gathering and advisory review. Local inference requires the companion backend and suitable hardware. |
+
+## A task from assignment to review
+
+1. Create a Task Board card with the requirements and checks. Assign it to a Codex lead and open it in the intended conversation.
+2. Give a separate review card to an eligible Gemini specialist through Antigravity. If Local AI is configured, ask Qwen to compare the evidence. Follow the workers' output and approval requests in Agent Workspace.
+3. Read the saved results and verify them against the original requirements. A helper can finish its response while the card still needs review. Record the evidence on the card before marking it Done.
+
+## Project memory and learning from reviewed work
+
+When you reopen a conversation, its Task Board checklist, continuation notes, and linked evidence show what's done and what still needs verification.
+
+**Memory and skills** is built into the conversation UI. With the companion local services configured, it can inspect project-scoped checkpoints and guidance and show what was available, what reached the selected turn, and what evidence exists that the agent applied it.
+
+The optional **local learning workflow** can capture corrections and eligible completed work as draft observations for review. Reviewed guidance can be reused on relevant tasks in the same project. Learning works by improving the project guidance and reference material available to agents. The companion services require separate setup. See [project intelligence](docs/project-intelligence.md).
+
+## Changes since the December 3 public release
+
+The [December changelog](CODEX-CHANGELOG.md) covers individual changes. The notes below describe the work added after the December 3 public source snapshot.
+
+### Providers and Agent Workspace
+
+- Run regular Gemini and Claude conversations through a configured Antigravity CLI. Reopen supported provider sessions, choose from its model and reasoning options, and steer an active turn where the provider supports it.
+- Delegate a card from Codex to a Gemini or Claude specialist through Antigravity. An eligible Antigravity lead can also delegate a card to Codex. Configured local Qwen reviewers can return advisory results through the same workspace.
+- Follow worker output, approvals, questions, and results in Agent Workspace. Each worker has its own conversation. Reopen the lead conversation to review the saved work and its linked card.
+- See Antigravity account allowances and, where Claude Code reports them, model-level input, output, and cache counters. Shared allowance windows can include other work.
+
+### Task Board and child assignments
+
+![Task Board with sample assignments](docs/images/ai-workspace-task-board.png)
+
+- Drag a same-project To Do card onto an eligible conversation. Discuss an inactive card without claiming it. Pause a task with its current owner and continuation, then resume from the same card.
+- Dispatch independent child tasks while the lead keeps its active card. The managed route saves the parent, worker, and child card and can return the existing dispatch on retry.
+- Task detail carries the original requirements, checklist, revision, and evidence. MCP checks these records when closing a task. The helper view distinguishes a response ready for review from verified task completion.
+
+### Conversation, permissions, and desktop tools
+
+- Answer native Codex questions inline and return to pending questions without losing the draft. Use Windows dictation in the composer and check the elapsed time beside Send.
+- A raised tab with a top line identifies the selected conversation. A leading dot marks work in progress, and an outline shows the target when you drag a card. The green background completion line and saved tab colors were available in December 3.
+- Set Read-only or Read/write for individual project folders. The provider and project configuration determine which file, command, and reference tools are available.
+- Open the optional ChatGPT pane from a task card to review code, work through an idea, or summarize findings. The pane and lead conversation keep separate histories linked to the same task.
+- See live output and errors when you explicitly update the Codex CLI. The update window keeps the output and verified version available after the command ends.
+
+## December 3 public edition
+
+The original public README described the following workspace features, recovery behavior, and build changes. They remain the starting point for the updates above.
 
 ### Codex workspace
 
@@ -41,6 +96,14 @@ For individual changes by subsystem, see the [detailed Codex Edition changelog](
 - Added loopback-only project open, status, activation, and owner-confirmed messaging for an idle Codex conversation. Status reads and pane opening start no model turn.
 - Added deployment checks for the MCP tool inventory and definitions to catch accidental tool removals or adapter drift.
 
+## Build and get started
+
+On Windows x64, install the .NET 10 SDK and Microsoft Edge WebView2 Runtime. Install Node.js for the MCP adapter if you use it. Install and sign in to the AI client for your chosen provider, or configure a supported local inference backend for Local AI. Start with [Building from source](BUILDING.md), then see [portable startup and recovery](docs/portable-startup.md) and the optional [starter profiles](team-profiles/public/README.md).
+
+### Provider setup and verification
+
+Codex, Claude Code, and Antigravity use their respective configured clients and accounts. The available models and reasoning settings depend on each runtime. Local Qwen, project intelligence, and memory or learning integrations need their companion services. The maintained build has local Windows, REST, and MCP test evidence. Clean-checkout installation and optional runtime checks are part of public release qualification.
+
 ## Upstream v3.0.1 integration
 
 | Upstream area | Codex Edition status |
@@ -54,8 +117,8 @@ For individual changes by subsystem, see the [detailed Codex Edition changelog](
 | Move Project, multiple GitHub repositories, and GitHub check failure display | Move Project and multi-repository watch were deferred. The upstream GitHub failure display has not been verified in the Codex edition. |
 | Claude launch flags and profiles, `mtclaude`, Remote Control, and plugin self-update and installer staging | These upstream Claude workflows were not incorporated as v3.0.1 features. The Codex edition uses its own provider launch, account settings, and deployment workflow. |
 
-The maintained Codex edition was built and tested locally, including Windows UI, REST, and MCP checks with isolated state. Those checks do not establish a fresh installation from this public checkout. For the original application and its installation instructions, see the [upstream documentation](https://clarionlive.github.io/multiterminal/html/index.html).
+The upstream comparison below describes the selected v3.0.1 integration. For the original application and its installation instructions, see the [upstream documentation](https://clarionlive.github.io/multiterminal/html/index.html).
 
-## License
+## License and attribution
 
-MIT. Copyright (c) 2025 John Hickey. See [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+MultiTerminal is MIT-licensed. Copyright © 2025 John Hickey. See [LICENSE](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).

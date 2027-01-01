@@ -6,7 +6,8 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { readFileSync } from "fs";
+import { readFileSync, realpathSync } from "fs";
+import { execFile } from "node:child_process";
 import { fileURLToPath } from "url";
 import path from "path";
 
@@ -17,6 +18,83 @@ const API_BASE = "http://localhost:5050";
 // sub-second; 15s is a generous ceiling that still guarantees a tool call can't
 // hang forever if the app is wedged or unreachable.
 const API_TIMEOUT_MS = 15000;
+const PUBLIC_WEBSITE_PROJECT = process.env.MULTITERMINAL_PUBLIC_WEBSITE_PROJECT || "";
+const PUBLIC_WEBSITE_ORIGIN = process.env.MULTITERMINAL_PUBLIC_WEBSITE_ORIGIN || "";
+
+const WORKSPACE_SERVICES = process.env.MULTITERMINAL_AI_TOOLS_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "companion-tools");
+
+// The local renderer uses a fresh browser context and the public crawler's scoped transport.
+async function inspectProjectPublicDom(pagePath, selectors) {
+  if (!Array.isArray(selectors) || selectors.length < 1 || selectors.length > 8 ||
+      selectors.some(selector => typeof selector !== "string" || !selector.trim() || selector.length > 240)) {
+    throw new Error("Supply between 1 and 8 nonempty CSS selectors, up to 240 characters per selector.");
+  }
+  const python = path.join(WORKSPACE_SERVICES, "services", "local-research", "crawler-runtime", "Scripts", "python.exe");
+  const bridge = path.join(WORKSPACE_SERVICES, "integrations", "multiterminal_public_dom.py");
+  return new Promise((resolve, reject) => {
+    const child = execFile(python, ["-E", "-s", "-B", "-X", "utf8", bridge], {
+      windowsHide: true, timeout: 28000, encoding: "utf8", maxBuffer: 256 * 1024
+    }, (error, stdout) => {
+      let result;
+      try { result = JSON.parse(stdout); }
+      catch {
+        const reason = error?.killed ? "Public page inspection timed out."
+          : error ? "The local public page renderer is unavailable."
+          : "The local public page renderer returned an invalid result.";
+        reject(new Error(reason));
+        return;
+      }
+      if (!error && result.ok === true && result.evidence) resolve(result.evidence);
+      else reject(new Error(result.error || "The renderer could not inspect the requested public page."));
+    });
+    child.stdin.on("error", () => { /* Process launch or exit is reported by the callback. */ });
+    child.stdin.end(JSON.stringify({ path: pagePath, selectors }));
+  });
+}
+
+// Site review needs public source without running arbitrary scripts or sending data to the site.
+async function readProjectPublicPage(pagePath, selectors) {
+  if (!PUBLIC_WEBSITE_PROJECT || !PUBLIC_WEBSITE_ORIGIN.startsWith("https://") || process.env.MULTITERMINAL_PROJECT_ID !== PUBLIC_WEBSITE_PROJECT)
+    throw new Error("This project has no configured public website.");
+  if (typeof pagePath !== "string" || pagePath.length > 240 ||
+      !/^\/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*\/?)?$/.test(pagePath))
+    throw new Error("Use a site-relative public path such as / or /services.html.");
+  if (selectors !== undefined) return inspectProjectPublicDom(pagePath, selectors);
+  const url = new URL(pagePath, PUBLIC_WEBSITE_ORIGIN);
+  const response = await fetch(url, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(12000)
+  });
+  const type = response.headers.get("content-type") || "";
+  if (!response.ok || !/^(?:text\/|application\/(?:xml|xhtml\+xml|javascript)(?:;|$))/i.test(type)) {
+    await response.body?.cancel();
+    throw new Error("The public path did not return a supported text response.");
+  }
+  const limit = 64 * 1024;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = limit;
+  let text = "";
+  let truncated = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value.subarray(0, remaining), { stream: true });
+      if (value.length > remaining) {
+        truncated = true;
+        await reader.cancel();
+        break;
+      }
+      remaining -= value.length;
+    }
+    text += decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+  return { url: url.href, status: response.status, contentType: type, truncated, text };
+}
 
 // Recognize a "connection refused" failure across Node/undici's shapes. When MT
 // isn't listening on :5050, global fetch rejects with a TypeError ("fetch
@@ -78,11 +156,20 @@ function seg(value) {
   return encodeURIComponent(s);
 }
 
-async function apiCall(endpoint, method = "GET", body = null, timeoutMs = API_TIMEOUT_MS) {
+function taskUpdateActor(args) {
+  if (process.env.MULTITERMINAL_MANAGED_ANTIGRAVITY !== "1") return { updatedBy: args.updatedBy };
+  const { MULTITERMINAL_NAME: updatedBy, MULTITERMINAL_PROJECT_ID: managedProjectId } = process.env;
+  if (!updatedBy || !managedProjectId || (args.updatedBy != null && args.updatedBy !== updatedBy)) {
+    throw new Error("Use the managed conversation's registered identity and project to update the assignment.");
+  }
+  return { updatedBy, managedProjectId };
+}
+
+async function apiCall(endpoint, method = "GET", body = null, timeoutMs = API_TIMEOUT_MS, headers = {}) {
   const url = `${API_BASE}${endpoint}`;
   const options = {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
   };
 
   if (body) {
@@ -136,6 +223,16 @@ async function apiCall(endpoint, method = "GET", body = null, timeoutMs = API_TI
     }
   }
   throw lastErr;
+}
+
+function managedDelegationIdentity() {
+  const { MULTITERMINAL_DOC_ID: parentConversationId, MULTITERMINAL_PROJECT_ID: projectId,
+    MULTITERMINAL_LAUNCH_NONCE: nonce } = process.env;
+  const endpoint = new URL(API_BASE);
+  if (!parentConversationId || !projectId || !nonce || !["localhost", "127.0.0.1"].includes(endpoint.hostname)) {
+    throw new Error("Managed delegation requires the conversation's own local MultiTerminal connection.");
+  }
+  return { parentConversationId, projectId, headers: { "X-MultiTerminal-Launch-Nonce": nonce } };
 }
 
 // Resolve the active project scope for this MCP server process.
@@ -202,6 +299,114 @@ function resolveProjectScope() {
 // SURFACING tools (list_tasks / get_my_pickable_tasks) must use resolveScopedProjectId below.
 async function resolveProjectId() {
   return (await resolveProjectScope()).id;
+}
+
+// The desktop passes its validated manifest snapshot to this process so that
+// approval and dispatch use the same policy for the life of the conversation.
+const MANAGED_SCOPED_TOOLS = (() => {
+  if (process.env.MULTITERMINAL_MANAGED_ANTIGRAVITY !== "1") return new Set();
+  const snapshot = process.env.MULTITERMINAL_MANAGED_TOOL_MANIFEST;
+  if (!snapshot) throw new Error("Managed MCP tool manifest snapshot is required.");
+  const manifest = JSON.parse(snapshot);
+  if (manifest?.version !== 1 || !Array.isArray(manifest.tools) || manifest.tools.length === 0 ||
+      manifest.tools.some(name => typeof name !== "string" || !/^[a-z][a-z0-9_]*$/.test(name)) ||
+      new Set(manifest.tools).size !== manifest.tools.length) throw new Error("Invalid managed MCP tool manifest.");
+  return new Set(manifest.tools);
+})();
+const MANAGED_TASK_TOOLS = new Set([
+  "get_task_detail", "get_task_files", "get_task_reports", "get_task_sessions", "update_task_status",
+  "update_task_checklist", "update_task_continuation", "update_task_plan", "update_task_summary",
+  "get_checklist_item_images", "search_session_history", "link_task_file", "unlink_task_file", "save_task_report"
+]);
+const MANAGED_TASK_WRITES = new Set([
+  "update_task_status", "update_task_checklist", "update_task_continuation", "update_task_plan", "update_task_summary",
+  "link_task_file", "unlink_task_file", "save_task_report"
+]);
+
+// Validate before dispatch; the task service also enforces owner and project
+// inside its mutation for the supported task writes, including reassignment races.
+async function authorizeManagedScopedTool(name, args) {
+  if (process.env.MULTITERMINAL_MANAGED_ANTIGRAVITY !== "1" ||
+      (!MANAGED_SCOPED_TOOLS.has(name) && name !== "search_code" && name !== "search_files")) return;
+  const projectId = process.env.MULTITERMINAL_PROJECT_ID;
+  const actor = process.env.MULTITERMINAL_NAME;
+  if (!projectId || !actor) throw new Error("Managed tools require a registered project and agent identity.");
+  if (args.projectId != null && String(args.projectId).toLowerCase() !== projectId.toLowerCase())
+    throw new Error("Managed tools cannot access another project.");
+  if (name === "claim_task") {
+    if (args.assignee != null && String(args.assignee).toLowerCase() !== actor.toLowerCase())
+      throw new Error("A managed agent can only claim tasks for itself.");
+    if (args.reassign === true) throw new Error("A managed agent cannot take over another owner's assignment.");
+    args.assignee = actor;
+    args.projectId = projectId;
+  }
+  if (["get_my_active_task", "get_my_pickable_tasks", "get_active_worktree"].includes(name)) {
+    if (args.agentName != null && String(args.agentName).toLowerCase() !== actor.toLowerCase())
+      throw new Error("Managed task lookups require the registered agent identity.");
+    args.agentName = actor;
+    args.projectId = projectId;
+  }
+  if (["create_task", "create_quick_task", "query_knowledge", "add_knowledge"].includes(name)) args.projectId = projectId;
+  if (["create_task", "create_quick_task"].includes(name)) {
+    if (args.createdBy != null && String(args.createdBy).toLowerCase() !== actor.toLowerCase())
+      throw new Error("Task creation requires the managed agent identity.");
+    args.createdBy = actor;
+  }
+  if (name === "link_task_file") {
+    if (args.addedBy != null && String(args.addedBy).toLowerCase() !== actor.toLowerCase())
+      throw new Error("File attribution requires the managed agent identity.");
+    args.addedBy = actor;
+  }
+  if (MANAGED_TASK_TOOLS.has(name)) {
+    if (typeof args.taskId !== "string" || !args.taskId.trim()) throw new Error("A project task is required.");
+    const task = await apiCall(`/api/tasks/${seg(args.taskId)}`);
+    if (!task || String(task.projectId || "").toLowerCase() !== projectId.toLowerCase())
+      throw new Error("Task is unavailable or belongs to another project.");
+    if (MANAGED_TASK_WRITES.has(name) && (!task.assignee || String(task.assignee).toLowerCase() !== actor.toLowerCase()))
+      throw new Error("Only the current task owner can update this assignment.");
+  }
+  if (["search_code", "search_files", "create_quick_task", "search_session_memory", "link_task_file", "unlink_task_file"].includes(name) ||
+      (name === "get_team_roster" && args.projectPath != null)) {
+    const projects = await apiCall("/api/projects");
+    const project = (projects?.projects || []).find(p => String(p.id).toLowerCase() === projectId.toLowerCase());
+    const roots = [project?.path, project?.sourcePath].filter(Boolean).flatMap(p => {
+      try { return [realpathSync(p)]; } catch { return []; }
+    });
+    if (!project?.path || !roots.length) throw new Error("Registered project path is unavailable.");
+    const validatePath = (value, exact = false, allowMissing = false) => {
+      if (typeof value !== "string" || !path.isAbsolute(value)) throw new Error("An absolute project path is required.");
+      let ancestor = path.resolve(value);
+      const remainder = [];
+      let canonical;
+      for (;;) {
+        try { canonical = realpathSync(ancestor); break; }
+        catch (error) {
+          if (!allowMissing || error.code !== "ENOENT") throw error;
+          const parent = path.dirname(ancestor);
+          if (parent === ancestor) throw error;
+          remainder.unshift(path.basename(ancestor));
+          ancestor = parent;
+        }
+      }
+      const target = path.resolve(canonical, ...remainder);
+      if (!roots.some(root => {
+        const relative = path.relative(root.toLowerCase(), target.toLowerCase());
+        return relative === "" || (!exact && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+      })) throw new Error("Path is outside the registered project.");
+    };
+    if (name === "search_code" || name === "search_files") validatePath(args.path);
+    if (name === "create_quick_task") {
+      if (!Array.isArray(args.filePaths) || !args.filePaths.length) throw new Error("A project file is required.");
+      args.filePaths.forEach(file => validatePath(file, false, true));
+    }
+    if (name === "link_task_file" || name === "unlink_task_file") validatePath(args.filePath, false, true);
+    if (name === "search_session_memory" || name === "get_team_roster") {
+      if (args.projectPath != null) validatePath(args.projectPath, true);
+      // Session search filters by the stored project path; roster accepts an ID.
+      if (name === "search_session_memory") args.projectPath = project.path;
+      else delete args.projectPath;
+    }
+  }
 }
 
 // Shared scope resolution for the project-first task-surfacing tools.
@@ -304,6 +509,21 @@ function formatTasks(tasks) {
   });
 
   return output.trim();
+}
+
+// Keep persisted requirements ahead of continuation notes and summaries.
+function formatTaskRequirements(task) {
+  let text = task.description ? `\nTask description and acceptance criteria:\n${task.description}\n` : "";
+  const stored = task.implementationChecklistJson;
+  if (!stored) return text;
+  try {
+    const items = JSON.parse(stored);
+    if (!Array.isArray(items)) throw new TypeError("Invalid implementation checklist");
+    if (items.length) text += `\nImplementation checklist:\n${JSON.stringify(items, null, 2)}\n`;
+  } catch {
+    text += "\nImplementation checklist could not be decoded. Verify it on the owning card before closing.\n";
+  }
+  return text;
 }
 
 const server = new Server(
@@ -478,7 +698,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "update_task_status",
-        description: "Update a task in your project. Completing or releasing requires the current assignee; pass the revision observed with your assignment to reject stale results.",
+        description: "Keep your claim across turns. Use paused for interruptions, temporary blockers or user pauses, then set_task_active or board activation to resume. Only release to todo for handoff or reassignment. Confirm all requested outcomes before done. Track later effectiveness separately unless required for acceptance. At closeout, record implementation, deployment and acceptance evidence, reconcile completed helpers and superseded work, and retain the verified disposition in existing scoped checkpoints and project knowledge.",
         inputSchema: {
           type: "object",
           properties: {
@@ -488,7 +708,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             status: {
               type: "string",
-              description: "New status: todo, in_progress, done, suggestion",
+              description: "New status: paused (keep owner), todo (release), in_progress, done, suggestion",
             },
             updatedBy: {
               type: "string",
@@ -496,7 +716,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             expectedUpdatedAt: {
               type: "string",
-              description: "Original assignment revision; required for done, todo, or suggestion",
+              description: "Original assignment revision; required for paused, done, todo, or suggestion",
+            },
+            requirementsVerified: {
+              type: "boolean",
+              description: "Required for Done. Confirm the original card description and applicable checklist were compared with the recorded outcome and verification.",
             },
           },
           required: ["taskId", "status", "updatedBy"],
@@ -575,6 +799,44 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {},
+        },
+      },
+      {
+        name: "delegate_task",
+        description: "Launch an available Task Board card in the lead's project. For suitable local read-only work, use auto-local with a title starting with a supported verb such as review, analyze, extract, classify, propose, verify, or compare. Implementation proposals are advisory. The local helper selects the model. Use a named local profile only for an explicit choice. Eligible named cross-provider profiles remain available. Repeating a request returns its existing delegation. Review local findings with get_delegation after the completion notice.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            taskId: { type: "string", description: "An available To Do card in this project, separate from the lead's own task" },
+            profileId: { type: "string", description: "The exact eligible specialist profile ID, or a local advisory profile" },
+            workload_class: { type: "string", enum: ["routine", "reasoning", "mechanical"], description: "Optional workload hint for automatic local routing" },
+          },
+          required: ["taskId", "profileId"],
+        },
+      },
+      {
+        name: "run_project_command",
+        description: "Run a CMD command or dotnet subcommand in a private offline copy of the managed conversation's workspace. Use relative paths. Return exit code and output. Changes to the copy are discarded.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            shell: { type: "string", enum: ["cmd", "dotnet"] },
+            script: { type: "string", minLength: 1, maxLength: 10000 }
+          },
+          required: ["shell", "script"],
+          additionalProperties: false
+        }
+      },
+      {
+        name: "get_delegation",
+        description: "Read the saved result and verification state of your managed delegation. Use the conversation ID from the completion notice. After handling the outcome, pass handled: true to return the helper's status to Ready while retaining its outcome and Task Board status. If no notice arrives, check once when a decision requires the result. Access is limited to the dispatching lead.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            conversationId: { type: "string", description: "The conversation ID returned by delegate_task" },
+            handled: { type: "boolean", description: "Mark the terminal result handled after reviewing it" },
+          },
+          required: ["conversationId"],
         },
       },
       {
@@ -698,14 +960,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             name: {
               type: "string",
-              description: "Your terminal name",
+              description: "Your terminal name. Omit in a managed conversation to use its assigned name.",
             },
             docId: {
               type: "string",
               description: "Unique document ID for this terminal (auto-detected from MULTITERMINAL_DOC_ID env var if omitted)",
             },
           },
-          required: ["name"],
         },
       },
       {
@@ -716,16 +977,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             terminalId: {
               type: "string",
-              description: "Your terminal ID",
+              description: "Your terminal ID. Omit in a managed conversation to use its assigned name.",
             },
           },
-          required: ["terminalId"],
         },
       },
       // Kanban Workflow: Enhanced Checklist Tools
       {
         name: "update_task_checklist",
-        description: "Transition a checklist item to a new status with mandatory notes. Enforces state machine: pending→coding→testing→done (cycling allowed between coding↔testing). Notes required for coding→testing, testing→coding, and testing→done transitions.",
+        description: "Update existing items for actual progress only. Do not invent coding or testing steps for research, documentation or proposals. For verified non-code deliverables use pending→done with evidence in notes. For code use pending→coding→testing→done, with notes after coding begins.",
         inputSchema: {
           type: "object",
           properties: {
@@ -821,7 +1081,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "update_task_summary",
-        description: "Update a task's implementation summary and/or test results (markdown formatted).",
+        description: "Record the outcome and evidence appropriate to the assignment. Research, documentation and proposals can use the summary alone. Include relevant test results for implementation work.",
         inputSchema: {
           type: "object",
           properties: {
@@ -831,7 +1091,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             implementationSummary: {
               type: "string",
-              description: "What was built/changed (markdown). Pass null to leave unchanged.",
+              description: "Deliverable, findings or changes and supporting evidence (markdown). Pass null to leave unchanged.",
             },
             testResults: {
               type: "string",
@@ -847,7 +1107,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "set_task_active",
-        description: "Set a task as the active task, auto-pausing all other active tasks for the same assignee. Enforces the 'only one active task' rule. Returns list of auto-paused tasks.",
+        description: "Resume an owned paused or queued task without reclaiming it, auto-pausing all other active tasks for the same assignee. Enforces the 'only one active task' rule. Returns list of auto-paused tasks.",
         inputSchema: {
           type: "object",
           properties: {
@@ -865,7 +1125,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "get_task_detail",
-        description: "Get full task detail including checklist with notes history, continuation notes, plan, and summary. Shows checklist progress breakdown (done/coding/testing/pending counts).",
+        description: "Get the full card for ownership, requirements, native assignment header for an owned active or queued card, or a fresh revision before a board write. For helper completion, use the native completion event or the managed inbox notice and get_delegation. Read the card again when new evidence or a board write requires it.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1155,7 +1415,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       // Team Assembly Tools
       {
         name: "get_team_roster",
-        description: "Get the team roster for a project with merged profile data (preferred_model, agent_instructions, role, skills). Use this to discover which agents to spawn for a team assembly workflow.",
+        description: "Discover the project's configured team and available managed specialists, including Gemini and Claude through Antigravity. From a managed conversation omit the path to use its project. Use the exact profile ID with delegate_task for the other provider.",
+        annotations: { readOnlyHint: true },
         inputSchema: {
           type: "object",
           properties: {
@@ -1164,7 +1425,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               description: "Absolute path to the project directory (e.g., 'H:\\\\DevLaptop\\\\ClarionPowerShell\\\\MultiTerminal')",
             },
           },
-          required: ["projectPath"],
         },
       },
       // Owner Profile
@@ -2146,6 +2406,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         },
       },
       {
+        name: "read_project_public_page",
+        description: "Read public website source or inspect rendered DOM elements for the registered Website project. Supply a site-relative path. Optionally supply CSS selectors to collect text, links and dimensions with same-origin styles and page scripts disabled.",
+        annotations: { readOnlyHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Site-relative public path starting with /" },
+            selectors: {
+              type: "array", minItems: 1, maxItems: 8, items: { type: "string", minLength: 1, maxLength: 240 },
+              description: "Optional CSS selectors for read-only rendered inspection. Omit to read source."
+            }
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+      },
+      {
         name: "get_browser_element_content",
         description: "Read the content of a DOM element by CSS selector. Returns text content, innerHTML, or other properties.",
         inputSchema: {
@@ -2786,9 +3063,11 @@ function formatDebugLogs(data) {
 
 // Handle tool calls
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+  const { name, arguments: suppliedArgs } = request.params;
+  const args = { ...(suppliedArgs || {}) };
 
   try {
+    await authorizeManagedScopedTool(name, args);
     switch (name) {
       case "list_tasks": {
         const status = args.status || "all";
@@ -2855,9 +3134,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "update_task_status": {
-        if (["done", "todo", "suggestion"].includes(args.status) && (typeof args.expectedUpdatedAt !== "string" || !args.expectedUpdatedAt.trim())) {
+        if (["paused", "done", "todo", "suggestion"].includes(args.status) && (typeof args.expectedUpdatedAt !== "string" || !args.expectedUpdatedAt.trim())) {
           return { content: [{ type: "text", text: "Original assignment revision required; stale work requires handoff." }], isError: true };
         }
+        const actor = taskUpdateActor(args);
         const scope = await resolveProjectScope();
         if (!scope.id) {
           return { content: [{ type: "text", text: "Task status requires a resolved project scope." }], isError: true };
@@ -2866,9 +3146,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!current || String(current.projectId || "").toLowerCase() !== String(scope.id).toLowerCase()) {
           return { content: [{ type: "text", text: "Task is unavailable or belongs to another project." }], isError: true };
         }
-        if ((args.status === "done" || args.status === "todo" || args.status === "suggestion") &&
-            (!current.assignee || !args.updatedBy || String(current.assignee).toLowerCase() !== String(args.updatedBy).toLowerCase())) {
-          return { content: [{ type: "text", text: "Only the current task owner can complete or release this assignment." }], isError: true };
+        if ((actor.managedProjectId || args.status === "paused" || args.status === "done" || args.status === "todo" || args.status === "suggestion") &&
+            (!current.assignee || !actor.updatedBy || String(current.assignee).toLowerCase() !== String(actor.updatedBy).toLowerCase())) {
+          return { content: [{ type: "text", text: "Only the current task owner can pause, complete or release this assignment." }], isError: true };
         }
         if (!current.updatedAt) {
           return { content: [{ type: "text", text: "Task revision unavailable; refresh before updating status." }], isError: true };
@@ -2876,18 +3156,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (args.expectedUpdatedAt != null && (typeof args.expectedUpdatedAt !== "string" || !args.expectedUpdatedAt.trim())) {
           return { content: [{ type: "text", text: "The supplied task revision is invalid." }], isError: true };
         }
+        if (args.status === "done" && (args.requirementsVerified !== true ||
+            (!current.implementationSummary?.trim() && !current.testResults?.trim()))) {
+          return { content: [{ type: "text", text: "Compare the full original card and checklist with the outcome. Record the outcome and relevant evidence in the summary or test results, refresh the revision, and confirm requirementsVerified before marking Done." }], isError: true };
+        }
         await apiCall(`/api/tasks/${seg(args.taskId)}/status`, "PATCH", {
           status: args.status,
-          updatedBy: args.updatedBy,
+          updatedBy: actor.updatedBy,
           expectedProjectId: scope.id,
           expectedAssignee: current.assignee ?? null,
           expectedUpdatedAt: args.expectedUpdatedAt ?? current.updatedAt,
         });
+        // Confirm the saved transition rather than inferring it from the request.
+        let saved;
+        try { saved = await apiCall(`/api/tasks/${seg(args.taskId)}`); }
+        catch {
+          return { content: [{ type: "text", text: "Status write was accepted but readback failed. Refresh task detail before retrying." }], isError: true };
+        }
+        const savedStatus = args.status === "paused" && saved?.status === "in_progress" && saved?.subStatus === "paused" ? "paused" : saved?.status;
+        if (!saved || String(saved.projectId || "").toLowerCase() !== String(scope.id).toLowerCase() || savedStatus !== args.status) {
+          return { content: [{ type: "text", text: "Status write was accepted but the requested state is no longer confirmed. Refresh task detail before retrying." }], isError: true };
+        }
+        const closeout = args.status === "done"
+          ? "\nCloseout: reconcile accepted helper assignments and duplicate or superseded work, then retain the evidence and saved disposition in the scoped checkpoint and project knowledge."
+          : "";
         return {
           content: [
             {
               type: "text",
-              text: `✅ Task ${args.taskId} status updated to: ${args.status}`,
+              text: `✅ Task ${args.taskId} status updated to: ${savedStatus}${closeout}`,
             },
           ],
         };
@@ -2973,6 +3270,43 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             },
           ],
         };
+      }
+
+      case "delegate_task": {
+        const { parentConversationId, projectId, headers } = managedDelegationIdentity();
+        const result = await apiCall(`/api/projects/${seg(projectId)}/delegations`, "POST",
+          { parentConversationId, taskId: args.taskId, profileId: args.profileId, workloadClass: args.workload_class }, API_TIMEOUT_MS, headers);
+        const content = [{ type: "text", text: JSON.stringify(result) }];
+        if (result.conversationId && ["queued", "running"].includes(result.state)) {
+          content.push({ type: "text", text: "Continue independent work. On the completion inbox notice, call get_delegation with this conversation ID. If the notice is unavailable, check once with get_delegation when you need the result. A pending result can be checked after a new event or on resume." });
+        }
+        return { content };
+      }
+
+      case "run_project_command": {
+        const { parentConversationId, projectId, headers } = managedDelegationIdentity();
+        const result = await apiCall(`/api/projects/${seg(projectId)}/commands`, "POST",
+          { conversationId: parentConversationId, shell: args.shell, script: args.script }, 100000, headers);
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      }
+
+      case "get_delegation": {
+        const { parentConversationId, projectId, headers } = managedDelegationIdentity();
+        const query = new URLSearchParams({ parentConversationId });
+        const handled = args.handled === true;
+        const route = `/api/projects/${seg(projectId)}/delegations/${seg(args.conversationId)}`;
+        const result = handled
+          ? await apiCall(route + "/handled?" + query, "POST", null, API_TIMEOUT_MS, headers)
+          : await apiCall(route + "?" + query, "GET", null, API_TIMEOUT_MS, headers);
+        if (handled) {
+          const { conversationId, state, handledUtc } = result;
+          return { content: [{ type: "text", text: JSON.stringify({ conversationId, state, handledUtc, helperStatus: "Ready" }) }] };
+        }
+        const content = [{ type: "text", text: JSON.stringify(result) }];
+        if (["queued", "running"].includes(result.state)) {
+          content.push({ type: "text", text: "Still pending. Continue independent work or resume after a completion notice. Reopen task detail when you need card evidence or a fresh revision for a write." });
+        }
+        return { content };
       }
 
       case "send_message": {
@@ -3172,10 +3506,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "register_terminal": {
+        const effectiveName = args?.name?.trim() || process.env.MULTITERMINAL_NAME?.trim();
+        if (!effectiveName) throw new Error("A terminal name is required outside a managed launch.");
         // Use MULTITERMINAL_DOC_ID env var if available — this is the real DocId
         // set by ConPtyTerminal and always matches the TerminalDocument.
         // The caller-provided docId is unreliable (often a made-up value).
-        const effectiveDocId = process.env.MULTITERMINAL_DOC_ID || args.docId;
+        const effectiveDocId = process.env.MULTITERMINAL_DOC_ID || args?.docId;
         // Proof-of-origin nonce (task fd3437e6): echo back the per-launch secret MT injected into
         // THIS child's env. It is read ONLY from the env — never from a caller-supplied arg — so an
         // agent can't forge it, and it's absent for legacy/foreign launches (broker fails open on an
@@ -3187,7 +3523,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // If we set it here, we'd overwrite the actual port with the env var default (8800),
         // which is wrong when the channel server fell back to a random port.
         const regPayload = {
-          name: args.name,
+          name: effectiveName,
           docId: effectiveDocId,
         };
         if (launchNonce) regPayload.nonce = launchNonce;
@@ -3197,14 +3533,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           content: [
             {
               type: "text",
-              text: `✅ Terminal registered!\n\nName: ${args.name}\nTerminal ID: ${result.terminalId}${channelInfo}\n\nSave this terminal ID - you'll need it to send messages.`,
+              text: `✅ Terminal registered!\n\nName: ${effectiveName}\nTerminal ID: ${result.terminalId}${channelInfo}\n\nSave this terminal ID - you'll need it to send messages.`,
             },
           ],
         };
       }
 
       case "get_messages": {
-        const messages = await apiCall(`/api/messaging/messages/${seg(args.terminalId)}`);
+        const terminal = args?.terminalId?.trim() || process.env.MULTITERMINAL_NAME?.trim();
+        if (!terminal) throw new Error("A terminal ID is required outside a managed launch.");
+        const messages = await apiCall(`/api/messaging/messages/${seg(terminal)}`);
         if (!messages || messages.length === 0) {
           return {
             content: [
@@ -3236,7 +3574,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const result = await apiCall(`/api/tasks/${seg(args.taskId)}/checklist/${seg(args.itemIndex)}/transition`, "POST", {
           newStatus: args.newStatus,
           notes: args.notes,
-          updatedBy: args.updatedBy,
+          ...taskUpdateActor(args),
         });
         let text = `✅ Checklist item '${result.itemName}': ${result.previousStatus} → ${result.newStatus}`;
         if (result.cycleCount > 0) text += ` (cycle ${result.cycleCount})`;
@@ -3260,7 +3598,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "update_task_continuation": {
         await apiCall(`/api/tasks/${seg(args.taskId)}/continuation`, "PATCH", {
           continuationNotes: args.continuationNotes,
-          updatedBy: args.updatedBy,
+          ...taskUpdateActor(args),
         });
         return {
           content: [{ type: "text", text: `✅ Continuation notes updated for task ${args.taskId}` }],
@@ -3270,7 +3608,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "update_task_plan": {
         await apiCall(`/api/tasks/${seg(args.taskId)}/plan`, "PATCH", {
           plan: args.plan,
-          updatedBy: args.updatedBy,
+          ...taskUpdateActor(args),
         });
         return {
           content: [{ type: "text", text: `✅ Plan updated for task ${args.taskId}` }],
@@ -3281,7 +3619,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         await apiCall(`/api/tasks/${seg(args.taskId)}/summary`, "PATCH", {
           implementationSummary: args.implementationSummary || null,
           testResults: args.testResults || null,
-          updatedBy: args.updatedBy,
+          ...taskUpdateActor(args),
         });
         return {
           content: [{ type: "text", text: `✅ Summary/results updated for task ${args.taskId}` }],
@@ -3302,8 +3640,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "get_task_detail": {
+        const scope = await resolveProjectScope();
+        if (scope.degraded) {
+          return { content: [{ type: "text", text: "Task detail requires a resolved project scope." }], isError: true };
+        }
         const result = await apiCall(`/api/tasks/${seg(args.taskId)}/detail`);
         const task = result.task;
+        if (!task || (scope.id && String(task.projectId).toLowerCase() !== String(scope.id).toLowerCase())) {
+          return { content: [{ type: "text", text: "Task is unavailable or belongs to another project." }], isError: true };
+        }
         const summary = result.checklistSummary;
         const checklist = result.checklist;
 
@@ -3318,11 +3663,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         text += `Priority: ${task.priority || "normal"}\n`;
         if (task.updatedAt) text += `Revision: ${task.updatedAt}\n`;
         const terminalName = process.env.MULTITERMINAL_NAME;
-        if (terminalName && task.status === "in_progress" && task.subStatus === "active" && task.updatedAt &&
+        if (terminalName && task.status === "in_progress" && ["active", "queued"].includes(task.subStatus) && task.updatedAt &&
             task.assignee?.toLowerCase() === terminalName.toLowerCase() &&
-            (await resolveProjectScope()).id === task.projectId) {
+            scope.id === task.projectId) {
           text += `Native assignment header: MultiTerminal assignment: ${task.id} ${task.updatedAt}\n`;
+          text += "Assignment closeout: record the outcome, deployment and acceptance evidence, reconcile helpers and replacements, and save the verified disposition or a precise remaining action.\n";
         }
+        text += formatTaskRequirements(task);
 
         if (task.continuationNotes) {
           text += `\n📌 CONTINUATION NOTES:\n${task.continuationNotes}\n`;
@@ -3361,6 +3708,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           const planPreview = task.plan.length > 5000 ? task.plan.substring(0, 5000) + "..." : task.plan;
           text += `\n📝 Plan:\n${planPreview}\n`;
         }
+        if (task.implementationSummary) text += `\nRecorded outcome:\n${task.implementationSummary}\n`;
+        if (task.testResults) text += `\nRecorded verification:\n${task.testResults}\n`;
 
         if (reportData.count > 0) {
           text += `\n📄 Reports (${reportData.count}):\n`;
@@ -3493,6 +3842,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         text += `Status: ${task.status} (${task.subStatus})\n`;
         text += `Assignee: ${task.assignee}\n`;
         text += `Priority: ${task.priority || "normal"}\n`;
+        if (task.updatedAt) text += `Revision: ${task.updatedAt}\n`;
+        text += formatTaskRequirements(task);
 
         if (task.continuationNotes) {
           text += `\n📌 CONTINUATION NOTES:\n${task.continuationNotes}\n`;
@@ -3800,11 +4151,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       // Team Assembly Handler
       case "get_team_roster": {
-        const result = await apiCall(`/api/team/roster?projectPath=${encodeURIComponent(args.projectPath)}`);
+        const path = args?.projectPath?.trim();
+        const scope = path ? null : await resolveProjectScope();
+        if (!path && !scope?.id) throw new Error(scope?.reason || "Pass the registered project path when outside a project conversation.");
+        const query = path ? `projectPath=${encodeURIComponent(path)}` : `projectId=${encodeURIComponent(scope.id)}`;
+        const result = await apiCall(`/api/team/roster?${query}`);
         let text = `🏗️ Team Roster for "${result.projectName}":\n\n`;
+        if (result.teamLead) text += `Project lead: ${result.teamLead}\n\n`;
         if (!result.agents || result.agents.length === 0) {
-          text += "No agents configured in team.agents.\n";
-          text += "Add agents to .claude/project.json under team.agents array.";
+          text += "No team members are pinned to this project.\n";
         } else {
           result.agents.forEach(a => {
             const profileIcon = a.hasProfile ? "✅" : "⚠️";
@@ -3813,15 +4168,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             if (a.isTeamLead) text += ` | Team Lead`;
             text += "\n";
             text += `   Model: ${modelIcon} ${a.preferredModel}`;
+            if (a.runtimeProvider) text += ` | Runtime: ${a.runtimeProvider}`;
             if (a.role) text += ` | Role: ${a.role}`;
             if (a.isOnline) text += ` | 🟢 Online`;
             text += "\n";
             if (a.skills && a.skills.length > 0) text += `   Skills: ${a.skills.join(", ")}\n`;
             if (a.agentInstructions) text += `   Instructions: ${a.agentInstructions.substring(0, 100)}${a.agentInstructions.length > 100 ? "..." : ""}\n`;
-            if (!a.hasProfile) text += `   ⚠️ No profile found - will spawn with defaults\n`;
+            if (!a.hasProfile) text += `   ⚠️ This member has no selectable profile.\n`;
             text += "\n";
           });
-          text += `\nTo assemble this team, use TeamCreate + Task(team_name) for each agent.`;
+        }
+        if (result.availableSpecialists?.length) {
+          if (result.availableSpecialists.some(profile => profile.profileId === "auto-local")) {
+            text += "\nFor suitable read-only evidence, comparison or verification, prefer automatic local routing [auto-local] and verify its findings. Named local profiles pin the selection.\n";
+          }
+          text += "\nAvailable managed profiles:\n";
+          for (const a of result.availableSpecialists) {
+            text += `- ${a.name} [${a.profileId}] · ${a.runtimeProvider}`;
+            if (a.model) text += ` · ${a.model}`;
+            if (a.reasoningEffort) text += ` · ${a.reasoningEffort}`;
+            if (a.role) text += ` · ${a.role}`;
+            text += "\n";
+          }
+          text += "\nFrom the owning managed lead conversation, use delegate_task with a separate To Do card and the exact eligible profile ID (or local advisory worker). Read the result with get_delegation.";
         }
         return {
           content: [{ type: "text", text: text.trim() }],
@@ -4760,6 +5129,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "read_project_public_page": {
+        const page = await readProjectPublicPage(args?.path, args?.selectors);
+        return { content: [{ type: "text", text: JSON.stringify(page) }] };
+      }
+
       case "get_browser_element_content": {
         const result = await apiCall("/api/browser-tabs/element-content", "POST", {
           terminalId: args.terminalId,
@@ -5051,6 +5425,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           filePath: args.filePath,
           addedBy: args.addedBy,
         };
+        if (process.env.MULTITERMINAL_MANAGED_ANTIGRAVITY === "1") Object.assign(body, taskUpdateActor(args));
         if (args.description) body.description = args.description;
         if (args.lineStart !== undefined) body.lineStart = args.lineStart;
         if (args.lineEnd !== undefined) body.lineEnd = args.lineEnd;
@@ -5069,6 +5444,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "unlink_task_file": {
         await apiCall(`/api/tasks/${seg(args.taskId)}/files/unlink`, "POST", {
           filePath: args.filePath,
+          ...(process.env.MULTITERMINAL_MANAGED_ANTIGRAVITY === "1" ? taskUpdateActor(args) : {}),
         });
         return {
           content: [{ type: "text", text: `✅ File unlinked from task ${args.taskId}: ${args.filePath}` }],
@@ -5100,6 +5476,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           score: args.score || null,
           invocationId: args.invocationId || null,
           createdBy: args.createdBy || null,
+          ...(process.env.MULTITERMINAL_MANAGED_ANTIGRAVITY === "1" ? taskUpdateActor(args) : {}),
         });
         return {
           content: [{ type: "text", text: `📄 Report saved for task ${args.taskId} (reportId: ${result.reportId}, agent: ${args.agentName})` }],

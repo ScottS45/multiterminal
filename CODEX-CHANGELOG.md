@@ -1,4 +1,4 @@
-# MultiTerminal Codex Edition
+# MultiTerminal AI Workspace Edition
 
 ## Change log
 
@@ -8,10 +8,103 @@ This page tracks changes in the maintained Codex Edition of [John Hickey's Multi
 
 | Date | Highlights |
 | --- | --- |
+| [December 30, 2026](#20261230217) | Multi-AI update, child tasks, ChatGPT, local Qwen, and project memory |
 | [December 3, 2026](#december-3-2026) | Faster conversation history, expanded Usage details, local learning, and regression results |
 | [December 2, 2026](#december-2-2026) | Conversation commands, attachments, and Task Board updates |
 
 Older Codex Edition work and upstream integration notes follow below.
+
+## 2026.12.30.217
+
+Build dated December 30, 2026. Windows x64 source release. The December 3 snapshot is the comparison baseline. The application title displays the dated file version.
+
+### Release highlights
+
+- **Multi-AI delegation.** Eligible Codex and Antigravity leads can assign work to each other's configured specialists. Agent Workspace keeps worker output, approvals, and saved results with the linked task.
+- **Parallel child tasks and handoff.** Keep the lead's card active while native Codex children work. Drag a card into a conversation, pause while retaining ownership, and check requirements and evidence before closing work.
+- **ChatGPT, local Qwen, and project memory.** Open ChatGPT from a task card for a separate review conversation. Use a configured Qwen backend for advisory work. With companion local services, Memory and skills shows the guidance available to a turn, and reviewed observations can become reusable project guidance.
+- **Conversation controls.** A raised tab and its top line mark selection. A leading dot shows work in progress. The green completion line was already in the December 3 edition. This update also adds inline Codex questions, Antigravity steering feedback, and live output in the Codex CLI update window.
+
+### Measured performance
+
+These benchmarks cover specific companion workflows.
+
+| Workload | Before | After | Test conditions |
+| --- | --- | --- | --- |
+| Finding relevant project guidance | 8 of 26 expected matches | 26 of 26 expected matches | Replay of 43 labeled requests, with no irrelevant matches. This measured retrieval of guidance. |
+| Reading verification receipts, holdout A | 207.330 ms | 13.642 ms | Scoped query returned identical rows. |
+| Reading verification receipts, holdout B | 210.057 ms | 12.735 ms | Scoped query returned identical rows. |
+
+## Detailed changes since December 3
+
+The [December 3 public snapshot](https://github.com/ScottS45/multiterminal/commit/2b635381a281c445d100b2d22686387c86ef5fee) is the comparison baseline below. Build `2026.12.29.163` is the installed reference.
+
+### Conversation tabs, status lines, and the working dot
+
+| What appears on the tab | What it tells you |
+| --- | --- |
+| **Blue or cyan top line, raised shape, and bold title** | This is the selected conversation. The accent adapts to light, dark, and high-contrast themes. Background tabs remain flat, so the active one is easier to find among several open projects. |
+| **● before the title** | The conversation is working. The dot also appears on a background tab and can stay visible for active native helper work, pending approvals, or a queued compaction continuation. It clears when the conversation settles. Hovering shows “Work in progress.” |
+| **Green line along the bottom of a background tab** | A response or linked-task completion is ready to revisit. Selecting the tab clears the indicator. This line and saved manual tab colors were already in the December 3 build. The new top line and working dot give separate signals for selection and ongoing activity. |
+| **Outline while dragging a Task Board card** | This is the tab that will receive the task. The highlight follows the eligible target under the pointer, including a background tab. |
+
+Rename a docked conversation directly from its tab menu. The name persists with the conversation. The existing custom tab fills and tab reordering continue to work with the updated selected-tab shape.
+
+### Task Board, child tasks, and parallel work
+
+- Start work on the right conversation. Drag a same-project To Do card from Tasks onto an eligible tab or its conversation drop surface. The drop cue shows where it will go, and a restored conversation waits for its composer before claiming and sending the assignment. The drop validates the card revision and eligibility before launch.
+- Discuss a card without taking it over. Ordinary Send can stay linked to a same-project card that has returned to To Do, is paused, or is otherwise inactive. Use Run or Start Goal for an explicit assignment. This preserves the existing conversation and review context without taking a new claim.
+- Keep the lead's work active while dispatching children. An owned queued child can supply its native assignment header without taking the lead's foreground card slot. Several independent child assignments can run in parallel. In an observed native Luna/Terra run the workers overlapped by about 60 seconds, both completion notices arrived, and the lead's active card stayed active.
+- Keep identity, scope, and revision with managed dispatch. The lead chooses an eligible profile and supplies a separate child card. The app persists the reservation with the parent and child conversation identities before starting the worker. A duplicate managed dispatch for the same assignment returns the existing record. Eligible configured Luna and Terra now also have a managed Codex route with their own approval panes.
+- Get a usable result back when a helper finishes. Managed results persist with the worker conversation and notify the lead. The open lead can receive a completion notice in its existing conversation when the provider and conversation state permit. Results remain available after reopening. Each worker can be stopped independently from Agent Workspace.
+- Tell response completion from task completion. Helper cards show **Response ready** for a finished unlinked native response, **Review needed** when the response is back but the linked card still needs settlement, and **Task completed** when the scoped board records Done. The app reconciles older saved workers with the current card while keeping stopped, failed, and actively working states distinct. Finished unlinked workers can show their response without reloading the worker.
+- Carry the real assignment through handoff. Task detail and launch instructions include the original requirements, checklist, revision, continuation notes, outcome and verification. MCP completion checks current ownership and revision, recorded evidence, and explicit confirmation that the requirements were checked. Reports and investigations can record findings as their evidence.
+- Pause without losing ownership. Interrupted or temporarily blocked work can remain owned with a continuation. Resume an owned paused or queued card without reclaiming it. Explicit release returns work to To Do. The December 20 lifecycle corrections also cover unfinished checklists, ordinary turns retaining claims, and leaving queued or paused work alone.
+- Find completed work more easily. Done uses local completion time and places the project with the most recently finished work first in grouped view, then its newest completions first. Completing a registered project's task can save the project version and changelog together. Repeating Done leaves the version alone.
+
+### Antigravity conversations and cross-provider work
+
+- Use Antigravity as a regular MultiTerminal conversation or a helper. The ACP integration uses the signed-in Antigravity CLI and its advertised model and reasoning options. The supported subscription configuration requires a personal Google account and AI Credit overages disabled. Codex and native Claude Code remain available separately.
+- Find and reopen provider sessions. The app can list Antigravity history for the project and reopen or resume the same native session on a runtime that advertises those capabilities. The composer shows provider-advertised settings, and the app checks that requested choices took effect. Switching the runtime in an idle tab preserves the previous conversation in History and carries over the draft and attachments.
+- Delegate in both directions. A Codex lead can send a separate card to an eligible Gemini or Claude specialist through Antigravity. An authorized Antigravity lead can send a card back to a configured Codex specialist. Both directions were exercised on isolated Task Board assignments with the saved result retrieved and independently accepted.
+- Follow workers in Agent Workspace. The lead sees project helpers and their streamed output, tool activity, pending approvals, model and effort, linked card, and Stop control. Pinned headers and a persistent approval action keep the decision in view in a shallow dock. Compact toolbar links open saved and live helper views.
+- Keep routine actions moving within their scope. Managed sessions can register, read their assigned card, project and inbox, and use explicitly enabled project tools. Scoped updates still use the assigned identity and current revision. Out-of-scope operations are declined. Managed work can continue once if a policy denial ended the provider response before a result. An optional approval setting records recent decisions.
+- Use configured project tools. Project enablement controls the Clarion reference and source-inspection bridge, reviewed skill lookup, public-page evidence, and scoped file access. Managed CMD and .NET SDK operations can run in an offline private copy of the workspace. Project folder grants and host capabilities determine available actions.
+- Steer during an active turn. On compatible Antigravity runtimes, submit a follow-up while the turn is running. The submitted text appears immediately, the composer clears, and a later provider rejection appears in the conversation. An Antigravity lead can also see its helpers while it is working.
+- See five-hour and weekly account allowances. Usage distinguishes the Gemini pool and the shared Claude/GPT pool. Board observations show actual model, reasoning, duration and outcome along with same-window allowance changes when available. Quota changes can lag and can include other account activity.
+- Review local evidence. Memory and skills shows project-scoped evidence for the selected session and turn, including what was available, selected, delivered, and observed. Eligible completed work can produce a local draft observation for review.
+
+### Local helpers and provider usage
+
+- Use Local AI directly or delegate a bounded advisory check. Configured Qwen profiles appear in the project picker and eligible roster. A linked advisory result returns in Agent Workspace without taking task ownership or closing the card. Older saved local delegations can reopen under their original lead.
+- Use automatic local selection where configured. The existing helper bridge can choose an eligible local profile for routine, reasoning, or mechanical work. Explicit named profiles still select the requested profile. Local service setup, qualification, and hardware capacity affect availability.
+- Open Local productivity from the dashboard. The native header opens project-scoped metadata with sample counts, time per accepted result, and resource or cost fields where measured. This helps compare recorded work in context.
+- See native Claude Code usage in build .163. The result stream can provide per-model uncached input, cache reads and writes, and output. Usage records retain the invocation's task and elapsed time and deduplicate result IDs. Missing or ambiguous counts remain visible. Parser, store, and installation checks passed. An ordinary signed-in Claude Code result on the installed build remains to be verified.
+
+### Conversation, launch, and maintenance
+
+- Answer native Codex questions inline and use **Questions** to return to pending requests. The draft stays in the composer. Supported options and write-ins use the native request's validation.
+- Choose an answer from supported short lists in a settled reply and review it before sending. The composer shows elapsed turn time, including waits, and keeps the duration of the last settled turn.
+- Dictate into the composer using Windows speech. Updated composer sizing and keyboard handling improve work in compact panes.
+- Rate eligible completed Codex replies through native feedback with optional preset reasons. Cancel sends nothing. This action is limited to completed handoff replies and sends without attachments.
+- Clear a completed native goal automatically once work settles, so it does not block the next goal. Existing goal state is checked before clearing.
+- Configure a default lead, helper limit, and project Folder Access. Folder rules support Read-only and Read/write and remain separate from the Production Folders reference list. Codex requires its Windows sandbox when using configured folder restrictions.
+- Follow explicit Codex CLI updates in a terminal-style dialog with live standard output and error, exit status, and version verification. Keep the output open for inspection or copying. Completion-time evidence lookups use a windowless interpreter to avoid attaching a console.
+
+### ChatGPT and desktop tools
+
+- Open ChatGPT from the same Task Board card. Use it for code review, ideas, and summaries, then return to Codex on that card. MultiTerminal keeps the ChatGPT pane's own history and the saved card association while the lead retains ownership. The configured pane can call project file tools and a command route through the Codex app-server sandbox. Live sign-in and actual file and command enforcement are release checks.
+- Use the separate local Desktop ChatGPT control plugin where supported. The optional desktop integration can discover projects and Codex conversations, use supported model and reasoning overrides for a turn, and read back the applied settings. A recorded disposable managed conversation exercised explicit and inherited settings through the desktop plugin. The separate desktop plugin is outside this source release.
+
+### Release qualification
+
+The installed build's dated title was verified on a hidden Windows desktop. The public release proposes pairing the date and sequence with the product version, for example **MultiTerminal Codex Edition · Build YYYY.MM.DD.N**.
+
+Public validation still needs a clean Windows build and a December 3 state upgrade. The native two-helper run established overlap and foreground retention. Exact native card binding and pre-start duplicate prevention remained open on that path. The managed Codex route adds persisted card binding and retries, with focused checks and a deployment receipt. Simultaneous managed binding, cancellation, and restart recovery still need live confirmation. Also verify the integrated December 20 Task Board changes, the physical drag path, and any optional provider or sandbox capabilities advertised for the package.
+
+### If you are upgrading from the inherited v2.1.0 tag
+
+The [v2.1.0 tag](https://github.com/ScottS45/multiterminal/tree/v2.1.0) also predates the docked Codex workspace, saved-thread recovery, named helpers, Task Board and Attention panel, local previews, .NET 10/WebView2 build, and the December 3 history and Usage improvements. Those features were already public on December 3. See the [earlier changelog](https://github.com/ScottS45/multiterminal/blob/2b635381a281c445d100b2d22686387c86ef5fee/CODEX-CHANGELOG.md).
 
 ## December 3, 2026
 

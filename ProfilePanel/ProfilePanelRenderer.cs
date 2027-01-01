@@ -273,6 +273,9 @@ namespace MultiTerminal.ProfilePanel
                 profile.SetInterests(interests);
             }
 
+            if (element.TryGetProperty("runtimeProvider", out var providerEl) && providerEl.ValueKind == JsonValueKind.String)
+                profile.RuntimeProvider = providerEl.GetString();
+
             // Parse agent fields
             if (element.TryGetProperty("agentInstructions", out var instrEl) && instrEl.ValueKind == JsonValueKind.String)
                 profile.AgentInstructions = instrEl.GetString();
@@ -280,7 +283,7 @@ namespace MultiTerminal.ProfilePanel
                 profile.PreferredModel = modelEl.GetString();
 
             if (element.TryGetProperty("preferredReasoningEffort", out var effortEl) && effortEl.ValueKind == JsonValueKind.String)
-                profile.PreferredReasoningEffort = AiModelService.NormalizeEffort(effortEl.GetString()) ?? "";
+                profile.PreferredReasoningEffort = AiModelService.ProfileEffort(profile, effortEl.GetString()) ?? "";
             if (element.TryGetProperty("isTeamLead", out var teamLeadEl) &&
                 (teamLeadEl.ValueKind == JsonValueKind.True || teamLeadEl.ValueKind == JsonValueKind.False))
                 profile.IsTeamLead = teamLeadEl.GetBoolean();
@@ -312,6 +315,7 @@ namespace MultiTerminal.ProfilePanel
                     skills = p.GetSkills(),
                     interests = p.GetInterests(),
                     agentInstructions = p.AgentInstructions,
+                    runtimeProvider = p.RuntimeProvider,
                     preferredModel = p.PreferredModel,
                     preferredReasoningEffort = p.PreferredReasoningEffort,
                     guide = CodexAgentProfileService.Guide(p),
@@ -348,6 +352,7 @@ namespace MultiTerminal.ProfilePanel
                     skills = profile.GetSkills(),
                     interests = profile.GetInterests(),
                     agentInstructions = profile.AgentInstructions,
+                    runtimeProvider = profile.RuntimeProvider,
                     preferredModel = profile.PreferredModel,
                     preferredReasoningEffort = profile.PreferredReasoningEffort,
                     guide = CodexAgentProfileService.Guide(profile),
@@ -383,6 +388,7 @@ namespace MultiTerminal.ProfilePanel
                     skills = profile.GetSkills(),
                     interests = profile.GetInterests(),
                     agentInstructions = profile.AgentInstructions,
+                    runtimeProvider = profile.RuntimeProvider,
                     preferredModel = profile.PreferredModel,
                     preferredReasoningEffort = profile.PreferredReasoningEffort,
                     guide = CodexAgentProfileService.Guide(profile),

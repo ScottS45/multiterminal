@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 namespace MultiTerminal.MCPServer.Models
@@ -65,7 +65,10 @@ namespace MultiTerminal.MCPServer.Models
         /// </summary>
         public string PreferredModel { get; set; } = "sonnet";
 
-        /// <summary>Codex reasoning effort; null/empty inherits the application/model default.</summary>
+        /// <summary>Optional runtime provider; null uses legacy model-based inference.</summary>
+        public string RuntimeProvider { get; set; }
+
+        /// <summary>Provider-specific effort; null/empty uses the session default.</summary>
         public string PreferredReasoningEffort { get; set; }
 
         /// <summary>

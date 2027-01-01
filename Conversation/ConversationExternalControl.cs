@@ -13,7 +13,7 @@ namespace MultiTerminal.Conversation
         internal string ExternalProjectName => _project.Name;
         internal Uri CodexDesktopChatLink => _session.Provider == "codex" && Guid.TryParse(_session.ThreadId, out var threadId)
             ? new Uri($"codex://threads/{threadId:D}") : null;
-        internal bool HasExternalHelper(string id) => _helpers.ContainsKey(id);
+        internal bool HasExternalHelper(string id) => _helpers.ContainsKey(id) || HasWorkspaceWorker(id);
         internal bool CanAcceptExternalMessage => !_disposing && !IsWorking &&
             _session.Provider == "codex" && !string.IsNullOrWhiteSpace(_session.ThreadId);
 
@@ -30,7 +30,8 @@ namespace MultiTerminal.Conversation
                 (Same(owner.ProjectId, requested.ProjectId) && Same(owner.TaskId, requested.TaskId));
         }
 
-        internal bool CanCloseWithoutInterrupting => !IsDisposed && !_disposing && !IsWorking && _connecting == null;
+        internal bool CanCloseWithoutInterrupting => !IsDisposed && !_disposing && !IsWorking &&
+            !HasPendingWorkspaceWorker && _connecting == null;
 
         internal bool CloseIdleBlocker()
         {
@@ -42,12 +43,15 @@ namespace MultiTerminal.Conversation
         }
 
         internal OpenConversationPane ExternalPaneInfo(IDockContent active) => new(
-            ConversationId, TabText, _session.Provider, _session.ThreadId, _session.ProfileId,
+            ConversationId, Text, _session.Provider, _session.ThreadId, _session.ProfileId,
             ReferenceEquals(this, active) || (active != null && _monitors.Values.Any(monitor => ReferenceEquals(monitor, active))),
             _helpers.Select(pair => new OpenConversationAgent(pair.Key, String(pair.Value, "name", "Helper"),
-                String(pair.Value, "status", "unknown"))).ToArray());
+                String(pair.Value, "status", "unknown"))).Concat(WorkspaceSessions().Select(session =>
+                    new OpenConversationAgent(session.Id, _broker.GetProfile(session.ProfileId)?.Profile?.DisplayName ?? session.ProfileId,
+                        WorkspaceWorkerStatus(session)))).ToArray());
 
-        internal async Task<ExternalConversationResult> SubmitExternalMessageAsync(string text, CancellationToken deadline)
+        internal async Task<ExternalConversationResult> SubmitExternalMessageAsync(string text, CancellationToken deadline,
+            API.Controllers.DesktopCodexController.Command desktopCommand = null)
         {
             try
             {
@@ -56,10 +60,14 @@ namespace MultiTerminal.Conversation
                     text, profileId = _session.ProfileId, provider = _session.Provider, model = _session.Model, effort = _session.Effort,
                 });
                 // The regular Send path holds native-thread ownership and rechecks project and task scope before the turn.
-                string turnId = await SendAsync(request, external: true, deadline);
+                string turnId = await SendAsync(request, external: true, deadline, desktopCommand);
                 return string.IsNullOrEmpty(turnId)
                     ? new("not-submitted", 409, Error: "The conversation stopped before starting the turn.")
                     : new("submitted", 200, TurnId: turnId);
+            }
+            catch (DesktopModelSelectionException error)
+            {
+                return new("not-submitted", 400, Error: error.Message);
             }
             catch (Exception)
             {

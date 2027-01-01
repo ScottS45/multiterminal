@@ -74,6 +74,7 @@ namespace MultiTerminal.Conversation
 
         internal void CloseHelperView(string id)
         {
+            if (CloseWorkspaceView(id)) return;
             if (id == null || !_helpers.TryGetValue(id, out var helper))
                 throw new InvalidOperationException("Choose a helper from this conversation.");
             string status = String(helper, "status");

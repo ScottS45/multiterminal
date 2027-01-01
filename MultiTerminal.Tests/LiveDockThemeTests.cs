@@ -190,6 +190,15 @@ public sealed class LiveDockThemeTests
                 var fill = Color.FromArgb(220, 120, 30);
                 var tab = strip.RectangleToClient(strip.AccessibilityObject.GetChild(0).Bounds);
                 var neighbor = strip.RectangleToClient(strip.AccessibilityObject.GetChild(1).Bounds);
+                void CheckSelection(Rectangle active, Rectangle inactive)
+                {
+                    using var frame = new Bitmap(strip.Width, strip.Height);
+                    strip.DrawToBitmap(frame, new Rectangle(Point.Empty, frame.Size));
+                    int marker = Color.FromArgb(112, 217, 255).ToArgb();
+                    Assert.Equal(marker, frame.GetPixel(active.Left + active.Width / 2, active.Top + 1).ToArgb());
+                    Assert.NotEqual(marker, frame.GetPixel(inactive.Left + inactive.Width / 2, inactive.Top + 1).ToArgb());
+                }
+                CheckSelection(neighbor, tab);
                 void CheckFullHeader(bool checkClose)
                 {
                     using var frame = new Bitmap(strip.Width, strip.Height);
@@ -197,9 +206,13 @@ public sealed class LiveDockThemeTests
                     using (var graphics = Graphics.FromImage(frame))
                         theme.PaintColoredTab(graphics, current.Pane, strip, background, tab, fill);
                     int argb = fill.ToArgb();
-                    Assert.Equal(argb, frame.GetPixel(tab.Left + 4, tab.Top + 3).ToArgb());
-                    Assert.Equal(argb, frame.GetPixel(tab.Left + 4, tab.Top + tab.Height / 2).ToArgb());
-                    Assert.Equal(argb, frame.GetPixel(tab.Left + 4, tab.Bottom - 3).ToArgb());
+                    if (checkClose)
+                    {
+                        Assert.NotEqual(argb, frame.GetPixel(tab.Left, tab.Top).ToArgb());
+                        Assert.Equal(Color.Black.ToArgb(), frame.GetPixel(tab.Left + tab.Width / 2, tab.Top + 1).ToArgb());
+                    }
+                    else Assert.Equal(argb, frame.GetPixel(tab.Left + 4, tab.Top + 3).ToArgb());
+                    Assert.Equal(argb, frame.GetPixel(tab.Left + 10, tab.Bottom - 2).ToArgb());
                     Assert.NotEqual(argb, frame.GetPixel(neighbor.Left + 4, neighbor.Top + neighbor.Height / 2).ToArgb());
                     if (checkClose)
                     {
@@ -211,6 +224,7 @@ public sealed class LiveDockThemeTests
 
                 CheckFullHeader(checkClose: false);
                 background.Activate();
+                CheckSelection(tab, neighbor);
                 CheckFullHeader(checkClose: true);
             }
             catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); }

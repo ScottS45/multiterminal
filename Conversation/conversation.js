@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const state={profiles:[],models:[],messages:new Map(),attachments:new Map(),activities:new Map(),history:[],profileId:null,provider:'codex',working:false,locked:false,helper:null,helperMode:'chat',team:null};
+const state={profiles:[],localProfiles:[],models:[],antigravity:null,chatgpt:null,messages:new Map(),attachments:new Map(),activities:new Map(),history:[],profileId:null,provider:'codex',working:false,locked:false,helper:null,helperMode:'chat',team:null};
 const send=(type,data={})=>window.chrome?.webview?.postMessage({type,...data});
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // Coalesce active message deltas while retaining document nodes for completed history.
@@ -106,6 +106,77 @@ function imageNode(image){
     });
     return img;
 }
+let feedbackReasons={}, feedbackDraft=null;
+
+// A thumb opens the form. The vote and checked reasons leave the WebView only on submit.
+function openFeedbackDialog(id,vote){
+    const dialog=$('feedbackDialog');
+    if(dialog.open)return;
+    feedbackDraft={id,vote};
+    $('feedbackTitle').textContent=vote==='up'?'What went well?':'What went wrong?';
+    const choices=feedbackReasons[vote]||[];
+    $('feedbackReasons').replaceChildren(...choices.map(reason=>{
+        const label=document.createElement('label'),checkbox=document.createElement('input');
+        checkbox.type='checkbox';
+        checkbox.value=reason;
+        label.append(checkbox,document.createTextNode(reason));
+        return label;
+    }));
+    dialog.showModal();
+}
+
+$('feedbackForm').onsubmit=event=>{
+    event.preventDefault();
+    const dialog=$('feedbackDialog');
+    if(!dialog.open||!feedbackDraft)return;
+    const {id,vote}=feedbackDraft;
+    const entry=messageElements.get(id),message=state.messages.get(id);
+    if(!entry?.feedback||entry.feedback.pending||!message?.canSendFeedback||message.submittedFeedback){
+        dialog.close();
+        return;
+    }
+    const reasons=Array.from($('feedbackReasons').querySelectorAll('input:checked'),choice=>choice.value);
+    dialog.close();
+    entry.feedback.pending=true;
+    renderMessageFeedback(entry,message);
+    send('rateMessage',{id,vote,reasons});
+};
+
+// A completed handoff can arrive after the message has already rendered.
+function renderMessageFeedback(entry,message){
+    if(!entry||message.role!=='assistant'||!message.canSendFeedback)return;
+    if(!entry.feedback){
+        const feedback=document.createElement('div');
+        feedback.className='messageRating';
+        feedback.setAttribute('role','group');
+        feedback.setAttribute('aria-label','Send feedback to Codex');
+        const status=document.createElement('span');
+        status.setAttribute('role','status');
+        for(const [vote,icon,label] of [['up','👍','Thumbs up'],['down','👎','Thumbs down']]){
+            const button=document.createElement('button');
+            button.type='button';
+            button.dataset.vote=vote;
+            button.textContent=icon;
+            button.title=label+' · Send to Codex without logs';
+            button.setAttribute('aria-label',label);
+            button.onclick=()=>{
+                const latest=state.messages.get(message.id);
+                if(!latest||entry.feedback.pending||latest.submittedFeedback)return;
+                openFeedbackDialog(message.id,vote);
+            };
+            feedback.append(button);
+        }
+        feedback.append(status);
+        entry.content.parentElement.append(feedback);
+        entry.feedback={feedback,status,pending:false};
+    }
+    const {feedback,status,pending}=entry.feedback;
+    for(const button of feedback.querySelectorAll('button')){
+        button.disabled=pending||!!message.submittedFeedback;
+        button.setAttribute('aria-pressed',String(button.dataset.vote===message.submittedFeedback));
+    }
+    status.textContent=pending?'Sending…':message.submittedFeedback?'Feedback sent':'';
+}
 function renderMessage(message,before=null){
     let entry=messageElements.get(message.id);
     if(!entry){
@@ -115,8 +186,8 @@ function renderMessage(message,before=null){
         if(message.role!=='user'){
             const author=document.createElement('div');
             author.className='author';
-            author.textContent=state.profiles.find(profile=>profile.id===state.profileId)?.name||
-                (state.provider==='codex'?'Codex':'Claude');
+            author.textContent=message.role==='system'?'MultiTerminal':state.profiles.find(profile=>profile.id===state.profileId)?.name||
+                (runtimes[state.provider]||state.provider);
             article.append(author);
         }
         const content=document.createElement('div'),attachments=document.createElement('div');
@@ -125,6 +196,7 @@ function renderMessage(message,before=null){
         $('messages').insertBefore(article,before);
         messageElements.set(message.id,entry={content,attachments});
     }
+    renderMessageFeedback(entry,message);
     if(entry.text!==message.text){
         if(message.role==='user')entry.content.textContent=message.text;
         else{
@@ -195,6 +267,7 @@ function queueMessage(message){
             leadTerminal.message(pending);
         }
         pendingMessages.clear();
+        questionUi.renderSuggestions(false);
         $('welcome').hidden=true;
         document.body.classList.remove('leadIsEmpty');
         state.locked=true;
@@ -202,26 +275,37 @@ function queueMessage(message){
         scrollDown();
     });
 }
+// Both mouse buttons open the native menu for the real reference, not href="#".
+function openReferenceMenu(event,control){
+    event.preventDefault();
+    const target=control.dataset.openReference||control.dataset.imageReference;
+    const imageReferences=control.closest('#messages')
+        ? Array.from(new Set(Array.from($('messages').querySelectorAll('[data-open-reference],[data-image-reference]'),
+            link=>link.dataset.openReference||link.dataset.imageReference)))
+        : [];
+    const bounds=control.getBoundingClientRect();
+    const pointer=event.type==='contextmenu' || event.detail;
+    const anchor={x:Math.round(pointer ? event.clientX : bounds.left),
+        y:Math.round(pointer ? event.clientY : bounds.bottom)};
+    send('openReference',{target,imageReferences,anchor});
+}
 document.addEventListener('click',event=>{
     const control=event.target.closest('[data-copy-code],[data-open-reference],[data-image-reference]');
     if(!control)return;
-    event.preventDefault();
     if(control.hasAttribute('data-copy-code')){
+        event.preventDefault();
         const text=control.closest('.markdownCode').querySelector('code').textContent;
         if(text)send('copy',{text});
-    }else{
-        const target=control.dataset.openReference||control.dataset.imageReference;
-        const imageReferences=control.closest('#messages')
-            ? Array.from(new Set(Array.from($('messages').querySelectorAll('[data-open-reference],[data-image-reference]'),
-                link=>link.dataset.openReference||link.dataset.imageReference)))
-            : [];
-        send('openReference',{target,imageReferences});
-    }
+    }else openReferenceMenu(event,control);
+});
+document.addEventListener('contextmenu',event=>{
+    const control=event.target.closest('[data-open-reference],[data-image-reference]');
+    if(control)openReferenceMenu(event,control);
 });
 function setLocked(){
     $('provider').disabled=state.locked;
     $('profileButton').disabled=false;
-    $('profileButton').title=state.locked?'Switch specialists for this conversation':'Choose the specialist for this work';
+    $('profileButton').title='Choose the specialist for this tab';
 }
 function attachmentNode(attachment){
     if(attachment.preview)return imageNode(attachment);
@@ -241,10 +325,80 @@ function renderAttachments(){
         item.append(remove);draft.append(item);
     }
 }
-function models(selected,effort){const provider=$('provider').value;const claude=/^(claude-|sonnet$|opus$|haiku$)/i.test(selected||'');if((provider==='codex'&&claude)||(provider==='claude-code'&&!claude))selected=null;state.provider=provider;const choices=provider==='codex'?state.models:[{id:'',displayName:'Claude default'},{id:'sonnet',displayName:'Sonnet'},{id:'opus',displayName:'Opus'},{id:'haiku',displayName:'Haiku'}];$('model').replaceChildren();const fallback=document.createElement('option');fallback.value='';fallback.textContent=provider==='codex'?'Configured model':'Claude default';$('model').append(fallback);for(const model of choices.filter(m=>m.id)){const option=document.createElement('option');option.value=model.id;option.textContent=model.displayName||model.id;$('model').append(option);}if(selected&&!choices.some(m=>m.id===selected)){const option=new Option(selected,selected);$('model').add(option);}$('model').value=selected||'';efforts(effort);}
-function efforts(selected){$('effort').replaceChildren();const model=state.models.find(m=>m.id===$('model').value);const choices=model?.reasoningEfforts?.length?model.reasoningEfforts:['low','medium','high','xhigh','max','ultra'];const defaults=new Option('Default strength','');$('effort').add(defaults);for(const entry of choices){const value=typeof entry==='string'?entry:entry.reasoningEffort||entry.effort;const label={low:'Low',medium:'Medium',high:'High',xhigh:'Extra high',max:'Max',ultra:'Ultra'}[value]||value;if(value)$('effort').add(new Option(label,value));}$('effort').value=selected||'';$('effort').hidden=state.provider!=='codex';}
+const runtimes={local:'Local AI',codex:'Codex',chatgpt:'ChatGPT','claude-code':'Claude Code',antigravity:'Antigravity'};
+function models(selected,effort){
+    const provider=$('provider').value;
+    const claude=/^(claude-|sonnet$|opus$|haiku$)/i.test(selected||'');
+    if((provider==='codex'&&claude)||(provider==='claude-code'&&!claude))selected=null;
+    state.provider=provider;
+    helperDock.providerChanged();
+    const antigravity=provider==='antigravity',chatgpt=provider==='chatgpt';
+    const local=provider==='local';
+    const localProfile=local&&state.localProfiles.find(profile=>profile.id===state.profileId);
+    if(local){
+        selected=localProfile?.model||selected||'q4';
+        effort=localProfile?.effort||'low';
+        $('profileButton').textContent=localProfile?.name||'Local reviewer | Qwen4';
+    }
+    $('localReview').hidden=local||!state.linkedCard;
+    const choices=local?[{id:selected,displayName:localProfile?.name||'Qwen4 (advisory)'}]:provider==='codex'?state.models:antigravity?(state.antigravity?.models||[]):chatgpt?(state.chatgpt?.models||[]):[
+        {id:'sonnet',displayName:'Sonnet'},{id:'opus',displayName:'Opus'},{id:'haiku',displayName:'Haiku'}
+    ];
+    const select=$('model');
+    select.replaceChildren();
+    const defaultModel=provider==='codex'?'Configured model':antigravity?(state.antigravity?'Antigravity default':'Connect to discover models'):chatgpt?(state.chatgpt?'ChatGPT default':'Connect to discover models'):'Claude default';
+    if(!local)select.add(new Option(defaultModel,''));
+    for(const model of choices){
+        const label=model.displayName||model.id;
+        if(model.id)select.add(new Option(antigravity&&model.vendor?model.vendor+' · '+label:label,model.id));
+    }
+    if(selected&&!choices.some(model=>model.id===selected)){
+        const unavailable=antigravity&&state.antigravity?'Unavailable · ':'';
+        select.add(new Option(unavailable+selected,selected));
+    }
+    select.value=selected||'';
+    $('connectAntigravity').hidden=!antigravity||!!state.antigravity;
+    $('connectChatGpt').hidden=!chatgpt||!!state.chatgpt;
+    $('model').hidden=chatgpt&&!state.chatgpt;
+    $('openLinkedRuntime').hidden=!['codex','chatgpt'].includes(provider);
+    $('openLinkedRuntime').textContent=chatgpt?'Open linked Codex conversation':'Open linked ChatGPT conversation';
+    $('provider').title=antigravity?'Antigravity · '+(state.antigravity?.account||'Personal Google Account'):'AI runtime';
+    efforts(effort);
+}
+function efforts(selected){
+    const select=$('effort');
+    select.replaceChildren();
+    select.add(new Option('Default strength',''));
+    if(state.provider==='antigravity'){
+        const choices=state.antigravity?.efforts||[];
+        for(const entry of choices)select.add(new Option(entry.displayName||entry.id,entry.id));
+        if(selected&&!choices.some(choice=>choice.id===selected))select.add(new Option(selected,selected));
+        select.hidden=choices.length===0&&!selected;
+    }else{
+        const model=state.models.find(item=>item.id===$('model').value);
+        const choices=model?.reasoningEfforts?.length?model.reasoningEfforts:['low','medium','high','xhigh','max','ultra'];
+        for(const entry of choices){
+            const value=typeof entry==='string'?entry:entry.reasoningEffort||entry.effort;
+            const label={low:'Low',medium:'Medium',high:'High',xhigh:'Extra high',max:'Max',ultra:'Ultra'}[value]||value;
+            if(value)select.add(new Option(label,value));
+        }
+        select.hidden=state.provider!=='codex';
+    }
+    select.value=selected||'';
+}
+function connectAntigravity(model=$('model').value,effort=$('effort').value){
+    if(state.working)return;
+    $('error').hidden=true;
+    send('connectAntigravity',{provider:'antigravity',profileId:state.profileId,model,effort});
+}
+function connectChatGpt(model=$('model').value){
+    if(state.working)return;
+    $('error').hidden=true;
+    send('connectChatGpt',{provider:'chatgpt',profileId:state.profileId,model});
+}
 function chooseProfile(profile){
     state.profileId=profile?.id||null;
+    if(profile?.runtime)$('provider').value=profile.runtime;
     $('profileButton').textContent=profile?(profile.role||profile.name)+' | '+profile.name:'General assistant';
     models(profile?.model,profile?.effort);
     $('profiles').close();renderTeam();leadUi.team();
@@ -261,8 +415,11 @@ function profileList(){
     const query=$('profileSearch').value.trim().toLowerCase();
     const recommended=state.profiles.some(profile=>profile.recommended);
     $('profileList').replaceChildren();
-    $('profileExplanation').textContent=state.locked?'Switch specialists between turns to keep this conversation and its history.':'Choose a specialist for this conversation.';
-    const all=[{id:null,name:'General assistant',role:'Use project instructions',skills:[],interests:[],bio:'Work without an additional specialist profile.',recommended:true},...state.profiles];
+    $('profileExplanation').textContent=state.locked?'Switch specialists between turns. A different runtime starts a new conversation here and saves this one in History.':'Choose a specialist for this tab.';
+    const localProfiles=state.localProfiles.map(profile=>({...profile,runtime:'local',recommended:true,
+        bio:profile.model==='auto'?'Selects a local profile for the scoped task. Verify the advisory answer.':'Use this local profile for scoped advisory work.',
+        guide:{result:'Advisory answer and local job ID.',budget:'Up to eight recent messages within the local context limit.'}}));
+    const all=[...(!state.locked&&!state.linkedCard?localProfiles:[]),{id:null,name:'General assistant',role:'Use project instructions',skills:[],interests:[],bio:'Work without an additional specialist profile.',recommended:true},...state.profiles];
     all.sort((a,b)=>Number(b.recommended||false)-Number(a.recommended||false)||(a.role||a.name).localeCompare(b.role||b.name));
     for(const profile of all){
         if(query&&!JSON.stringify(profile).toLowerCase().includes(query))continue;
@@ -271,9 +428,11 @@ function profileList(){
         const guide=profile.guide||{};
         el.innerHTML='<strong>'+esc(profile.role||profile.name)+'</strong><small>'+esc(profile.name)+(profile.recommended?' | Suggested for this project':'')+'</small><p><b>Use for:</b> '+esc(guide.useFor||profile.bio||'Project work')+'</p><p><b>Result:</b> '+esc(guide.result||'A scoped result with sources and checks.')+'</p><div class="profileBudget">'+esc(profile.model||'Client default')+' | '+esc(profile.effort||'Default effort')+'</div><small>'+esc(guide.budget||'Model preference')+'</small><details><summary>Skills and interests</summary><div class="tags">'+(profile.skills||[]).map(skill=>'<span>'+esc(skill)+'</span>').join('')+'</div><small>'+esc((profile.interests||[]).join(' | ')||'Project work')+'</small></details>';
         const use=document.createElement('button');use.className='primary';
-        use.textContent=state.locked?(profile.id===state.profileId?'Current specialist':'Switch to '+profile.name):'Use '+profile.name;
+        const otherRuntime=state.locked&&profile.runtime&&profile.runtime!==state.provider;
+        use.textContent=state.locked?(profile.id===state.profileId?'Current specialist':otherRuntime?'Use '+profile.name+' in this tab':'Switch to '+profile.name):'Use '+profile.name;
         use.disabled=state.locked&&(state.working||profile.id===state.profileId);
-        use.onclick=()=>{if(state.locked){send('switchSpecialist',{profileId:profile.id});$('profiles').close();}else chooseProfile(profile);};
+        use.onclick=()=>{if(state.locked){send('switchSpecialist',{profileId:profile.id,draft:$('prompt').value});$('profiles').close();}else chooseProfile(profile);};
+        if(profile.runtime){const runtime=document.createElement('small');runtime.textContent=runtimes[profile.runtime]||profile.runtime;el.append(runtime);}
         el.append(use);$('profileList').append(el);
         if(state.locked){
             const separate=document.createElement('button');separate.textContent='New conversation';
@@ -285,24 +444,69 @@ function profileList(){
 }
 function renderTeam(){helperDock.renderTeam();}
 function renderHelper(data){helperDock.receive(data);}
-function activity(data){leadTerminal.activity(data);state.activities.set(data.id,data);let el=document.querySelector(`[data-activity="${CSS.escape(data.id)}"]`);if(!el){el=document.createElement('div');el.className='activityRow';el.dataset.activity=data.id;$('activities').append(el);}el.replaceChildren();const status=document.createElement('span');status.textContent=data.status;el.append(status,document.createTextNode(data.title));$('activityCount').textContent=state.activities.size;}
-function approval(data){
-    if(document.querySelector(`[data-approval="${CSS.escape(data.id)}"]`))return;
+function activity(data){leadTerminal.activity(data);state.activities.set(data.id,data);let el=document.querySelector(`[data-activity="${CSS.escape(data.id)}"]`);if(!el){el=document.createElement('div');el.className='activityRow';el.dataset.activity=data.id;$('activities').append(el);}el.replaceChildren();const status=document.createElement('span');status.textContent=data.status;el.append(status,document.createTextNode(data.title));if(data.kind==='antigravityToolCall'&&data.detail?.output){const details=document.createElement('details'),summary=document.createElement('summary'),output=document.createElement('pre');summary.textContent='Tool output';output.textContent=data.detail.output;details.append(summary,output);el.append(details);}$('activityCount').textContent=state.activities.size;}
+// Both lead and worker approvals render tool details as text and offer only a one-time grant.
+function createApprovalCard(data,answer,lockCard=false){
     const card=document.createElement('section');
-    card.className='approval';card.dataset.approval=data.id;
+    card.className='approval';
     const detail=document.createElement('pre');
-    detail.textContent=data.data.command||data.data.reason||JSON.stringify(data.data,null,2);
+    const native=data.kind==='session/request_permission';
+    detail.textContent=native?(data.data.toolCall?.title||'Antigravity tool permission')+'\n'+JSON.stringify(data.data.toolCall?.rawInput||data.data.toolCall?.locations||{},null,2):data.data.command||data.data.reason||JSON.stringify(data.data,null,2);
     card.append(detail);
     for(const [decision,label] of [['accept','Allow once'],['decline','Decline']]){
         const button=document.createElement('button');button.textContent=label;
-        if(decision==='accept')button.className='primary';
-        button.onclick=()=>{send('approval',{id:data.id,decision});button.disabled=true;};
+        if(decision==='accept'){
+            button.className='primary';
+            if(native&&!data.data.options?.some(option=>option.kind==='allow_once'))button.disabled=true;
+        }
+        button.onclick=()=>{
+            if(lockCard){for(const choice of card.querySelectorAll('button'))choice.disabled=true;}
+            else button.disabled=true;
+            answer(decision);
+        };
         card.append(button);
     }
+    return card;
+}
+function approval(data){
+    if($('approvals').querySelector(`[data-approval="${CSS.escape(data.id)}"]`))return;
+    const card=createApprovalCard(data,decision=>send('approval',{id:data.id,decision}));
+    card.dataset.approval=data.id;
     $('approvals').append(card);
     $('scroll').scrollTop=$('scroll').scrollHeight;
 }
+let dictationState='idle';
+function renderDictation({state: next, message}){
+    dictationState=next;
+    const active=next==='listening'||next==='stopping';
+    const button=$('dictationButton');
+    button.disabled=next==='starting'||next==='stopping';
+    button.setAttribute('aria-pressed',String(active));
+    const label=active?'Stop microphone dictation':'Start microphone dictation';
+    button.setAttribute('aria-label',label);
+    button.title=label;
+    const status=$('dictationStatus');
+    status.textContent=next==='listening'?'Listening…':message||'';
+    status.hidden=!status.textContent;
+}
+
+function appendDictation(text){
+    if(dictationState!=='listening'&&dictationState!=='stopping')return;
+    const prompt=$('prompt');
+    const separator=prompt.value&&!/\s$/.test(prompt.value)?' ':'';
+    prompt.setRangeText(separator+text,prompt.value.length,prompt.value.length,
+        document.activeElement===prompt?'preserve':'end');
+}
+
+function conversationSelection(){
+    return {provider:$('provider').value,profileId:state.profileId,model:$('model').value||null,effort:$('effort').value||null};
+}
 function submit(){
+    if(dictationState!=='idle'){
+        $('dictationStatus').textContent='Stop the microphone before sending your draft.';
+        $('dictationStatus').hidden=false;
+        return;
+    }
     const text=$('prompt').value;
     if(conversationCommands.submit(text))return;
     if(questionUi.hasBlocking()){questionUi.open();return;}
@@ -311,13 +515,25 @@ function submit(){
     if(!text.trim()&&!state.attachments.size)return;
     $('error').hidden=true;
     if(state.leadWorking){state.steerPending=true;leadUi.renderState();}
-    send(state.leadWorking?'steer':'send',{text,attachments:[...state.attachments.keys()],provider:$('provider').value,profileId:state.profileId,model:$('model').value||null,effort:$('effort').value||null});
+    send(state.leadWorking?'steer':'send',{text,attachments:[...state.attachments.keys()],...conversationSelection()});
 }
-function history(){const list=$('historyList');list.replaceChildren();for(const item of state.history){const button=document.createElement('button');button.className='profileCard';button.innerHTML='<strong>'+esc(item.title)+'</strong><small>'+esc(item.provider)+' · '+esc(new Date(item.updatedUtc).toLocaleString())+'</small>';button.onclick=()=>{send('openHistory',{id:item.id});$('history').close();};list.append(button);}if(!list.children.length)list.textContent='Your saved conversations for this project will appear here.';}
-function receive(message){const {type,data}=message;switch(type){case 'bootstrap':state.profiles=data.profiles||[];state.models=data.models||[];state.history=data.history||[];state.profileId=data.session.profileId;state.provider=data.session.provider;state.locked=!!data.session.threadId;$('provider').value=state.provider;showConversationProject(data.project.name);$('welcomeTitle').textContent='Work on '+data.project.name;const active=state.profiles.find(p=>p.id===state.profileId);$('profileButton').textContent=active?(active.role||active.name)+' | '+active.name:'Choose specialist';const profile=state.profiles.find(p=>p.id===state.profileId);models(data.session.model||profile?.model,data.session.effort||profile?.effort);for(const item of data.messages||[])queueMessage(item);setLocked();history();$('autoCheckpoint').checked=data.autoCheckpoint!==false;leadUi.status({working:data.working,leadWorking:data.leadWorking,canSteer:data.canSteer,text:data.status||'Ready'});leadUi.team();break;case 'message':queueMessage(data);break;case 'messages':for(const item of data)queueMessage(item);break;case 'messageHistory':receiveHistory(data);break;case 'history':state.history=data;history();break;case 'accepted':acceptSubmission(data);break;case 'cliStatus':renderCliStatus(data);break;case 'status':leadUi.status(data);break;case 'conversationGoal':conversationCommands.goal(data);break;case 'conversationCommandResult':conversationCommands.result(data);break;case 'checkpointResult':leadUi.checkpoint(data);break;case 'streamEvents':for(const event of data)receive(event);break;case 'leadProgress':leadUi.progress(data);break;case 'steerResult':state.steerPending=false;leadUi.renderState();if(!data.accepted){$('error').textContent=data.text;$('error').hidden=false;}else $('leadStateText').textContent=data.text;break;case 'configuration':models(data.model,data.effort);break;case 'inlineImage':inlineImages.set(data.target,data.preview);for(const button of $('messages').querySelectorAll('[data-image-reference="'+CSS.escape(data.target)+'"]'))showInlineImage(button,data.preview);break;case 'attachment':state.attachments.set(data.id,data);renderAttachments();break;case 'draft':$('prompt').value=data.text;$('draftNote').hidden=false;$('prompt').focus();break;case 'error':state.steerPending=false;leadUi.renderState();$('error').textContent=data.message;$('error').hidden=false;break;case 'activity':activity(data);break;case 'usage':renderUsage(data);break;case 'team':state.team=data;renderTeam();leadUi.team();break;case 'helper':renderHelper(data);break;case 'leadEvent':leadTerminal.event(data);break;case 'helperEvent':helperDock.event(data);break;case 'helperRead':helperDock.readError(data);break;case 'helperIdle':helperDock.idle(data);break;case 'helperViewClosed':helperDock.closeView(data);break;case 'helperAttention':helperDock.attention(data);break;case 'board':taskBoard.receive(data);break;case 'boardResult':taskBoard.result(data);break;case 'approval':if(!questionUi.add(data))approval(data);leadUi.approval(data);helperDock.approval(data);break;case 'questionAnswerFailed':questionUi.failed(data);break;case 'approvalResolved':questionUi.resolve(data.id);leadUi.resolved(data.id);helperDock.resolveApproval(data.id);document.querySelector(`[data-approval="${CSS.escape(data.id)}"]`)?.remove();break;case 'approvalsCleared':questionUi.resolve();leadUi.resolved();helperDock.resolveApproval();$('approvals').replaceChildren();break;case 'specialistChanged':showSwitchedSpecialist(data);break;case 'projectName':showConversationProject(data.name);$('welcomeTitle').textContent='Work on '+data.name;break;case 'showHistory':$('history').showModal();break;}}
+function history(){const list=$('historyList');list.replaceChildren();for(const item of state.history){const button=document.createElement('button');button.className='profileCard';button.innerHTML='<strong>'+esc(item.title)+'</strong><small>'+esc(runtimes[item.provider]||item.provider)+' · '+esc(new Date(item.updatedUtc).toLocaleString())+'</small>';button.onclick=()=>{send('openHistory',{id:item.id});$('history').close();};list.append(button);}if(!list.children.length)list.textContent='Your saved conversations for this project will appear here.';}
+function receive(message){const {type,data}=message;if(type==='composerDraft'){$('prompt').value=data.text||'';$('prompt').dispatchEvent(new Event('input'));return;}switch(type){
+case 'workspaceWorkerReveal':helperDock.revealWorkspaceWorker(data);break;
+case 'workspaceWorkerApprovals':helperDock.receiveWorkspaceApprovals(data);break;
+case 'workspaceWorkerQuestionFailed':helperDock.workspaceQuestionFailed(data);break;
+case 'bootstrap':state.linkedCard=!!data.session.taskId;state.profiles=data.profiles||[];state.localProfiles=data.localProfiles||[];state.models=data.models||[];state.history=data.history||[];state.profileId=data.session.profileId;state.provider=data.session.provider;state.locked=!!data.session.threadId||!!data.session.providerLocked;$('provider').value=state.provider;showConversationProject(data.project.name);$('welcomeTitle').textContent='Work on '+data.project.name;const active=state.profiles.find(p=>p.id===state.profileId);$('profileButton').textContent=active?(active.role||active.name)+' | '+active.name:'Choose specialist';const profile=state.profiles.find(p=>p.id===state.profileId);models(data.session.model||profile?.model,data.session.effort||profile?.effort);for(const item of data.messages||[])queueMessage(item);setLocked();history();$('autoCheckpoint').checked=data.autoCheckpoint!==false;leadUi.status({working:data.working,leadWorking:data.leadWorking,leadElapsedMs:data.leadElapsedMs,stopping:data.stopping,canSteer:data.canSteer,text:data.status||'Ready'});leadUi.team();break;case 'message':queueMessage(data);break;case 'messages':for(const item of data)queueMessage(item);break;case 'messageHistory':receiveHistory(data);break;case 'history':state.history=data;history();break;case 'accepted':acceptSubmission(data);break;case 'cliStatus':renderCliStatus(data);break;case 'dictationStatus':renderDictation(data);break;case 'dictationText':appendDictation(data.text);break;case 'status':leadUi.status(data);break;case 'conversationGoal':conversationCommands.goal(data);break;case 'conversationCommandResult':conversationCommands.result(data);break;case 'checkpointResult':leadUi.checkpoint(data);break;case 'streamEvents':for(const event of data)receive(event);break;case 'leadProgress':leadUi.progress(data);break;case 'steerResult':state.steerPending=false;leadUi.renderState();if(!data.accepted){$('error').textContent=data.text;$('error').hidden=false;}else $('leadStateText').textContent=data.text;break;case 'configuration':models(data.model,data.effort);break;case 'chatgptCatalog':{const selected=$('model').value;state.chatgpt=data;if(state.provider==='chatgpt')models(data.applied?data.model:selected||data.model,null);break;}case 'chatgptDisconnected':state.chatgpt=null;if(state.provider==='chatgpt')models(null,null);break;case 'antigravityConnected':state.locked=!!data.threadId;setLocked();break;case 'antigravityCatalog':{const selected=$('model').value,effort=$('effort').value;state.antigravity=data;conversationCommands.catalogChanged();if(state.provider==='antigravity')models(data.applied?data.model:selected||data.model,data.applied?data.effort:effort||data.effort);break;}case 'antigravityContext':renderAntigravityContext(data);break;case 'antigravityTaskUsage':antigravityTaskUsage=normalizeAntigravityTasks(data);if($('usagePanel').open)renderUsageDetails(latestUsageDetails||{});break;case 'antigravityQuota':antigravityQuota=normalizeAntigravityQuota(data);if($('usagePanel').open)renderUsageDetails(latestUsageDetails||{});break;case 'antigravityDisconnected':state.antigravity=null;if(state.provider==='antigravity')models($('model').value,$('effort').value);break;case 'inlineImage':inlineImages.set(data.target,data.preview);for(const button of $('messages').querySelectorAll('[data-image-reference="'+CSS.escape(data.target)+'"]'))showInlineImage(button,data.preview);break;case 'attachment':state.attachments.set(data.id,data);renderAttachments();break;case 'draft':$('prompt').value=data.text;$('draftNote').hidden=false;$('prompt').focus();break;case 'error':state.steerPending=false;leadUi.renderState();$('error').textContent=data.message;$('error').hidden=false;break;case 'activity':activity(data);break;case 'usage':renderUsage(data);break;case 'team':state.team=data;renderTeam();leadUi.team();break;case 'helper':renderHelper(data);break;case 'leadEvent':leadTerminal.event(data);break;case 'helperEvent':helperDock.event(data);break;case 'helperRead':helperDock.readError(data);break;case 'helperIdle':helperDock.idle(data);break;case 'helperViewClosed':helperDock.closeView(data);break;case 'helperAttention':helperDock.attention(data);break;case 'board':taskBoard.receive(data);break;case 'boardResult':taskBoard.result(data);break;case 'approval':if(!questionUi.add(data))approval(data);leadUi.approval(data);helperDock.approval(data);break;case 'questionAnswerFailed':questionUi.failed(data);break;case 'approvalResolved':questionUi.resolve(data.id);leadUi.resolved(data.id);helperDock.resolveApproval(data.id);document.querySelector(`[data-approval="${CSS.escape(data.id)}"]`)?.remove();break;case 'approvalsCleared':questionUi.resolve();leadUi.resolved();helperDock.resolveApproval();$('approvals').replaceChildren();break;case 'specialistChanged':showSwitchedSpecialist(data);break;case 'projectName':showConversationProject(data.name);$('welcomeTitle').textContent='Work on '+data.name;break;case 'showHistory':$('history').showModal();break;}}
 window.chrome?.webview?.addEventListener('message',event=>{
     const {type,data}=event.data;
-    if(type==='attachmentUploadResult'){
+    if(type==='bootstrap')feedbackReasons=data.feedbackReasons||{};
+    if(type==='messageFeedback'){
+        const message=state.messages.get(data.id);
+        if(!message)return;
+        Object.assign(message,data);
+        const entry=messageElements.get(data.id);
+        if(entry?.feedback&&Object.hasOwn(data,'submittedFeedback'))entry.feedback.pending=false;
+        renderMessageFeedback(entry,message);
+    }else if(type==='attachmentUploadResult'){
         const pending=attachmentUploadReplies.get(data.id);
         if(pending){
             attachmentUploadReplies.delete(data.id);
@@ -330,10 +546,69 @@ window.chrome?.webview?.addEventListener('message',event=>{
 document.querySelectorAll('[data-action]').forEach(button=>button.onclick=()=>button.dataset.action==='new'?newConversation():send(button.dataset.action));
 document.querySelectorAll('[data-close]').forEach(button=>button.onclick=()=>$(button.dataset.close).close());
 document.querySelectorAll('.suggestions button').forEach(button=>button.onclick=()=>{$('prompt').value=button.textContent;$('prompt').focus();});
+$('dictationButton').onclick=()=>{
+    const stop=dictationState==='listening';
+    renderDictation(stop?{state:'stopping',message:'Finishing dictation…'}:{state:'starting',message:'Starting microphone…'});
+    send(stop?'dictationStop':'dictationStart');
+};
 $('send').onclick=submit;$('stop').onclick=()=>send('stop');conversationCommands.init();
-$('prompt').onkeydown=event=>{if(conversationCommands.keydown(event))return;if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();submit();}};
+const promptResize=$('promptResize');
+const prompt=$('prompt');
+let promptDrag=null;
+
+// The composer sits below the conversation, so dragging its top edge up grows it.
+function resizePrompt(height){
+    const paneHeight=$('leadPane').clientHeight;
+    const max=Math.floor(Math.max(44,paneHeight*.55));
+    prompt.style.height=Math.max(44,Math.min(max,height))+'px';
+}
+promptResize.addEventListener('pointerdown',event=>{
+    if(!event.isPrimary||event.button!==0)return;
+    promptDrag={y:event.clientY,height:prompt.offsetHeight};
+    promptResize.setPointerCapture(event.pointerId);
+});
+promptResize.addEventListener('pointermove',event=>{
+    if(promptDrag&&promptResize.hasPointerCapture(event.pointerId))
+        resizePrompt(promptDrag.height+promptDrag.y-event.clientY);
+});
+promptResize.addEventListener('lostpointercapture',()=>{promptDrag=null;});
+promptResize.addEventListener('keydown',event=>{
+    if(event.key!=='ArrowUp'&&event.key!=='ArrowDown')return;
+    event.preventDefault();
+    resizePrompt(prompt.offsetHeight+(event.key==='ArrowUp'?24:-24));
+});
+promptResize.addEventListener('dblclick',()=>{prompt.style.removeProperty('height');});
+
+prompt.onkeydown=event=>{
+    // Let native editing keys repeat. Holding Enter should only submit once.
+    if(event.repeat&&event.key==='Enter'&&!event.shiftKey&&!event.isComposing){
+        event.preventDefault();
+        return;
+    }
+    if(conversationCommands.keydown(event))return;
+    if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){
+        event.preventDefault();
+        submit();
+    }
+};
 $('profileButton').onclick=()=>{profileList();$('profiles').showModal();$('profileSearch').focus();};$('profileSearch').oninput=profileList;$('recommendedOnly').onchange=profileList;
-$('provider').onchange=()=>models(null,null);$('model').onchange=()=>efforts($('effort').value);
+$('provider').onchange=()=>{
+    $('error').hidden=true;
+    if(['chatgpt','local'].includes($('provider').value)||state.provider==='local'){
+        state.profileId=null;
+        $('profileButton').textContent='General assistant';
+    }
+    models(null,null);
+};
+$('connectAntigravity').onclick=()=>connectAntigravity();
+$('connectChatGpt').onclick=()=>connectChatGpt();
+$('localReview').onclick=()=>send('openLinkedRuntime',{provider:'local'});
+$('openLinkedRuntime').onclick=()=>send('openLinkedRuntime',{provider:state.provider==='chatgpt'?'codex':'chatgpt'});
+$('model').onchange=()=>{
+    if(state.provider==='antigravity'&&state.antigravity)connectAntigravity($('model').value,'');
+    else if(state.provider==='chatgpt'&&state.chatgpt)connectChatGpt($('model').value);
+    else efforts($('effort').value);
+};
 function sendAttachmentStep(uploadId, action, fields={}){
     return new Promise((resolve,reject)=>{
         const timer=setTimeout(()=>{
@@ -376,25 +651,33 @@ $('prompt').addEventListener('paste',event=>{
         for(const file of files)upload(file);
     }
 });
+const taskDragFormat='application/x-multiterminal-task';
 document.addEventListener('dragover',event=>{
+    if(event.dataTransfer?.types.includes(taskDragFormat)){
+        event.preventDefault();
+        event.dataTransfer.dropEffect='copy';
+        return;
+    }
     if(!event.dataTransfer?.types.includes('Files'))return;
     event.preventDefault();document.body.classList.add('dragging');
 });
 document.addEventListener('dragleave',event=>{if(!event.relatedTarget)document.body.classList.remove('dragging');});
 document.addEventListener('drop',event=>{
     document.body.classList.remove('dragging');
+    const data=event.dataTransfer;
+    if(data?.types.includes(taskDragFormat)){
+        event.preventDefault();
+        send('taskDrop',{payload:data.getData(taskDragFormat)});
+        return;
+    }
     if(!event.dataTransfer?.files.length)return;
     event.preventDefault();
     for(const file of event.dataTransfer.files)upload(file);
 });
 function newConversation(profile){
-    const chosen=profile===undefined?state.profiles.find(p=>p.id===state.profileId):profile;
-    const provider=profile?.model
-        ? (/^(claude-|sonnet$|opus$|haiku$)/i.test(profile.model)?'claude-code':'codex')
-        : $('provider').value;
-    send('new',{profileId:chosen?.id||null,provider,
-        model:profile===undefined?$('model').value||null:chosen?.model||null,
-        effort:profile===undefined?$('effort').value||null:chosen?.effort||null});
+    if(profile===undefined){send('new');return;}
+    const provider=profile?.runtime||$('provider').value;
+    send('new',{profileId:profile?.id||null,provider,model:profile?.model||null,effort:profile?.effort||null});
 }
 let latestUsageSummary = null;
 
@@ -411,21 +694,50 @@ function updateUsageCountdowns() {
     }
 }
 
-let latestUsageDetails=null;
+let latestUsageDetails=null,antigravityContext=null,antigravityQuota=null,antigravityTaskUsage=[];
+// These records use the host's default PascalCase serializer; the envelope uses camelCase.
+function normalizeAntigravityQuota(data){
+    const snapshot=data?.snapshot;
+    return {...data,snapshot:snapshot?{observedAt:snapshot.ObservedAt,groups:(snapshot.Groups||[]).map(group=>({
+        name:group.Name,description:group.Description,buckets:(group.Buckets||[]).map(bucket=>({
+            name:bucket.Name,window:bucket.Window,remainingFraction:bucket.RemainingFraction,resetTime:bucket.ResetTime
+        }))
+    }))}:null};
+}
+function normalizeAntigravityTasks(data){
+    return Array.isArray(data)?data.map(sample=>({taskId:sample.TaskId,model:sample.Model,effort:sample.Effort,
+        stopReason:sample.StopReason,elapsedSeconds:sample.ElapsedSeconds,boardCompleted:sample.BoardCompleted,
+        poolChanges:(sample.PoolChanges||[]).map(pool=>({group:pool.Group,window:pool.Window,percentagePoints:pool.PercentagePoints}))})):[];
+}
+function renderAntigravityContext(data){
+    antigravityContext=data;
+    const button=$('contextStatus'),label=$('contextStatusLabel'),meter=$('contextStatusMeter');
+    const percent=data?Math.min(100,Math.round(100*data.tokens/data.capacity)):null;
+    label.textContent=percent===null?'—':percent+'%';
+    button.dataset.kind=percent===null?'unknown':percent>=95?'critical':percent>=80?'high':'reported';
+    meter.hidden=percent===null;
+    if(percent!==null)meter.value=percent;
+    button.title=data?'Antigravity context: '+data.tokens.toLocaleString()+' / '+data.capacity.toLocaleString()+' tokens.':'Antigravity has not reported context usage yet.';
+    latestUsageSummary={tokens:data?data.tokens.toLocaleString()+' context tokens':'Context usage not reported',limits:[]};
+    updateUsageCountdowns();
+    if($('usagePanel').open)renderUsageDetails({});
+}
 function renderContextStatus(usage){
     const button=$('contextStatus'),label=$('contextStatusLabel'),meter=$('contextStatusMeter');
     const context=contextOccupancy(usage);
-    const text=context?context.percent+'%':'—';
+    const nearLimit=context&&context.percent>=80;
+    const text=context?context.percent+'%'+(nearLimit?' (High)':''):'—';
     if(label.textContent!==text)label.textContent=text;
     button.dataset.kind=context?(context.percent>=95?'critical':context.percent>=80?'high':'reported'):'unknown';
     meter.hidden=!context;
     if(context)meter.value=context.percent;
-    button.title=context?'Last reported request total · '+context.tokens.toLocaleString()+' / '+context.capacity.toLocaleString()+' token capacity. Current context occupancy is unavailable. Click for Usage details.'
+    button.title=context?'Last reported request total · '+context.tokens.toLocaleString()+' / '+context.capacity.toLocaleString()+' token capacity. Current context occupancy is unavailable.'+(nearLimit?' Save a compact verified checkpoint at the next work boundary.':'')+' Click for Usage details.'
         :'Codex has not reported request size yet. Click for Usage details.';
 }
 function renderUsage(data){
     latestUsageDetails=data;
     helperDock.usage(data);
+    if(state.provider==='antigravity'){renderAntigravityContext(antigravityContext);return;}
     const rows=data.threads||[];
     const root=rows.find(row=>row.id===data.rootThreadId);const number=value=>value===null||value===undefined?'unavailable':value.toLocaleString();
     const limits=data.accountLimits||[];
@@ -438,6 +750,62 @@ function renderUsage(data){
 }
 function renderUsageDetails(data){
     $('usageContent').replaceChildren();
+    $('usageGeneralNote').hidden=state.provider==='antigravity';
+    if(state.provider==='antigravity'){
+        const context=document.createElement('p');
+        context.textContent=antigravityContext?'Conversation context: '+antigravityContext.tokens.toLocaleString()+' / '+antigravityContext.capacity.toLocaleString()+' tokens.':'Conversation context not reported yet.';
+        $('usageContent').append(context);
+        const heading=document.createElement('strong');heading.textContent='Antigravity account model-group allowances';$('usageContent').append(heading);
+        const snapshot=antigravityQuota?.snapshot;
+        const status=document.createElement('p');
+        status.textContent=antigravityQuota?.loading?'Refreshing account allowance…':antigravityQuota?.error?'Account allowance unavailable; refresh failed.':snapshot?'Account allowance loaded.':'Account allowance has not been loaded.';
+        if(snapshot)status.textContent+=' Observed '+new Date(snapshot.observedAt).toLocaleString()+(antigravityQuota?.loading||antigravityQuota?.error?' (previous result).':'.');
+        $('usageContent').append(status);
+        const retry=document.createElement('button');retry.type='button';retry.textContent='Refresh account allowance';retry.disabled=!!antigravityQuota?.loading;retry.onclick=()=>send('refreshUsage');$('usageContent').append(retry);
+        if(snapshot){
+            for(const group of snapshot.groups){
+                const row=document.createElement('div');row.className='usageRow';
+                const heading=document.createElement('strong');heading.textContent=group.name;row.append(heading);
+                if(group.description){const detail=document.createElement('div');detail.textContent=group.description;row.append(detail);}
+                for(const bucket of group.buckets){
+                    const detail=document.createElement('div');
+                    const reset=bucket.resetTime?new Date(bucket.resetTime):null;
+                    detail.textContent=(bucket.name||bucket.window||'Allowance')+': '+(bucket.remainingFraction*100).toFixed(2)+'% remaining'+(reset?' · '+(reset.getTime()<=Date.now()?'reset time passed; refresh needed':'resets '+reset.toLocaleString()):'');
+                    row.append(detail);
+                }
+                $('usageContent').append(row);
+            }
+            const note=document.createElement('p');note.className='subtle';note.textContent='Models in each group share these pools. Changes can include other activity and cannot be attributed to a particular model or task.';$('usageContent').append(note);
+        }
+        for(const sample of antigravityTaskUsage.slice(-20).reverse()){
+            const row=document.createElement('div');row.className='usageRow';
+            const heading=document.createElement('strong');heading.textContent=[sample.model||'Model unavailable',sample.effort,sample.boardCompleted?'Board task completed':sample.stopReason].filter(Boolean).join(' · ');row.append(heading);
+            const duration=document.createElement('div');duration.textContent='Task '+sample.taskId+' · '+Math.round(sample.elapsedSeconds)+' s';row.append(duration);
+            for(const pool of sample.poolChanges||[]){
+                const change=document.createElement('div');change.textContent=pool.group+' '+pool.window+' shared pool decreased '+pool.percentagePoints.toFixed(2)+' percentage points during this turn';row.append(change);
+            }
+            $('usageContent').append(row);
+        }
+        return;
+    }
+    if(data.claude?.length){
+        for(const observation of data.claude){
+            const row=document.createElement('div');row.className='usageRow';
+            const title=document.createElement('strong');title.textContent=(observation.taskId?'Task '+observation.taskId:'Claude Code conversation')+' | '+Math.round(observation.elapsedMs/1000)+' s';row.append(title);
+            if(observation.status==='available'){
+                for(const [model,usage] of Object.entries(observation.models||{})){
+                    const detail=document.createElement('span');
+                    detail.textContent=model+' | Input '+usage.uncachedInput+' | Cache read '+usage.cacheReadInput+' | Cache creation '+usage.cacheCreationInput+' | Output '+usage.output;row.append(detail);
+                }
+            }else{
+                const detail=document.createElement('span');detail.textContent='Token usage unavailable ('+observation.status+')';row.append(detail);
+            }
+            if(observation.isError){const detail=document.createElement('span');detail.textContent='Provider reported an error';row.append(detail);}
+            $('usageContent').append(row);
+        }
+        const note=document.createElement('p');note.className='subtle';note.textContent='Claude Code reported these per-model counters. Billing, reasoning tokens and tool timing are unavailable here.';$('usageContent').append(note);
+        return;
+    }
     const rows=data.threads||[],limits=data.accountLimits||[];
     const number=value=>value==null?'unavailable':value.toLocaleString();
     if(data.nativeLoading){const loading=document.createElement('p');loading.textContent='Reading native usage from local records…';$('usageContent').append(loading);}
@@ -544,7 +912,7 @@ $('contextStatus').onclick=()=>{
 };
 $('usagePanel').addEventListener('toggle', event => {
     if (!event.currentTarget.open) return;
-    if(latestUsageDetails)renderUsageDetails(latestUsageDetails);
+    renderUsageDetails(latestUsageDetails||{});
     updateUsageCountdowns();
     send('refreshUsage');
 });

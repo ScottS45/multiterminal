@@ -1,6 +1,8 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.AspNetCore.Mvc;
+using MultiTerminal.Conversation;
 using MultiTerminal.MCPServer.Services;
 using MultiTerminal.Services;
 
@@ -28,7 +30,6 @@ namespace MultiTerminal.API.Controllers
         [HttpGet("profiles")]
         public IActionResult GetAllProfiles()
         {
-            var summaries = _projectDb.GetAllProfileSummaries();
             var activeTerminals = _broker.GetTerminals();
             var onlineNames = new System.Collections.Generic.HashSet<string>(
                 activeTerminals
@@ -36,17 +37,18 @@ namespace MultiTerminal.API.Controllers
                     .Select(t => t.Name),
                 System.StringComparer.OrdinalIgnoreCase);
 
-            var profiles = summaries.Select(s =>
+            var profiles = (_broker.ListProfiles().Profiles ?? []).Select(profile =>
             {
-                var profileResult = _broker.GetProfile(s.DisplayName ?? s.Id);
-                var isLead = profileResult.Success && profileResult.Profile != null && profileResult.Profile.IsTeamLead;
                 return new
                 {
-                    name = s.DisplayName ?? s.Id,
-                    role = s.Role ?? "",
-                    preferredModel = s.PreferredModel ?? "sonnet",
-                    isOnline = onlineNames.Contains(s.DisplayName ?? s.Id),
-                    isTeamLead = isLead
+                    profileId = profile.Id,
+                    name = profile.DisplayName ?? profile.Id,
+                    role = profile.Role ?? "",
+                    runtimeProvider = AiModelService.GetRuntimeProvider(profile),
+                    preferredModel = profile.PreferredModel,
+                    preferredReasoningEffort = profile.PreferredReasoningEffort,
+                    isOnline = onlineNames.Contains(profile.Id) || onlineNames.Contains(profile.DisplayName ?? profile.Id),
+                    isTeamLead = profile.IsTeamLead
                 };
             }).ToList();
 
@@ -54,24 +56,23 @@ namespace MultiTerminal.API.Controllers
         }
 
         /// <summary>
-        /// Get the team roster for a project, merged with profile data.
-        /// Returns each agent's name, preferred_model, agent_instructions, role, and skills.
+        /// Get configured team members and discover profiles eligible for managed delegation.
         /// </summary>
         [HttpGet("roster")]
-        public IActionResult GetTeamRoster([FromQuery] string projectPath)
+        public IActionResult GetTeamRoster([FromQuery] string projectPath = null, [FromQuery] string projectId = null)
         {
-            if (string.IsNullOrWhiteSpace(projectPath))
-                return Problem(detail: "projectPath query parameter is required", statusCode: 400);
+            if (string.IsNullOrWhiteSpace(projectPath) && string.IsNullOrWhiteSpace(projectId))
+                return Problem(detail: "projectId or projectPath is required", statusCode: 400);
 
-            var project = _projectService.LoadProject(projectPath);
+            // SQLite owns current projects. Legacy portable projects can still show their configured team.
+            var registered = !string.IsNullOrWhiteSpace(projectId) ? _projectDb.GetRichProject(projectId) :
+                _projectService.FindRegisteredProjectByPath(projectPath);
+            var project = registered ?? (string.IsNullOrWhiteSpace(projectId) ? _projectService.LoadProject(projectPath) : null);
             if (project == null)
-                return Problem(detail: $"No project found at path: {projectPath}", statusCode: 404);
-
-            if (project.TeamAgents == null || project.TeamAgents.Count == 0)
-                return Ok(new { projectName = project.Name, agents = new List<object>() });
+                return Problem(detail: "No project matched the supplied ID or path.", statusCode: 404);
 
             var roster = new List<object>();
-            foreach (var agentName in project.TeamAgents)
+            foreach (var agentName in project.TeamAgents ?? [])
             {
                 var profileResult = _broker.GetProfile(agentName);
                 if (profileResult.Success && profileResult.Profile != null)
@@ -80,6 +81,8 @@ namespace MultiTerminal.API.Controllers
                     roster.Add(new
                     {
                         name = agentName,
+                        profileId = profile.Id,
+                        runtimeProvider = AiModelService.GetRuntimeProvider(profile),
                         hasProfile = true,
                         preferredModel = profile.PreferredModel ?? "sonnet",
                         agentInstructions = profile.AgentInstructions,
@@ -94,6 +97,8 @@ namespace MultiTerminal.API.Controllers
                     roster.Add(new
                     {
                         name = agentName,
+                        profileId = (string)null,
+                        runtimeProvider = (string)null,
                         hasProfile = false,
                         preferredModel = "sonnet",
                         agentInstructions = (string)null,
@@ -105,12 +110,30 @@ namespace MultiTerminal.API.Controllers
                 }
             }
 
+            var availableSpecialists = registered == null ? [] : (_broker.ListProfiles().Profiles ?? [])
+                .Where(profile => !ManagedDelegationPolicy.IsLocalProfile(profile.Id))
+                .Concat(ManagedDelegationPolicy.LocalAvailable(string.IsNullOrWhiteSpace(registered.SourcePath) ? registered.Path : registered.SourcePath)
+                    ? ManagedDelegationPolicy.LocalProfiles() : [])
+                .Where(profile => ManagedDelegationPolicy.ProfileAvailableInProject(profile, registered.Id))
+                .Select(profile => new
+                {
+                    profileId = profile.Id, name = profile.DisplayName ?? profile.Id, role = profile.Role,
+                    runtimeProvider = AiModelService.GetRuntimeProvider(profile), model = profile.PreferredModel,
+                    reasoningEffort = profile.PreferredReasoningEffort
+                })
+                .Where(profile => profile.runtimeProvider is "antigravity" or "codex" or "local")
+                .OrderBy(profile => profile.name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
             return Ok(new
             {
+                projectId = registered?.Id,
                 projectName = project.Name,
                 projectPath = project.Path,
-                agents = roster
+                teamLead = project.TeamLead,
+                agents = roster,
+                availableSpecialists
             });
         }
+
     }
 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Windows.Forms;
 using WeifenLuo.WinFormsUI.Docking;
@@ -23,6 +23,7 @@ namespace MultiTerminal.TasksPanel
         /// </summary>
         public event EventHandler<InjectMessageEventArgs> InjectRequested;
         public event Action<string, string, string> RunTaskRequested;
+        internal event Action<string, string> OpenChatGptRequested;
         internal event Action<string, string> ArtifactRequested;
 
         /// <summary>
@@ -72,6 +73,7 @@ namespace MultiTerminal.TasksPanel
             // Wire up inject event from control
             _control.InjectRequested += (s, e) => InjectRequested?.Invoke(this, e);
             _control.RunTaskRequested += (taskId, profileId, kind) => RunTaskRequested?.Invoke(taskId, profileId, kind);
+            _control.OpenChatGptRequested += (projectId, taskId) => OpenChatGptRequested?.Invoke(projectId, taskId);
             _control.ArtifactRequested += (projectId, target) => ArtifactRequested?.Invoke(projectId, target);
             _control.ZoomChanged += (s, zoom) => ZoomChanged?.Invoke(this, zoom);
             _control.CollapseRequested += collapsed => SetCollapsed(collapsed);

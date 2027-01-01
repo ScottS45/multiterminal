@@ -26,6 +26,10 @@ namespace MultiTerminal.Conversation
         public string Id { get; set; } = Guid.NewGuid().ToString("N");
         public string Role { get; set; }
         public string Text { get; set; } = "";
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string FeedbackTurnId { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string SubmittedFeedback { get; set; }
         public List<ConversationAttachment> Attachments { get; set; } = new();
         public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
     }
@@ -63,10 +67,18 @@ namespace MultiTerminal.Conversation
         public string Provider { get; set; } = "codex";
         public string Model { get; set; }
         public string Effort { get; set; }
+        public string DesktopLastTurnId { get; set; }
+        public string DesktopLastTurnStatus { get; set; }
+        public string DesktopActualModel { get; set; }
+        public string DesktopActualReasoningEffort { get; set; }
+        public string DesktopSettingsWarning { get; set; }
         public string ThreadId { get; set; }
         public string RegisteredIdentity { get; set; }
         public string TaskId { get; set; }
+        // Associated discussions do not claim or change the card's active owner.
+        public string LinkedTaskId { get; set; }
         public bool FollowUpNeedsSignOff { get; set; }
+        public List<string> PreviousTaskIds { get; set; } = new();
         public bool AutoCheckpoint { get; set; } = true;
         public AssignmentBudget Budget { get; set; }
         public string Title { get; set; } = "New conversation";
@@ -80,6 +92,9 @@ namespace MultiTerminal.Conversation
         public Dictionary<string, string> HelperTaskIds { get; set; } = new();
         public List<HelperTaskBinding> HelperTaskBindings { get; set; } = new();
         public CompactionContinuationState CompactionContinuation { get; set; }
+        public ManagedDelegation Delegation { get; set; }
+        public List<AntigravityTaskObservation> AntigravityTaskUsage { get; set; } = new();
+        public List<ClaudeUsageObservation> ClaudeUsage { get; set; } = new();
 
         internal string RegistrationName => RegistrationPrefix + Id;
 
@@ -102,18 +117,25 @@ namespace MultiTerminal.Conversation
             public string WorkingDirectory { get; init; }
             public string ProfileId { get; init; }
             public string Provider { get; init; } = "codex";
+            public string Model { get; init; }
+            public string Effort { get; init; }
             public string ThreadId { get; init; }
             public string RegisteredIdentity { get; init; }
             public string TaskId { get; init; }
+            public string LinkedTaskId { get; init; }
+            public List<string> PreviousTaskIds { get; init; }
             public string Title { get; init; } = "New conversation";
             public DateTime UpdatedUtc { get; init; }
             public Dictionary<string, JsonElement> TokenUsage { get; init; }
+            public ManagedDelegation Delegation { get; init; }
 
             public ConversationSession ToChooserItem() => new()
             {
                 Id = Id, ProjectId = ProjectId, ProjectName = ProjectName, WorkingDirectory = WorkingDirectory, ProfileId = ProfileId, Provider = Provider,
-                ThreadId = ThreadId, RegisteredIdentity = RegisteredIdentity, TaskId = TaskId, Title = Title, UpdatedUtc = UpdatedUtc,
-                TokenUsage = TokenUsage == null ? null : new(TokenUsage)
+                ThreadId = ThreadId, Model = Model, Effort = Effort, RegisteredIdentity = RegisteredIdentity,
+                TaskId = TaskId, LinkedTaskId = LinkedTaskId, Title = Title, UpdatedUtc = UpdatedUtc,
+                PreviousTaskIds = PreviousTaskIds == null ? new() : new(PreviousTaskIds),
+                TokenUsage = TokenUsage == null ? null : new(TokenUsage), Delegation = Delegation
             };
         }
 
@@ -132,20 +154,26 @@ namespace MultiTerminal.Conversation
             Directory.CreateDirectory(AttachmentRoot);
         }
 
-        // OS handles are released after process exit. Lock stable native and task identities too.
-        private FileStream AcquireKey(string key)
+        private string LockPath(string key)
         {
             string name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
-            return new FileStream(System.IO.Path.Combine(Root, name + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return System.IO.Path.Combine(Root, name + ".lock");
         }
 
-        public FileStream AcquireNativeThreadOwnership(string threadId)
+        // OS handles are released after process exit. Lock stable native and task identities too.
+        private FileStream AcquireKey(string key) =>
+            new(LockPath(key), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        public FileStream AcquireNativeThreadOwnership(string threadId, string provider = "codex")
         {
-            try { return AcquireKey("native:" + threadId); }
+            try { return AcquireKey(NativeThreadKey(threadId, provider)); }
             catch (IOException) { throw new InvalidOperationException("This native thread is already owned by another session."); }
         }
 
         private static string TaskOwnershipKey(string projectId, string taskId) => "task:" + projectId.ToUpperInvariant() + ":" + taskId.ToUpperInvariant();
+
+        private static string NativeThreadKey(string threadId, string provider) =>
+            provider == "antigravity" ? "native:antigravity:" + threadId : "native:" + threadId;
 
         public FileStream AcquireTaskOwnership(string projectId, string taskId)
         {
@@ -153,12 +181,29 @@ namespace MultiTerminal.Conversation
             catch (IOException) { throw new InvalidOperationException("A conversation still owns this task. Finish or stop its work and close it before handing off."); }
         }
 
-        public List<FileStream> AcquireOwnership(ConversationSession session)
+        // Switching assignments releases the completed card's lock while retaining the thread writer.
+        internal void ReleaseTaskOwnership(List<FileStream> ownership, string projectId, string taskId)
+        {
+            var path = LockPath(TaskOwnershipKey(projectId, taskId));
+            var handle = ownership.Find(item => string.Equals(item.Name, path, StringComparison.OrdinalIgnoreCase));
+            if (handle == null) return;
+            ownership.Remove(handle);
+            handle.Dispose();
+        }
+
+        internal void EnsureTaskOwnership(List<FileStream> ownership, string projectId, string taskId)
+        {
+            var path = LockPath(TaskOwnershipKey(projectId, taskId));
+            if (!ownership.Any(item => string.Equals(item.Name, path, StringComparison.OrdinalIgnoreCase)))
+                ownership.Add(AcquireTaskOwnership(projectId, taskId));
+        }
+
+        public List<FileStream> AcquireOwnership(ConversationSession session, bool includeTask = true)
         {
             if (!Guid.TryParseExact(session.Id, "N", out _)) throw new ArgumentException("Invalid conversation ID.");
             var keys = new List<string> { "conversation:" + session.Id };
-            if (!string.IsNullOrWhiteSpace(session.ThreadId)) keys.Add("native:" + session.ThreadId);
-            if (!string.IsNullOrWhiteSpace(session.TaskId)) keys.Add(TaskOwnershipKey(session.ProjectId, session.TaskId));
+            if (!string.IsNullOrWhiteSpace(session.ThreadId)) keys.Add(NativeThreadKey(session.ThreadId, session.Provider));
+            if (includeTask && !string.IsNullOrWhiteSpace(session.TaskId)) keys.Add(TaskOwnershipKey(session.ProjectId, session.TaskId));
             var handles = new List<FileStream>();
             try
             {
@@ -204,6 +249,7 @@ namespace MultiTerminal.Conversation
             if (session?.ProjectId != projectId) throw new InvalidOperationException("Conversation belongs to another project.");
             return session;
         }
+
 
         private static FileStream OpenSavedFile(string path) =>
             new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);

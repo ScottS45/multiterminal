@@ -24,8 +24,10 @@ namespace MultiTerminal.Conversation
     public sealed partial class ConversationDocument : DockContent
     {
         private readonly WebView2 _webView = new() { Dock = DockStyle.Fill };
+        private ContextMenuStrip _artifactLinkMenu;
         private readonly MessageBroker _broker;
         private readonly Project _project;
+        private readonly ProjectDatabase _projectDatabase;
         private CodexCliStatus _cliStatus = new("unchecked");
         private readonly string _projectImageRoot;
         private readonly ConversationStore _store;
@@ -39,6 +41,7 @@ namespace MultiTerminal.Conversation
         private const int HistoryPageSize = 100;
         private readonly System.Windows.Forms.Timer _saveTimer = new() { Interval = 600 };
         private readonly System.Windows.Forms.Timer _streamTimer = new() { Interval = 45 };
+        private readonly Stopwatch _leadElapsed = new();
         private readonly Dictionary<string, ConversationMessage> _pendingStreamMessages = new();
         private readonly List<(string Type, object Data, string HelperId)> _pendingStreamEvents = new();
         private int _historyStart;
@@ -90,6 +93,8 @@ namespace MultiTerminal.Conversation
         private string _observedTaskStatus;
         private (string Heading, string Subject)? _pendingCompletion;
         public event Action<ConversationSession> NewConversationRequested;
+        internal event Action<ConversationSession, string> ReplaceConversationRequested;
+        private string _replacementDraft;
         public event Action TerminalRequested;
         public event Action<string> HistoryRequested;
         internal event Action<string, string, IReadOnlyList<(string Path, string Root)>> ArtifactRequested;
@@ -136,18 +141,22 @@ namespace MultiTerminal.Conversation
         public bool IsWorking => _working || HelpersActive || _approvals.Count > 0 ||
             _session.CompactionContinuation?.State == "waiting-for-idle";
 
-        public ConversationDocument(MessageBroker broker, Project project, TerminalKind kind, string profileId = null, ConversationSession saved = null, string taskId = null, string taskPrompt = null, DateTime? taskRevision = null)
+        public ConversationDocument(MessageBroker broker, Project project, TerminalKind kind, string profileId = null, ConversationSession saved = null, string taskId = null, string taskPrompt = null, DateTime? taskRevision = null, ProjectDatabase projectDatabase = null)
         {
             _broker = broker;
             _project = project;
+            _projectDatabase = projectDatabase;
             _projectImageRoot = ArtifactPath.ReadProjectImageRoot(Path.Combine(CodexEdition.StateRoot, "artifact-image-roots.json"), project.Id);
             _store = new ConversationStore(historyDatabase: broker.TaskDb);
             _session = saved ?? new ConversationSession
             {
                 ProjectId = project.Id, ProjectName = project.Name,
-                WorkingDirectory = ResolveDirectory(project), ProfileId = profileId,
+                WorkingDirectory = ResolveDirectory(project), ProfileId = profileId ?? ReadDefaultLead(),
                 Provider = TerminalKindHelper.ToStorageString(kind), TaskId = taskId
             };
+            if (saved == null && kind == TerminalKind.Codex && _session.ProfileId != null &&
+                broker.GetProfile(_session.ProfileId)?.Profile is { RuntimeProvider: AntigravityProvider })
+                _session.Provider = AntigravityProvider;
             _session.ProjectName = project.Name;
             if (!string.IsNullOrEmpty(_session.TaskId))
                 _observedTaskStatus = broker.GetTask(_session.TaskId)?.Status;
@@ -161,6 +170,12 @@ namespace MultiTerminal.Conversation
             }
             _initialTaskPrompt = taskPrompt;
             _initialTaskRevision = taskRevision;
+            if (saved == null && taskPrompt != null && !string.IsNullOrWhiteSpace(_session.ProfileId) &&
+                broker.GetProfile(_session.ProfileId)?.Profile is { } taskProfile)
+            {
+                _session.Model = taskProfile.PreferredModel;
+                _session.Effort = taskProfile.PreferredReasoningEffort;
+            }
             for (int index = 0; index < _session.Activities.Count; index++)
             {
                 string id = String(_session.Activities[index], "id");
@@ -181,6 +196,7 @@ namespace MultiTerminal.Conversation
             UpdateTabTitle();
             DockAreas = DockAreas.Document | DockAreas.Float | DockAreas.DockLeft | DockAreas.DockRight | DockAreas.DockTop | DockAreas.DockBottom;
             Controls.Add(_webView);
+            AddTaskDropTarget();
             SetTheme(ActiveTheme);
             _webView.WebMessageReceived += OnWebMessage;
             _broker.TasksUpdated += OnBoardTasksUpdated;
@@ -188,10 +204,21 @@ namespace MultiTerminal.Conversation
             _helperIdleTimer.Tick += OnHelperIdleTimer;
             _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); SaveIfDirty(); };
             _streamTimer.Tick += (_, _) => FlushStreamMessages();
-            VisibleChanged += (_, _) => ApplyRendererMemoryTarget();
+            VisibleChanged += (_, _) =>
+            {
+                ApplyRendererMemoryTarget();
+                if (!Visible) ReleaseDictation(notify: true);
+            };
             Shown += (_, _) => ApplyRendererMemoryTarget();
             FormClosing += (_, args) =>
             {
+                if (HasPendingWorkspaceWorker && !_disposing && args.CloseReason == CloseReason.UserClosing)
+                {
+                    args.Cancel = true;
+                    MessageBox.Show(this, "A worker still has pending work. Finish or stop it from Agent Workspace first.",
+                        "Close conversation", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
                 if (IsWorking && !_disposing && args.CloseReason == CloseReason.UserClosing &&
                     MessageBox.Show(this, "Stop the response and close this conversation? Your messages are saved.", "Close conversation", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                     args.Cancel = true;
@@ -321,7 +348,7 @@ namespace MultiTerminal.Conversation
         // The native conversation receives and saves every delta independently.
         private void QueueStreamMessage(ConversationMessage message)
         {
-            if (!_ready || _disposing) return;
+            if ((!_ready && WorkspaceOutput == null) || _disposing) return;
             _pendingStreamMessages[message.Id] = message;
             if (!_streamTimer.Enabled) _streamTimer.Start();
         }
@@ -344,7 +371,11 @@ namespace MultiTerminal.Conversation
                 monitor.Post(type, data);
                 return;
             }
-            if (!_ready || _disposing || _webView.CoreWebView2 == null) return;
+            if (_disposing) return;
+            if (WorkspaceOutput != null && type is ("message" or "messages" or "activity" or "status" or
+                "workspaceWorkerState" or "approval" or "approvalResolved" or "approvalsCleared" or "questionAnswerFailed" or "leadEvent" or "error"))
+                WorkspaceOutput.Invoke(this, type, JsonSerializer.SerializeToElement(data));
+            if (!_ready || _webView.CoreWebView2 == null) return;
             if (type is "helperEvent" or "leadProgress" or "leadEvent")
             {
                 _pendingStreamEvents.Add((type, data, helperId));
@@ -358,7 +389,7 @@ namespace MultiTerminal.Conversation
             _webView.CoreWebView2.PostWebMessageAsJson(serialized);
             // The helper window has no lead activity feed or composer.
             if (type is "message" or "messages" or "messageHistory" or "history" or "activity" or "bootstrap" or
-                "draft" or "attachment" or "attachmentUploadResult" or "inlineImage" or "accepted" or "cliStatus" or "checkpointResult") return;
+                "draft" or "attachment" or "attachmentUploadResult" or "inlineImage" or "accepted" or "cliStatus" or "checkpointResult" or "dictationStatus" or "dictationText" or "messageFeedback") return;
             if (helperId != null)
             {
                 if (_monitors.TryGetValue(helperId, out var helperMonitor)) helperMonitor.PostSerialized(serialized);
@@ -392,6 +423,8 @@ namespace MultiTerminal.Conversation
         private object MessageData(ConversationMessage message) => new
         {
             id = message.Id, role = message.Role, text = message.Text,
+            canSendFeedback = _session.Provider == "codex" && message.FeedbackTurnId != null,
+            submittedFeedback = message.SubmittedFeedback,
             attachments = message.Attachments.Select(AttachmentData).ToArray()
         };
 
@@ -399,22 +432,42 @@ namespace MultiTerminal.Conversation
         {
             PublishTheme(monitor);
             if (monitor == null) Post("cliStatus", _cliStatus.ToView());
-            var profiles = _broker.ListProfiles().Profiles ?? new List<TeamMemberProfile>();
+            var profiles = (_broker.ListProfiles().Profiles ?? new List<TeamMemberProfile>())
+                .Where(profile => !ManagedDelegationPolicy.IsLocalProfile(profile.Id));
+            var localProfiles = ManagedDelegationPolicy.LocalAvailable(_session.WorkingDirectory)
+                ? ManagedDelegationPolicy.LocalProfiles() : [];
             Post("bootstrap", new
             {
                 project = new { id = _project.Id, name = _project.Name },
-                session = new { id = _session.Id, threadId = _session.ThreadId, title = _session.Title, provider = _session.Provider, profileId = _session.ProfileId, model = _session.Model, effort = _session.Effort, taskId = _session.TaskId },
-                profiles = profiles.Select(profile => new { id = profile.Id, name = profile.DisplayName ?? profile.Id, role = profile.Role, bio = profile.Bio, skills = profile.GetSkills(), interests = profile.GetInterests(), model = profile.PreferredModel, effort = profile.PreferredReasoningEffort, isTeamLead = profile.IsTeamLead,
+                session = new { id = _session.Id, threadId = _session.ThreadId, providerLocked = _session.Messages.Count > 0, title = _session.Title, provider = _session.Provider, profileId = _session.ProfileId, model = _session.Model, effort = _session.Effort, taskId = _session.TaskId ?? _session.LinkedTaskId },
+                localProfiles = localProfiles.Select(profile => new { id = profile.Id, name = profile.DisplayName,
+                    role = profile.Role, model = profile.PreferredModel, effort = profile.PreferredReasoningEffort }),
+                profiles = profiles.Select(profile => new { id = profile.Id, name = profile.DisplayName ?? profile.Id, role = profile.Role, bio = profile.Bio, skills = profile.GetSkills(), interests = profile.GetInterests(), model = profile.PreferredModel, effort = profile.PreferredReasoningEffort, runtime = AiModelService.GetRuntimeProvider(profile), isTeamLead = profile.IsTeamLead,
                     guide = CodexAgentProfileService.Guide(profile), recommended = CodexAgentProfileService.Recommended(profile, _project.Name) }),
                 models = AiModelService.GetCodexModels(),
                 working = IsWorking,
                 leadWorking = _working,
+                leadElapsedMs = _leadElapsed.ElapsedMilliseconds,
                 status = _status,
-                canSteer = !_stopRequested && _working && _turnId != null && _codex != null,
+                canSteer = CanSteerLead,
                 stopping = _stopRequested && IsWorking,
-                autoCheckpoint = _session.AutoCheckpoint
+                autoCheckpoint = _session.AutoCheckpoint,
+                feedbackReasons = _session.Provider == "codex" ? CodexFeedbackHandoff.Reasons : null
             }, monitor);
+            if (monitor == null && _session.Provider == AntigravityProvider)
+            {
+                if (_antigravity != null) PublishAntigravityCatalog(_antigravity.CurrentCatalog);
+                if (_antigravityContext.ValueKind == JsonValueKind.Object) Post("antigravityContext", _antigravityContext);
+                Post("antigravityTaskUsage", _session.AntigravityTaskUsage);
+            }
             PublishTeam(monitor);
+            foreach (var worker in _workspaceWorkers.Values.Where(worker => monitor == null || monitor.MatchesHelper(worker.ConversationId)))
+                PublishWorkspaceApprovals(worker, monitor);
+            if (monitor == null && _workspaceRevealPending is string managedId)
+            {
+                _workspaceRevealPending = null;
+                RevealWorkspaceWorker(managedId);
+            }
             PublishUsage(monitor);
             if (monitor == null && _conversationGoal != null) Post("conversationGoal", _conversationGoal.ToView());
             PublishBoard(monitor);
@@ -461,24 +514,32 @@ namespace MultiTerminal.Conversation
                         _ready = true;
                         Bootstrap();
                         SendMessageHistory(initial: true);
-                        if (!string.IsNullOrEmpty(_initialTaskPrompt))
+                        if (_replacementDraft != null)
                         {
-                            string taskPrompt = _initialTaskPrompt;
-                            _initialTaskPrompt = null;
-                            var taskProfile = _broker.GetProfile(_session.ProfileId)?.Profile;
-                            await SendAsync(JsonSerializer.SerializeToElement(new { text = taskPrompt, profileId = _session.ProfileId, provider = _session.Provider,
-                                model = _session.Provider == "codex" ? (AiModelService.IsClaudeModel(taskProfile?.PreferredModel) ? null : taskProfile?.PreferredModel) ?? SettingsService.Default.GetCodexModel() : (AiModelService.IsClaudeModel(taskProfile?.PreferredModel) ? taskProfile.PreferredModel : null),
-                                effort = taskProfile?.PreferredReasoningEffort ?? SettingsService.Default.GetCodexEffort() }));
+                            Post("composerDraft", new { text = _replacementDraft });
+                            foreach (var attachment in _draftAttachments.Values)
+                                Post("attachment", AttachmentData(attachment));
+                            _replacementDraft = null;
                         }
+                        _taskDropRendererReady?.TrySetResult(true);
+                        _taskDropRendererReady = null;
+                        await StartInitialAssignmentAsync();
                         break;
                     case "send": await SendAsync(root); break;
+                    case "taskDrop": await ReceiveBrowserTaskDropAsync(String(root, "payload")); break;
+                    case "connectAntigravity": await ConnectAntigravityFromComposerAsync(root); break;
+                    case "connectChatGpt": await ConnectChatGptAsync(root); break;
+                    case "openLinkedRuntime": OpenLinkedRuntime(String(root, "provider")); break;
+                    case "antigravityHistory": AntigravityHistoryRequested?.Invoke(); break;
                     case "conversationCommand": await HandleConversationCommandAsync(root); break;
+                    case "inspectMemory": await InspectMemoryAsync(root); break;
                     case "refreshUsage":
                         if (_session.Provider == "codex")
                         {
                             await RefreshNativeUsageAsync();
                             await CodexRateLimits.RefreshAsync(SettingsService.Default.GetCodexBinaryPath(), _threadReady ? _codex : null);
                         }
+                        else if (_session.Provider == AntigravityProvider) await RefreshAntigravityUsageAsync();
                         break;
                     case "steer": await SteerLeadAsync(root); break;
                     case "checkpoint": await SaveLocalCheckpointAsync(); break;
@@ -487,12 +548,7 @@ namespace MultiTerminal.Conversation
                     case "home": HomeRequested?.Invoke(); break;
                     case "cliStatus": CliStatusRequested?.Invoke(); break;
                     case "tasks": TasksRequested?.Invoke(); break;
-                    case "new":
-                        string nextProfile = root.TryGetProperty("profileId", out var nextField) && nextField.ValueKind == JsonValueKind.Null ? null : String(root, "profileId", _session.ProfileId);
-                        if (!string.IsNullOrEmpty(nextProfile) && _broker.GetProfile(nextProfile)?.Success != true) throw new InvalidOperationException("Choose an existing profile.");
-                        NewConversationRequested?.Invoke(new ConversationSession { ProjectId = _project.Id, ProjectName = _project.Name, WorkingDirectory = _session.WorkingDirectory,
-                            ProfileId = nextProfile, Provider = String(root, "provider", _session.Provider), Model = String(root, "model", _session.Model), Effort = String(root, "effort", _session.Effort) });
-                        break;
+                    case "new": NewConversationRequested?.Invoke(BuildNewConversation(root)); break;
                     case "terminal": TerminalRequested?.Invoke(); break;
                     case "history":
                         Post("history", _store.ListMetadata(_project.Id, int.MaxValue).Select(session =>
@@ -500,11 +556,16 @@ namespace MultiTerminal.Conversation
                         Post("showHistory", new { });
                         break;
                     case "olderMessages": SendMessageHistory(initial: false); break;
+                    case "rateMessage": await RateMessageAsync(root); break;
                     case "openHistory": HistoryRequested?.Invoke(String(root, "id")); break;
                     case "attachFiles": await ChooseFilesAsync(); break;
+                    case "dictationStart": StartDictation(); break;
+                    case "dictationStop": StopDictation(); break;
                     case "attachmentUpload": HandleAttachmentUpload(root); break;
                     case "removeAttachment": _draftAttachments.Remove(String(root, "id", "")); break;
                     case "approval": await AnswerApprovalAsync(root); break;
+                    case "workspaceWorkerApproval": await AnswerWorkspaceWorkerApprovalAsync(root); break;
+                    case "workspaceWorkerStop": await StopWorkspaceWorkerAsync(String(root, "id")); break;
                     case "answerQuestion": await AnswerQuestionAsync(root); break;
                     case "helper": await ReadHelperAsync(String(root, "id")); break;
                     case "dockHelper": OpenHelperMonitor(String(root, "id")); break;
@@ -516,11 +577,11 @@ namespace MultiTerminal.Conversation
                     case "renameConversation": RenameConversation(); break;
                     case "chooseTabColor": ChooseTabColor(); break;
                     case "clearTabColor": SetTabColor(null); break;
-                    case "switchSpecialist": SwitchSpecialist(String(root, "profileId")); break;
+                    case "switchSpecialist": SwitchSpecialist(String(root, "profileId"), String(root, "draft", "")); break;
                     case "projectConversations": ProjectConversationsRequested?.Invoke(); break;
                     case "board": HandleBoardAction(root); break;
                     case "openReference":
-                        OpenArtifactReference(String(root, "target"), root.TryGetProperty("imageReferences", out var references) ? references : default);
+                        ShowArtifactLinkMenu(_webView, root, error => Post("error", new { message = error.Message }));
                         break;
                     case "inlineImage": RegisterInlineImage(String(root, "target")); break;
                     case "copy": Clipboard.SetText(String(root, "text", "")); break;
@@ -529,54 +590,120 @@ namespace MultiTerminal.Conversation
             catch (Exception error) { Post("error", new { message = error.Message }); }
         }
 
-        internal void OpenArtifactReference(string target, JsonElement imageReferences = default)
+        // Anchor the native menu to the view that received the click, including docked helpers.
+        internal void ShowArtifactLinkMenu(WebView2 source, JsonElement request, Action<Exception> reportError)
         {
+            string target = String(request, "target");
+            if (string.IsNullOrWhiteSpace(target)) return;
+
+            // The WebView request is disposed before a user can select a menu item.
+            var references = request.TryGetProperty("imageReferences", out var images) ? images.Clone() : default;
+            _artifactLinkMenu?.Dispose();
+            _artifactLinkMenu = CreateArtifactLinkMenu(target, references, reportError);
+            Point position = source.PointToClient(Cursor.Position);
+            if (request.TryGetProperty("anchor", out var anchor) && anchor.ValueKind == JsonValueKind.Object &&
+                anchor.TryGetProperty("x", out var x) && x.ValueKind == JsonValueKind.Number && x.TryGetInt32(out int left) &&
+                anchor.TryGetProperty("y", out var y) && y.ValueKind == JsonValueKind.Number && y.TryGetInt32(out int bottom))
+            {
+                double scale = source.ZoomFactor * source.DeviceDpi / 96;
+                position = new Point((int)Math.Clamp(left * scale, 0, source.ClientSize.Width),
+                    (int)Math.Clamp(bottom * scale, 0, source.ClientSize.Height));
+            }
+            _artifactLinkMenu.Show(source, position);
+        }
+
+        internal ContextMenuStrip CreateArtifactLinkMenu(string target, JsonElement imageReferences, Action<Exception> reportError, Action<string> copyText = null)
+        {
+            var menu = new ContextMenuStrip();
+            // Use the original reference, including any section or source line, rather than the renderer's placeholder.
+            copyText ??= text => Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, text), true, 5, 100);
+            void CopyLink() => copyText(target);
+            void Add(string label, Action action) => menu.Items.Add(label, null, (_, _) =>
+            {
+                try { action(); }
+                catch (Exception error) { reportError(error); }
+            });
+
             if (Uri.TryCreate(target, UriKind.Absolute, out var link) && link.Scheme is "https" or "http" &&
                 string.IsNullOrEmpty(link.UserInfo))
             {
-                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(link.AbsoluteUri) { UseShellExecute = true });
-                return;
+                Add("Open in browser", () => OpenWithDefaultApp(link.AbsoluteUri));
+                Add("Copy link", CopyLink);
+                return menu;
             }
 
-            var (path, root) = ArtifactPath.ResolveConversationReference(_session.WorkingDirectory, _projectImageRoot, target);
+            string workspace = _session.WorkingDirectory;
+            var (reference, fragment) = ArtifactPath.SplitHtmlSection(target);
+            var (path, root) = ArtifactPath.ResolveConversationReference(workspace, _projectImageRoot, reference);
             if (path == null)
             {
                 var approvedFiles = ArtifactPath.ReadProjectSourceFiles(Path.Combine(CodexEdition.StateRoot, "artifact-source-files.json"), _project.Id);
-                (path, root) = ArtifactPath.ResolveApprovedSourceReference(approvedFiles, target);
-            }
-            if (path != null)
-            {
-                PreviewConversationArtifact(path, root, imageReferences);
-                return;
+                (path, root) = ArtifactPath.ResolveApprovedSourceReference(approvedFiles, reference);
             }
 
-            string folder = ArtifactPath.ResolveConversationFolder(_session.WorkingDirectory,
-                Path.Combine(CodexEdition.StateRoot, "artifact-folders.json"), _project.Id, target);
-            if (folder != null)
+            // Explicit menu actions retain access to clicked local files. Inline images keep their existing scope.
+            if (path == null)
             {
-                ArtifactFolderRequested?.Invoke(folder);
-                return;
+                var location = ArtifactPath.ResolveLocalLinkCandidate(workspace, reference);
+                if (location.IsDirectory)
+                {
+                    Add("Open in File Explorer", () => ArtifactFolderRequested?.Invoke(location.Path));
+                    Add("Copy folder path", () => copyText(location.Path));
+                    Add("Copy link", CopyLink);
+                    return menu;
+                }
+                path = location.Path;
+                root = path == null ? null : Path.GetDirectoryName(path);
             }
 
-            // An explicit link click opens that exact local file or folder. Inline rendering remains project-scoped.
-            var location = ArtifactPath.ResolveLocalLinkCandidate(_session.WorkingDirectory, target);
-            if (location.Path == null)
+            bool recognized = path != null;
+            path ??= ArtifactPath.ResolveExplorerFile(workspace, reference, requireContainment: false);
+            if (path == null)
             {
-                string explorerFile = ArtifactPath.ResolveExplorerFile(_session.WorkingDirectory, target, requireContainment: false);
-                if (!ArtifactPath.ShowInExplorer(_session.WorkingDirectory, explorerFile, requireContainment: false))
+                menu.Items.Add("Link target unavailable").Enabled = false;
+                Add("Copy link", CopyLink);
+                return menu;
+            }
+
+            void SelectInExplorer()
+            {
+                if (!ArtifactPath.ShowInExplorer(workspace, path, requireContainment: false))
                     throw new IOException("MultiTerminal couldn't find an available local file at this link.");
-                return;
-            }
-            if (location.IsDirectory)
-            {
-                ArtifactFolderRequested?.Invoke(location.Path);
-                return;
             }
 
-            string clickedRoot = Path.GetDirectoryName(location.Path);
-            if (ArtifactPath.ImageMime(location.Path) != null)
-                _approvedLocalImages[target] = (location.Path, clickedRoot);
-            PreviewConversationArtifact(location.Path, clickedRoot, imageReferences);
+            if (fragment != null && recognized && ArtifactPath.CanRenderPreview(path))
+                Add("Open linked section in browser", () =>
+                {
+                    string current = ArtifactPath.ResolveLocalLinkCandidate(workspace, reference).Path;
+                    if (!string.Equals(current, path, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("MultiTerminal couldn't find an available local file at this link.");
+                    OpenWithDefaultApp(ArtifactPath.BuildHtmlSectionUri(path, fragment));
+                });
+            if (ArtifactPath.CanRenderPreview(path))
+                Add(fragment == null ? "Preview in MultiTerminal" : "Preview whole file in MultiTerminal", () =>
+                {
+                    if (ArtifactPath.ImageMime(path) != null)
+                        _approvedLocalImages[target] = (path, root);
+                    PreviewConversationArtifact(path, root, imageReferences);
+                });
+            if (recognized && fragment == null)
+                Add("Open in default app", () =>
+                {
+                    string current = ArtifactPath.ResolveLocalLinkCandidate(workspace, reference).Path;
+                    if (!string.Equals(current, path, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("MultiTerminal couldn't find an available local file at this link.");
+                    try { OpenWithDefaultApp(path); }
+                    catch (System.ComponentModel.Win32Exception) { SelectInExplorer(); }
+                });
+            Add("Show in File Explorer", SelectInExplorer);
+            Add("Copy file path", () => copyText(path));
+            Add("Copy link", CopyLink);
+            return menu;
+        }
+
+        private static void OpenWithDefaultApp(string target)
+        {
+            using var process = Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
         }
 
         private void PreviewConversationArtifact(string path, string root, JsonElement references)
@@ -675,17 +802,72 @@ namespace MultiTerminal.Conversation
             return session.RegistrationName;
         }
 
-        private string Instructions()
+        internal static string ProductionFolderInstructions(IReadOnlyList<string> folders,
+            IReadOnlyDictionary<string, string> rules = null)
+        {
+            if (folders == null || folders.Count == 0) return "";
+            var folderRules = rules?.Where(entry => !string.IsNullOrWhiteSpace(entry.Value))
+                .ToDictionary(entry => entry.Key, entry => entry.Value);
+            return "\n\nProduction folders for this project (absolute paths): " + JsonSerializer.Serialize(folders) + "\n"
+                + "Use these folders read-only for audits, comparisons, and investigation. Keep the source path as the normal working directory. "
+                + "If the user's message clearly asks you to make a change in a listed production folder, treat their request in context as authorization for that specific change. "
+                + "Do not require the word implement or ask them to confirm the same request again. If the intended target is genuinely unclear, clarify it before writing. "
+                + "Use the existing Codex and operating-system permission flow when required. Respect the owning project's restrictions. "
+                + "Authorization for this change does not authorize other production changes or unrelated deployments."
+                + (folderRules?.Count > 0 ? "\nRules for these folders: " + JsonSerializer.Serialize(folderRules) : "");
+        }
+
+        internal static string ProductionFolderInstructions(ProjectDatabase database, string projectId)
+        {
+            var folders = database?.GetProductionFolderRules(projectId);
+            return ProductionFolderInstructions(folders?.Keys.ToArray(), folders);
+        }
+
+        private string ReadDefaultLead()
+        {
+            var project = _projectDatabase?.GetRichProject(_project.Id) ?? _project;
+            return !string.IsNullOrWhiteSpace(project.TeamLead) && _broker.GetProfile(project.TeamLead)?.Success == true
+                ? project.TeamLead : null;
+        }
+
+        private ConversationSession BuildNewConversation(JsonElement request)
+        {
+            bool explicitProfile = request.TryGetProperty("profileId", out var field);
+            string defaultLead = explicitProfile ? null : ReadDefaultLead();
+            string profile = explicitProfile ? field.GetString() : defaultLead ?? _session.ProfileId;
+            var local = ManagedDelegationPolicy.LocalProfile(profile);
+            if (local == null && !string.IsNullOrEmpty(profile) && _broker.GetProfile(profile)?.Success != true)
+                throw new InvalidOperationException("Choose an existing profile.");
+            string profileRuntime = local != null ? "local" : profile != null ? AiModelService.GetRuntimeProvider(_broker.GetProfile(profile)?.Profile) : null;
+
+            // An ordinary new conversation takes the selected lead's model and effort at bootstrap.
+            return new ConversationSession
+            {
+                ProjectId = _project.Id, ProjectName = _project.Name, WorkingDirectory = _session.WorkingDirectory,
+                ProfileId = profile, Provider = TerminalKindHelper.Normalize(String(request, "provider", profileRuntime ?? _session.Provider)),
+                Model = String(request, "model", !explicitProfile && defaultLead == null ? _session.Model : null),
+                Effort = String(request, "effort", !explicitProfile && defaultLead == null ? _session.Effort : null)
+            };
+        }
+
+        private IReadOnlyList<ProjectFolderAccess> ReadFolderAccess() =>
+            _projectDatabase?.GetFolderAccess(ProjectId) ?? Array.Empty<ProjectFolderAccess>();
+
+        private string Instructions(IReadOnlyList<ProjectFolderAccess> folderAccess = null, bool nativeCodexRoles = true)
         {
             var profile = string.IsNullOrWhiteSpace(_session.ProfileId) ? null : _broker.GetProfile(_session.ProfileId)?.Profile;
             string assignment = string.IsNullOrEmpty(_session.TaskId) ? "" :
-                $"\n\nThis conversation is linked to Task Board card {_session.TaskId}. Record work on this assignment on that card. If a follow-up reopens it, record the new verification and explicitly mark Done when it is complete. For work that continues toward an active native Goal, keep the linked card In Progress until the goal is verified.";
+                $"\n\nThis conversation is linked to Task Board card {_session.TaskId}. Record assignment work on the card while it is active under this conversation's ownership. If a follow-up reopens it, record the new verification and explicitly mark Done when it is complete. Keep the linked card while you own ongoing work, including work toward an active native Goal.";
             return $"You are {_identity}, working on {_project.Name} in {_session.WorkingDirectory}. Your MultiTerminal document ID is {_session.Id}. On the first turn register this actual name/document with the multiterminal MCP server and check your messages. Read the current project instructions and mandatory preflight before project work. Keep research/memory local and respect source, production, vehicle-phase and approval boundaries. Work only within the user's task authorization. Do not make up identity, tool results, completion or current source/schema facts.\n\n" + $"For project intelligence use project ID {_project.Id}. When relevant, use the scoped project-intelligence search, dependency and wiki MCP tools; retain evidence/currentness labels and use native project tools for unsupported capabilities. Reuse the lead's retrieved context rather than repeating provider queries in every helper.\n\n" + AiModelService.BuildProfileInstructions(profile)
                 + "\n\n" + CodexPromptService.BoardGuidance
                 + assignment
                 + "\n\n" + CodexPromptService.DevelopmentGuidance
-                + "\n\n" + CodexPromptService.DelegationGuidance
-                + "\n\nWhen authorized to delegate, select an available mt_* role by fit and use at most three native helpers. Send one assignment per task at a time. Receive the result through native collaboration and reconcile it on the existing board. A helper turn ending does not complete the task. If a model change is needed, finish or stop the old helper before handing off to the new role. For a fresh conversation record continuation notes and evidence pointers before releasing the task.";
+                + "\n\n" + CodexPromptService.CommonDelegationGuidance
+                + ProductionFolderInstructions(_projectDatabase, ProjectId)
+                + ProjectFolderAccess.Instructions(folderAccess ?? ReadFolderAccess())
+                + (CanDelegateManagedTask ? "\n\nFor eligible managed assignments, use get_team_roster to check roles, configured models and effort. For authoritative independent card binding and duplicate dispatch protection, a Codex lead should use managed delegation for eligible configured Luna and Terra profiles. A Codex lead can select Gemini or Claude through Antigravity where disclosure is authorized. An Antigravity team lead can select a Codex specialist. Use delegate_task with a separate To Do card in this project and the exact profile ID. Put the bounded handoff on that card. For independent solution work, include objective and constraints and leave the lead's proposed solution out of the card. Keep ownership of your lead task. Check project data-sharing authorization and task tool requirements before sending context. Read the returned worker with get_delegation and verify its evidence. If a route is unavailable, use another eligible helper or continue with the technical reason." : "")
+                + (nativeCodexRoles ? "\n\n" + CodexPromptService.NativeDelegationGuidance
+                    + "\n\nSelect an available mt_* role by fit. Send one assignment per task at a time. Receive the result through native collaboration and reconcile it on the existing board. A helper turn ending does not complete the task. If a model change is needed, finish or stop the old helper before handing off to the new role. For a fresh conversation record continuation notes and evidence pointers before releasing the task." : "");
         }
 
         private async Task EnsureCodexConnectedAsync()
@@ -707,35 +889,50 @@ namespace MultiTerminal.Conversation
             client.Notification += (method, value) => OnUi(() => { if (ReferenceEquals(_codex, client)) HandleNotification(method, value); });
             client.ServerRequest += (id, method, value) => OnUi(() => { if (ReferenceEquals(_codex, client)) HandleApproval(id, method, value); });
             client.Failed += error => OnUi(() => { if (ReferenceEquals(_codex, client)) Fail(error); });
-            try { await client.StartAsync(SettingsService.Default.GetCodexBinaryPath(), _session.WorkingDirectory, identity, roles: _agentRoles); }
+            try
+            {
+                // Project Settings can change while the pane is open, before its next Codex connection.
+                int helperLimit = (_projectDatabase?.GetRichProject(ProjectId) ?? _project).EffectiveCodexHelperLimit;
+                await client.StartAsync(SettingsService.Default.GetCodexBinaryPath(), _session.WorkingDirectory, identity, helperLimit, roles: _agentRoles);
+            }
             catch { if (ReferenceEquals(_codex, client)) _codex = null; client.Dispose(); throw; }
         }
 
-        private void UpdateTabTitle() =>
-            Text = TabText = !_session.HasCustomTitle && _session.Title == "New conversation"
-                ? _project.Name + " · Conversation" : _session.Title;
-
-        private ContextMenuStrip _tabColorMenu;
-        internal Color? TabColor => _session.TabColorArgb is int argb ? Color.FromArgb(argb) : null;
-
-        internal void ShowTabColorMenu(Control strip, Point location)
+        private void UpdateTabTitle()
         {
-            if (_tabColorMenu == null)
-            {
-                _tabColorMenu = new ContextMenuStrip();
-                _tabColorMenu.Items.Add("Choose tab color…", null, (_, _) => RunTabColorAction(ChooseTabColor));
-                _tabColorMenu.Items.Add("Clear tab color", null, (_, _) => RunTabColorAction(() => SetTabColor(null)));
-            }
-            _tabColorMenu.Items[1].Enabled = TabColor.HasValue;
-            _tabColorMenu.Show(strip, location);
+            Text = !_session.HasCustomTitle && _session.Title == "New conversation"
+                ? _project.Name + " · Conversation" : _session.Title;
+            // Put the marker first so it survives title truncation on a crowded tab strip.
+            bool working = IsWorking;
+            string caption = working ? "● " + Text : Text;
+            if (TabText != caption) TabText = caption;
+            ToolTipText = working ? "Work in progress · " + Text : Text;
         }
 
-        private void RunTabColorAction(Action action)
+        private ContextMenuStrip _tabMenu;
+        internal Color? TabColor => _session.TabColorArgb is int argb ? Color.FromArgb(argb) : null;
+
+        internal void ShowTabMenu(Control strip, Point location)
+        {
+            const string clearColor = "clearTabColor";
+            if (_tabMenu == null)
+            {
+                _tabMenu = new ContextMenuStrip();
+                _tabMenu.Items.Add("Rename tab…", null, (_, _) => RunTabMenuAction(RenameConversation));
+                _tabMenu.Items.Add(new ToolStripSeparator());
+                _tabMenu.Items.Add("Choose tab color…", null, (_, _) => RunTabMenuAction(ChooseTabColor));
+                _tabMenu.Items.Add("Clear tab color", null, (_, _) => RunTabMenuAction(() => SetTabColor(null))).Name = clearColor;
+            }
+            _tabMenu.Items[clearColor].Enabled = TabColor.HasValue;
+            _tabMenu.Show(strip, location);
+        }
+
+        private void RunTabMenuAction(Action action)
         {
             try { action(); }
             catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
             {
-                MessageBox.Show(this, error.Message, "Conversation tab color", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, error.Message, "Conversation tab", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -815,15 +1012,37 @@ namespace MultiTerminal.Conversation
             pane.SetContentIndex(tab, target == pane.Contents.Count ? -1 : target);
         }
 
-        private void SwitchSpecialist(string profileId)
+        internal void CopyComposerDraftTo(ConversationDocument destination, string text)
+        {
+            destination._replacementDraft = text;
+            foreach (var attachment in _draftAttachments)
+                destination._draftAttachments.Add(attachment.Key, attachment.Value);
+        }
+
+        private void SwitchSpecialist(string profileId, string draft)
         {
             profileId = string.IsNullOrWhiteSpace(profileId) ? null : profileId;
             if (string.Equals(_session.ProfileId, profileId, StringComparison.OrdinalIgnoreCase)) return;
-            if (IsWorking || _connecting != null)
+            if (IsWorking || HasPendingWorkspaceWorker || _connecting != null)
                 throw new InvalidOperationException("Wait for the conversation and its helpers to finish before switching specialists.");
 
             var profile = profileId == null ? null : _broker.GetProfile(profileId)?.Profile;
             if (profileId != null && profile == null) throw new InvalidOperationException("Choose an existing specialist.");
+            string runtime = profile == null ? _session.Provider : AiModelService.GetRuntimeProvider(profile);
+            if (runtime != _session.Provider)
+            {
+                if (_session.TaskId != null && _broker.GetTask(_session.TaskId)?.Status == "in_progress")
+                    throw new InvalidOperationException("This conversation still owns an active task. Use New conversation to run the other specialist alongside it.");
+                EnsureAttachmentsReady();
+                var next = BuildNewConversation(JsonSerializer.SerializeToElement(new
+                {
+                    profileId = profile.Id, provider = runtime, model = profile.PreferredModel,
+                    effort = profile.PreferredReasoningEffort
+                }));
+                next.TabColorArgb = _session.TabColorArgb;
+                ReplaceConversationRequested?.Invoke(next, draft);
+                return;
+            }
             bool borrowed = _ownership == null;
             EnsureOwnership();
             var original = (_session.ProfileId, _session.Model, _session.Effort, _session.UpdatedUtc);
@@ -845,11 +1064,16 @@ namespace MultiTerminal.Conversation
                 }
 
                 _session.ProfileId = profile?.Id;
-                if (!string.IsNullOrWhiteSpace(profile?.PreferredModel) &&
-                    AiModelService.IsClaudeModel(profile.PreferredModel) == (_session.Provider == "claude-code"))
+                if (_session.Provider == AntigravityProvider)
+                {
+                    DisconnectAntigravity();
+                    _session.Model = profile?.PreferredModel;
+                    _session.Effort = profile?.PreferredReasoningEffort;
+                }
+                else if (profile != null && AiModelService.GetRuntimeProvider(profile) == _session.Provider)
                 {
                     _session.Model = profile.PreferredModel;
-                    _session.Effort = _session.Provider == "codex" ? AiModelService.NormalizeEffort(profile.PreferredReasoningEffort) : null;
+                    _session.Effort = AiModelService.NormalizeEffort(profile.PreferredReasoningEffort);
                 }
                 _store.Save(_session);
                 _dirty = false;
@@ -864,11 +1088,11 @@ namespace MultiTerminal.Conversation
             finally { if (borrowed) ReleaseOwnership(); }
         }
 
-        private void EnsureOwnership()
+        private void EnsureOwnership(bool includeTask = true)
         {
             if (_ownership == null)
             {
-                _ownership = _store.AcquireOwnership(_session);
+                _ownership = _store.AcquireOwnership(_session, includeTask);
                 try
                 {
                     string path = Path.Combine(_store.Root, _session.Id + ".json");
@@ -883,9 +1107,12 @@ namespace MultiTerminal.Conversation
                 }
                 catch { ReleaseOwnership(); throw; }
             }
+            else if (includeTask && !string.IsNullOrEmpty(_session.TaskId))
+                _store.EnsureTaskOwnership(_ownership, ProjectId, _session.TaskId);
         }
 
-        private async Task<string> SendAsync(JsonElement request, bool external = false, System.Threading.CancellationToken deadline = default)
+        private async Task<string> SendAsync(JsonElement request, bool external = false, System.Threading.CancellationToken deadline = default,
+            API.Controllers.DesktopCodexController.Command desktopCommand = null)
         {
             if (_goalCommandRunning || _nativeCommandPanelOpen)
                 throw new InvalidOperationException("Finish the current command before sending another message.");
@@ -893,7 +1120,6 @@ namespace MultiTerminal.Conversation
             EnsureAttachmentsReady();
             if (string.IsNullOrWhiteSpace(_session.WorkingDirectory) || !Directory.Exists(_session.WorkingDirectory))
                 throw new DirectoryNotFoundException("The saved working folder is unavailable. You can still read this conversation's history.");
-            EnsureOwnership();
             _stopRequested = false;
             _pendingCompletion = null;
             string text = String(request, "text", "").Trim();
@@ -919,10 +1145,15 @@ namespace MultiTerminal.Conversation
             if (_userRequestedCompaction && _session.Provider == "codex" &&
                 (!string.IsNullOrEmpty(_requestedNextAction) && (string.IsNullOrEmpty(_session.ThreadId) || string.IsNullOrEmpty(_session.TaskId))))
                 throw new InvalidOperationException("Continuing after compaction requires an existing conversation and assigned task.");
-            ApplyConversationSelection(request);
+            // An explicit dispatch or goal continuation needs an executable card. Chat can keep an inactive card linked.
+            bool allowConversationOnly = !_initialTaskRevision.HasValue &&
+                _session.Delegation?.State != "queued" && string.IsNullOrEmpty(_requestedNextAction);
+            EnsureOwnership(includeTask: !allowConversationOnly);
+            if (desktopCommand == null) ApplyConversationSelection(request);
             // Keep the draft intact until this client can write to the native thread.
             void RecordSubmission()
             {
+                BeginManagedDelegation();
                 var user = new ConversationMessage { Role = "user", Text = text, Attachments = images };
                 _session.Messages.Add(user);
                 if (_session.Messages.Count == 1 && !_session.HasCustomTitle)
@@ -939,11 +1170,14 @@ namespace MultiTerminal.Conversation
             try
             {
                 var identity = RegisterIdentity();
-                EnsureAssignedTaskReady(preparing: true);
+                bool taskReady = EnsureAssignedTaskReady(preparing: true, allowConversationOnly: allowConversationOnly);
                 PublishTeam();
                 if (_session.Provider == "codex")
                 {
-                    await EnsureCodexThreadReadyAsync();
+                    if (_desktopSettingsRead != null) await _desktopSettingsRead.WaitAsync(deadline);
+                    var settings = desktopCommand == null ? default
+                        : await ResolveDesktopTurnSettingsAsync(desktopCommand, deadline);
+                    await EnsureCodexThreadReadyAsync(keepConfiguredSettings: desktopCommand != null);
                     if (_stopRequested) { _working = false; SetStatus("Stopped before starting a turn"); return null; }
                     SetStatus("Working");
                     if (_stopRequested || deadline.IsCancellationRequested)
@@ -952,7 +1186,7 @@ namespace MultiTerminal.Conversation
                         SetStatus("Stopped before starting a turn");
                         return null;
                     }
-                    EnsureAssignedTaskReady();
+                    taskReady = EnsureAssignedTaskReady(allowConversationOnly: allowConversationOnly);
                     RecordSubmission();
                     if (_userRequestedCompaction)
                     {
@@ -960,13 +1194,65 @@ namespace MultiTerminal.Conversation
                         await _codex.RequestAsync("thread/compact/start", new { threadId = _session.ThreadId });
                         return null;
                     }
-                    var turn = await _codex.SendAsync(_session, text, images);
-                    _turnId = turn.GetProperty("turn").GetProperty("id").GetString();
-                    _ownedTurnId = _turnId;
-                    string submittedTurnId = _turnId;
-                    SetStatus("Working");
-                    if (_stopRequested) await StopAsync();
+                    // Codex turn/start also updates its idle settings. Restore the baseline on completion before another entry point uses it.
+                    if (desktopCommand != null && (settings.Model != _session.Model || settings.Effort != _session.Effort))
+                        _desktopSettingsToRestore = (_session.Model, _session.Effort);
+                    _desktopSubmittedSettings = desktopCommand == null ? null : settings;
+                    var turn = await _codex.SendAsync(_session, WithTaskCloseout(text, _session.TaskId, taskReady), images, settings.Model, settings.Effort);
+                    string submittedTurnId = turn.GetProperty("turn").GetProperty("id").GetString();
+                    if (_session.DesktopLastTurnId != submittedTurnId)
+                    {
+                        _turnId = submittedTurnId;
+                        _ownedTurnId = submittedTurnId;
+                        SetStatus("Working");
+                        if (_stopRequested) await StopAsync();
+                    }
                     return submittedTurnId;
+                }
+                else if (_session.Provider == AntigravityProvider)
+                {
+                    _userRequestedCompaction = false;
+                    if (taskReady) StartLocalAntigravitySkillLookup(_broker.GetTask(_session.TaskId)?.Title);
+                    await EnsureAntigravityAsync(identity);
+                    await ConfigureAntigravityAsync();
+                    if (taskReady && !_stopRequested && !deadline.IsCancellationRequested) await CaptureAntigravityTaskBaselineAsync();
+                    if (_stopRequested || deadline.IsCancellationRequested)
+                    {
+                        _working = false;
+                        SetStatus("Stopped before starting a turn");
+                        return null;
+                    }
+                    taskReady = EnsureAssignedTaskReady(allowConversationOnly: allowConversationOnly);
+                    RecordSubmission();
+                    return await RunAntigravityTurnAsync(WithTaskCloseout(text, _session.TaskId, taskReady), images,
+                        taskReady ? _session.TaskId : null);
+                }
+                else if (_session.Provider == TerminalKindHelper.LocalValue)
+                {
+                    if (images.Count != 0) throw new InvalidOperationException("Local AI accepts text only.");
+                    if (_stopRequested || deadline.IsCancellationRequested)
+                    {
+                        _working = false;
+                        SetStatus("Stopped");
+                        return null;
+                    }
+                    RecordSubmission();
+                    return await RunLocalTurnAsync(deadline);
+                }
+                else if (_session.Provider == TerminalKindHelper.ChatGptValue)
+                {
+                    foreach (var message in _session.Messages) ChatGptMessageText(message);
+                    foreach (var attachment in images)
+                        ChatGptMessageText(new ConversationMessage { Text = "", Attachments = new() { attachment } });
+                    await EnsureChatGptAsync();
+                    if (_stopRequested || deadline.IsCancellationRequested)
+                    {
+                        _working = false;
+                        SetStatus("Stopped before starting a turn");
+                        return null;
+                    }
+                    RecordSubmission();
+                    return await RunChatGptTurnAsync();
                 }
                 else
                 {
@@ -982,14 +1268,39 @@ namespace MultiTerminal.Conversation
                         SetStatus("Stopped before starting a turn");
                         return null;
                     }
-                    EnsureAssignedTaskReady();
+                    taskReady = EnsureAssignedTaskReady(allowConversationOnly: allowConversationOnly);
                     RecordSubmission();
-                    await _claude.SendAsync(_session, Instructions(), text, images, identity);
+                    var conversation = _session;
+                    var assignment = conversation.TaskId;
+                    var started = DateTimeOffset.UtcNow;
+                    var timer = Stopwatch.StartNew();
+                    IReadOnlyList<ClaudeResultUsage> usage = Array.Empty<ClaudeResultUsage>();
+                    try
+                    {
+                        usage = await _claude.SendAsync(conversation, Instructions(),
+                            WithTaskCloseout(text, assignment, taskReady), images, identity);
+                    }
+                    finally
+                    {
+                        if (ClaudeUsageObservation.Record(conversation, assignment, started, timer.Elapsed, usage))
+                        {
+                            _dirty = true;
+                            SaveIfDirty();
+                            PublishUsage();
+                        }
+                    }
                 }
+            }
+            catch (DesktopModelSelectionException)
+            {
+                _working = false;
+                SetStatus("Ready");
+                throw;
             }
             catch (Exception error)
             {
-                if (_stopRequested && _codex == null) { _working = false; SetStatus("Stopped"); }
+                if (_session.Provider == AntigravityProvider) HandleAntigravityFailure(error);
+                else if (_stopRequested && _codex == null) { _working = false; SetStatus("Stopped"); }
                 else Fail(error.Message.Contains("already has an active writer", StringComparison.OrdinalIgnoreCase)
                     ? "Another Codex client still owns this conversation. Use More > Resolve conversation lock to check open MultiTerminal tabs. If Codex Desktop or another client owns it, continue there or fully exit that client before retrying."
                     : error.Message);
@@ -998,33 +1309,70 @@ namespace MultiTerminal.Conversation
             return null;
         }
 
+        // Resumed provider threads can retain older instructions. Refresh the board guidance on each assigned turn.
+        internal static string WithTaskCloseout(string text, string taskId, bool taskReady = true)
+        {
+            if (string.IsNullOrEmpty(taskId)) return text;
+            if (!taskReady)
+                return text + $"\n\nCard {taskId} remains linked for context. Answer in this conversation. The card is not active under this conversation's ownership. Do not claim, activate, update, or complete it as part of this turn.";
+            return text + $"\n\nTask Board guidance for card {taskId}.\n\n" + CodexPromptService.TaskLifecycleGuidance;
+        }
+
         private void ApplyConversationSelection(JsonElement request)
         {
             string profileId = String(request, "profileId");
+            bool localWorker = _session.Provider == "local" && _session.Delegation != null &&
+                ManagedDelegationPolicy.IsLocalProfile(_session.ProfileId) && !string.IsNullOrEmpty(_session.LinkedTaskId);
+            if (localWorker && (profileId != _session.ProfileId || String(request, "provider") != "local"))
+                throw new InvalidOperationException("Local reviews cannot change runtime.");
+            var profile = ManagedDelegationPolicy.IsLocalProfile(profileId) ? ManagedDelegationPolicy.LocalProfile(profileId) :
+                string.IsNullOrWhiteSpace(profileId) ? null : _broker.GetProfile(profileId)?.Profile;
             if (_session.Messages.Count == 0 && string.IsNullOrEmpty(_session.ThreadId))
             {
-                if (!string.IsNullOrWhiteSpace(profileId) && _broker.GetProfile(profileId)?.Success != true) throw new InvalidOperationException("Choose an existing profile.");
+                if (!string.IsNullOrWhiteSpace(profileId) && profile == null) throw new InvalidOperationException("Choose an existing profile.");
+                string provider = TerminalKindHelper.Normalize(String(request, "provider", _session.Provider));
+                if (provider == TerminalKindHelper.LocalValue && (!string.IsNullOrEmpty(_session.TaskId) || (_session.Delegation != null && !localWorker)))
+                    throw new InvalidOperationException("Use Review with Qwen4 to keep the current task owner.");
+                if (provider == TerminalKindHelper.ChatGptValue && !string.IsNullOrEmpty(_session.TaskId))
+                    throw new InvalidOperationException("Open the linked ChatGPT conversation to discuss this task without changing its owner.");
+                if (!AiModelService.AllowsConversationRuntime(profile, provider))
+                    throw new InvalidOperationException("Choose a coding runtime for this specialist or use a general assistant.");
+                if (provider != _session.Provider) { _session.Model = null; _session.Effort = null; }
                 _session.ProfileId = profileId;
-                _session.Provider = String(request, "provider", _session.Provider) == "claude-code" ? "claude-code" : "codex";
+                _session.Provider = provider;
             }
             else if (profileId != _session.ProfileId || String(request, "provider", _session.Provider) != _session.Provider)
                 throw new InvalidOperationException("Start a new conversation to change its profile or AI client.");
-            _session.Model = String(request, "model");
-            _session.Effort = _session.Provider == "codex" ? AiModelService.NormalizeEffort(String(request, "effort")) : null;
+            string model = String(request, "model", _session.Delegation != null ? _session.Model :
+                _session.Model ?? AiModelService.PreferredConversationModel(profile, _session.Provider));
+            string profileEffort = AiModelService.GetRuntimeProvider(profile) == _session.Provider ? profile?.PreferredReasoningEffort : null;
+            string effort = String(request, "effort", _session.Delegation != null ? _session.Effort : _session.Effort ?? profileEffort);
+            if (_session.Provider == TerminalKindHelper.LocalValue)
+            {
+                model = profile?.PreferredModel ?? ManagedDelegationPolicy.LocalReviewer().PreferredModel;
+                effort = profile?.PreferredReasoningEffort ?? "low";
+            }
+            _session.Model = string.IsNullOrWhiteSpace(model) ? null : model;
+            _session.Effort = _session.Provider == AntigravityProvider ? effort : AiModelService.NormalizeEffort(effort);
             if (_session.Provider == "codex")
             {
                 if (string.IsNullOrEmpty(_session.Model)) _session.Model = SettingsService.Default.GetCodexModel();
-                if (string.IsNullOrEmpty(_session.Effort)) _session.Effort = AiModelService.NormalizeEffort(SettingsService.Default.GetCodexEffort());
                 if (AiModelService.IsClaudeModel(_session.Model)) throw new InvalidOperationException("Choose a Codex model for this conversation.");
                 var selectedModel = AiModelService.GetCodexModels().FirstOrDefault(model => model.Id == _session.Model);
-                if (selectedModel != null && _session.Effort != null && !selectedModel.ReasoningEfforts.Contains(_session.Effort))
+                var supportedEfforts = selectedModel?.ReasoningEfforts;
+                if (string.IsNullOrEmpty(_session.Effort))
+                {
+                    var configuredEffort = AiModelService.NormalizeEffort(SettingsService.Default.GetCodexEffort());
+                    if (supportedEfforts == null || supportedEfforts.Contains(configuredEffort)) _session.Effort = configuredEffort;
+                }
+                if (supportedEfforts is { Length: > 0 } && _session.Effort != null && !supportedEfforts.Contains(_session.Effort))
                     throw new InvalidOperationException("Choose a reasoning strength supported by this model.");
             }
-            else if (!string.IsNullOrEmpty(_session.Model) && !AiModelService.IsClaudeModel(_session.Model))
+            else if (_session.Provider == "claude-code" && !string.IsNullOrEmpty(_session.Model) && !AiModelService.IsClaudeModel(_session.Model))
                 throw new InvalidOperationException("Choose a Claude model for this conversation.");
         }
 
-        private async Task EnsureCodexThreadReadyAsync(bool openingNativeMenu = false)
+        private async Task EnsureCodexThreadReadyAsync(bool openingNativeMenu = false, bool keepConfiguredSettings = false)
         {
             await EnsureCodexConnectedAsync();
             if (_threadReady || _stopRequested) return;
@@ -1053,19 +1401,29 @@ namespace MultiTerminal.Conversation
                 }
             }
             if (_stopRequested) return;
-            var started = await _codex.StartThreadAsync(_session, Instructions());
+            var folderAccess = ReadFolderAccess();
+            var started = await _codex.StartThreadAsync(_session, Instructions(folderAccess), folderAccess);
             string returnedThreadId = started.GetProperty("thread").GetProperty("id").GetString();
             if (!string.IsNullOrEmpty(originalThreadId) && returnedThreadId != originalThreadId)
                 throw new InvalidOperationException("Native resume returned a different thread. The saved identity was preserved; explicit handoff is required.");
+            if (string.IsNullOrEmpty(originalThreadId) &&
+                ((_session.Model != null && String(started, "model", keepConfiguredSettings ? null : _session.Model) != _session.Model) ||
+                 (_session.Effort != null && String(started, "reasoningEffort", keepConfiguredSettings ? null : _session.Effort) != _session.Effort)))
+                throw new InvalidOperationException("Codex reported a different model or reasoning setting. No prompt was submitted.");
             if (string.IsNullOrEmpty(originalThreadId))
                 _ownership.Add(_store.AcquireNativeThreadOwnership(returnedThreadId));
             _session.ThreadId = returnedThreadId;
-            _session.Model = String(started, "model", _session.Model);
-            _session.Effort = String(started, "reasoningEffort", _session.Effort);
+            _desktopRolloutPath = String(started.GetProperty("thread"), "path");
+            if (!keepConfiguredSettings)
+            {
+                _session.Model = String(started, "model", _session.Model);
+                _session.Effort = String(started, "reasoningEffort", _session.Effort);
+            }
             _threadReady = true;
             _dirty = true;
             SaveIfDirty();
             Post("configuration", new { model = _session.Model, effort = _session.Effort });
+            ScheduleCompletedGoalClear();
             if (!string.IsNullOrEmpty(originalThreadId))
                 foreach (string helperId in _helpers.Keys.ToArray()) _ = RefreshHelperMetadataAsync(helperId);
         }
@@ -1079,7 +1437,7 @@ namespace MultiTerminal.Conversation
             return message;
         }
 
-        private void EnsureAssignedTaskReady(bool preparing = false, bool startingGoal = false)
+        private bool EnsureAssignedTaskReady(bool preparing = false, bool startingGoal = false, bool allowConversationOnly = false)
         {
             if (_initialTaskRevision.HasValue)
             {
@@ -1108,19 +1466,24 @@ namespace MultiTerminal.Conversation
 
             // Connect and validate first. Change a Done card only when a work message is ready for dispatch.
             bool reopenOnDispatch = !preparing && (!_userRequestedCompaction || startingGoal);
-            EnsureTaskReadyForExecution(_session.TaskId, _identity, _project.Id,
+            bool taskReady = EnsureTaskReadyForExecution(_session.TaskId, _identity, _project.Id,
                 _broker.GetTask, () => _broker.ClaimTask(_session.TaskId, _identity,
                     allowReassign: false, expectedProjectId: _project.Id),
-                allowCompleted: true, reopen: reopenOnDispatch ? Reopen : null);
+                allowCompleted: true, reopen: reopenOnDispatch ? Reopen : null, allowConversationOnly: allowConversationOnly,
+                reserve: () => _store.EnsureTaskOwnership(_ownership, ProjectId, _session.TaskId));
+            if (!taskReady && allowConversationOnly && !string.IsNullOrEmpty(_session.TaskId))
+                _store.ReleaseTaskOwnership(_ownership, ProjectId, _session.TaskId);
+            return taskReady;
         }
 
         // Shared by both providers. A queued claim is durable ownership, but is not permission
         // to execute yet. Recheck after asynchronous startup without reactivating paused work.
-        internal static void EnsureTaskReadyForExecution(string taskId, string identity, string projectId,
+        internal static bool EnsureTaskReadyForExecution(string taskId, string identity, string projectId,
             Func<string, KanbanTask> getTask, Func<ClaimTaskResult> claim,
-            bool allowCompleted = false, Func<KanbanTask, SetTaskActiveResult> reopen = null)
+            bool allowCompleted = false, Func<KanbanTask, SetTaskActiveResult> reopen = null, bool allowConversationOnly = false,
+            Action reserve = null)
         {
-            if (string.IsNullOrEmpty(taskId)) return;
+            if (string.IsNullOrEmpty(taskId)) return false;
             if (string.IsNullOrWhiteSpace(identity) || string.IsNullOrWhiteSpace(projectId))
                 throw new InvalidOperationException("Task execution requires a registered identity and project.");
             var task = getTask(taskId);
@@ -1129,13 +1492,15 @@ namespace MultiTerminal.Conversation
             if (allowCompleted && task.Status == "done" && !task.IsQuickTask &&
                 string.Equals(task.Assignee, identity, StringComparison.OrdinalIgnoreCase))
             {
-                if (reopen == null) return;
+                reserve?.Invoke();
+                if (reopen == null) return true;
                 var result = reopen(task);
                 if (!result.Success) throw new InvalidOperationException(result.Error);
                 task = getTask(taskId);
             }
             else if (task.Status == "todo")
             {
+                if (allowConversationOnly) return false;
                 var claimed = claim();
                 if (claimed?.Success != true)
                     throw new InvalidOperationException(claimed?.Error ?? "The task could not be claimed.");
@@ -1144,7 +1509,12 @@ namespace MultiTerminal.Conversation
             if (task == null || !string.Equals(task.ProjectId, projectId, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(task.Assignee, identity, StringComparison.OrdinalIgnoreCase)
                 || task.Status != "in_progress" || task.SubStatus != "active")
+            {
+                if (allowConversationOnly) return false;
                 throw new InvalidOperationException("The assigned task must be active and owned by this conversation before work can start. Queued or paused work must be activated first.");
+            }
+            reserve?.Invoke();
+            return true;
         }
 
         private void HandleNotification(string method, JsonElement data)
@@ -1219,6 +1589,7 @@ namespace MultiTerminal.Conversation
                 }
                 if (_leadNativeStatus == "idle") _ = ContinueAfterCompactionAsync();
                 SettleFinishedTurnTasks();
+                PublishFeedbackIfIdle();
             }
             else if (method is "thread/goal/updated" or "thread/goal/cleared")
             {
@@ -1274,6 +1645,8 @@ namespace MultiTerminal.Conversation
                 {
                     var message = Assistant(id);
                     message.Text = text.GetString() ?? "";
+                    if (method == "item/completed" && _session.Provider == "codex" && String(data, "threadId") == _session.ThreadId)
+                        _feedbackHandoff.Observe(String(data, "turnId"), message, String(item, "phase"));
                     QueueStreamMessage(message);
                     _dirty = true;
                 }
@@ -1283,6 +1656,7 @@ namespace MultiTerminal.Conversation
                     bool nativeMessage = type == "collabAgentToolCall" &&
                         new[] { "sendMessage", "sendInput", "followupTask" }.Contains(nativeTool);
                     string activityStatus = nativeMessage ? NativeMessageStatus(String(item, "status"))
+                        : type == "antigravityToolCall" ? String(item, "status", "working")
                         : method == "item/started" ? "working" : String(item, "status", "completed");
                     var activity = new { id, kind = type, title = String(item, "command") ?? nativeTool ?? String(item, "name") ?? type,
                         status = activityStatus, detail = item.Clone() };
@@ -1300,14 +1674,22 @@ namespace MultiTerminal.Conversation
                     if (type == "subAgentActivity") CaptureNativeHelper(item);
                 }
             }
+            else if (method == "model/rerouted" && eventThread == _session.ThreadId &&
+                String(data, "turnId") is string reroutedTurn && reroutedTurn == _turnId)
+            {
+                _desktopReroutedTurn = reroutedTurn;
+                _desktopReroutedModel = String(data, "toModel");
+            }
             else if (method == "turn/started" && data.TryGetProperty("turn", out var started))
             {
                 _finishedTurnSucceeded = null;
                 _leadTurnCompleted = false;
                 _leadNativeStatus = null;
                 _turnId = String(started, "id");
+                if (_session.Delegation?.State == "running") _delegatedTurnId = _turnId;
                 if (String(data, "threadId", _session.ThreadId) == _session.ThreadId)
                 {
+                    _feedbackHandoff.Start(_turnId);
                     if (_nativeCommandPanelOpen && _turnId != null) _ = VerifyNativeMenuTurnAsync(_turnId);
                     if (_userRequestedCompaction) _ownedTurnId = _turnId;
                     _working = true;
@@ -1328,9 +1710,16 @@ namespace MultiTerminal.Conversation
                     _approvals.Remove(card);
                     Post("approvalResolved", new { id = card });
                 }
-                string status = data.TryGetProperty("turn", out var turn) ? String(turn, "status", "completed") : "completed";
+                string status = data.TryGetProperty("turn", out var turn) ? String(turn, "status", "unknown") : "unknown";
+                if (_session.Provider == "codex") RecordDesktopTurnCompletion(String(turn, "id"), status);
+                if (_session.Delegation != null && status != "completed")
+                    _managedDelegationStopReason = status;
                 if (data.TryGetProperty("turn", out var completed) && completed.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+                {
+                    if (_session.Delegation != null)
+                        _managedDelegationStopReason = String(error, "message", status);
                     Post("error", new { message = String(error, "message", "The turn could not complete.") });
+                }
                 _dirty = true;
                 SaveIfDirty();
                 // A plain conversation can report a ready response. Board notifications follow persisted status.
@@ -1342,12 +1731,15 @@ namespace MultiTerminal.Conversation
                 if (_approvals.Count == 0) Post("approvalsCleared", new { });
                 if (_session.AutoCheckpoint) _ = SaveLocalCheckpointAsync();
                 ObserveCompactionTurnEnd(data, status);
+                _feedbackHandoff.Complete(String(turn, "id"), wasWorking && status == "completed" && !_stopRequested && !_userRequestedCompaction);
+                PublishFeedbackIfIdle();
                 if (wasWorking && !_working && !_userRequestedCompaction && _identity != null &&
                     _session.CompactionContinuation?.State != "waiting-for-idle")
                 {
                     _finishedTurnSucceeded = status == "completed" && !_stopRequested;
                     SettleFinishedTurnTasks();
                 }
+                ScheduleCompletedGoalClear();
             }
             else if (method == "serverRequest/resolved")
             {
@@ -1495,13 +1887,18 @@ namespace MultiTerminal.Conversation
             ((status == "disconnected" || status == "handoff required") &&
                 (previousStatus == "shutdown" || previousStatus == "closed"));
 
+        internal static bool HelperHasFinishedResponse(string status, string previousStatus, string turnStatus) =>
+            status == "completed" || ((status is "idle" or "not loaded" or "disconnected" or "handoff required") &&
+                (turnStatus == "completed" || (string.IsNullOrEmpty(turnStatus) && previousStatus == "completed")) &&
+                previousStatus != "submitted" && !HelperHasActiveExecution(previousStatus));
+
         private async Task RefreshHelperMetadataAsync(string id)
         {
             if (_codex == null) return;
             try
             {
                 bool legacyCompleted = _helpers.TryGetValue(id, out var savedHelper) &&
-                    (String(savedHelper, "status") == "completed" || String(savedHelper, "previousStatus") == "completed");
+                    HelperHasFinishedResponse(String(savedHelper, "status"), String(savedHelper, "previousStatus"), String(savedHelper, "turnStatus"));
                 bool closed = HelperWasClosed(String(savedHelper, "status"), String(savedHelper, "previousStatus"));
                 var linkedTask = _session.HelperTaskIds != null && _session.HelperTaskIds.TryGetValue(id, out var taskId)
                     ? _broker.GetTask(taskId) : null;
@@ -1516,7 +1913,7 @@ namespace MultiTerminal.Conversation
                     ConfirmNativeAssignment(id);
                     string agentType = String(thread, "agentRole");
                     var profile = _agentRoles.FirstOrDefault(role => role.Name == agentType);
-                    string status = closed ? "shutdown" : String(previous, "previousStatus") == "completed" ? "completed" : String(previous, "status", "unknown");
+                    string status = closed ? "shutdown" : completed ? "completed" : String(previous, "status", "unknown");
                     if (thread.TryGetProperty("status", out var threadStatus))
                     {
                         string nativeStatus = String(threadStatus, "type");
@@ -1555,10 +1952,13 @@ namespace MultiTerminal.Conversation
         private void PublishTeam(HelperMonitorDocument monitor = null)
         {
             var profile = string.IsNullOrEmpty(_session.ProfileId) ? null : _broker.GetProfile(_session.ProfileId)?.Profile;
-            Post("team", new { lead = new { name = profile?.DisplayName ?? _session.ProfileId ?? "Conversation lead", role = profile?.Role ?? "Conversation agent", model = _session.Model, effort = _session.Effort, status = _status, executing = _working && _turnId != null }, helpers = _helpers.Values }, monitor);
+            Post("team", new { lead = new { name = profile?.DisplayName ?? _session.ProfileId ?? "Conversation lead", role = profile?.Role ?? "Conversation agent", model = _session.Model, effort = _session.Effort, status = _status, executing = _working && _turnId != null }, helpers = _helpers.Values.Cast<object>().Concat(WorkspaceRoster()) }, monitor);
             if (monitor != null) return;
+            UpdateTabTitle();
             SettleFinishedTurnTasks();
+            PublishFeedbackIfIdle();
             PublishCompletionIfIdle();
+            ScheduleManagedLeadWake();
             MonitoringChanged?.Invoke();
         }
 
@@ -1575,6 +1975,8 @@ namespace MultiTerminal.Conversation
             foreach (string error in _broker.SettleConversationTasks(_project.Id, _identity,
                 completed && (_conversationGoal == null || _conversationGoal.Status == "complete"), reopenedTaskId))
                 Post("error", new { message = "Could not settle task: " + error });
+            FinishManagedDelegation(completed && (_conversationGoal == null || _conversationGoal.Status == "complete"),
+                completed ? null : _managedDelegationStopReason ?? "The provider turn ended without a successful result.");
         }
 
         private void PublishUsage(HelperMonitorDocument monitor = null)
@@ -1583,7 +1985,9 @@ namespace MultiTerminal.Conversation
             Post("usage", new
             {
                 rootThreadId = _session.ThreadId, nativeLoading = _nativeUsageLoading, nativeError = _nativeUsageError,
-                accountLimits = CodexRateLimits.Current(), accountStatus = CodexRateLimits.ReadStatus,
+                claude = _session.Provider == "claude" ? _session.ClaudeUsage?.TakeLast(20).Reverse().ToArray() : null,
+                accountLimits = _session.Provider == "codex" ? CodexRateLimits.Current() : null,
+                accountStatus = _session.Provider == "codex" ? CodexRateLimits.ReadStatus : null,
                 threads = _session.TokenUsage.Select(pair => new
                 {
                     id = pair.Key, name = pair.Key == _session.ThreadId ? "This conversation" :
@@ -1653,6 +2057,7 @@ namespace MultiTerminal.Conversation
 
         private async Task ReadHelperAsync(string id)
         {
+            if (PublishWorkspaceSnapshot(id)) return;
             if (id == null || !_helpers.ContainsKey(id)) throw new InvalidOperationException("Choose a helper from this conversation.");
             try
             {
@@ -1700,6 +2105,7 @@ namespace MultiTerminal.Conversation
         private async Task AnswerApprovalAsync(JsonElement request)
         {
             string cardId = String(request, "id", "");
+            if (AnswerAntigravityApproval(cardId, String(request, "decision"))) return;
             if (_codex == null || !IsWorking || !_approvals.TryGetValue(cardId, out var approval)) throw new InvalidOperationException("That request is no longer active.");
             bool accept = String(request, "decision") == "accept";
             if (approval.Method == "item/tool/requestUserInput")
@@ -1721,6 +2127,7 @@ namespace MultiTerminal.Conversation
 
         private async Task StopAsync()
         {
+            _projectShellCancellation?.Cancel();
             if (!IsWorking) return;
             _stopRequested = true;
             if (_session.CompactionContinuation != null &&
@@ -1737,7 +2144,10 @@ namespace MultiTerminal.Conversation
             }
             SetStatus("Stop requested - waiting for confirmation");
             _ = StopFallbackAsync();
-            if (_codex != null)
+            if (_session.Provider == TerminalKindHelper.LocalValue) _localTurn?.Cancel();
+            else if (_session.Provider == TerminalKindHelper.ChatGptValue) StopChatGpt();
+            else if (_session.Provider == AntigravityProvider) await StopAntigravityAsync();
+            else if (_codex != null)
             {
                 try { if (_turnId != null) await _codex.InterruptAsync(_session.ThreadId, _turnId); }
                 catch (Exception error) { if (_codex != null) Post("error", new { message = "Lead stop not yet confirmed: " + error.Message }); }
@@ -1772,7 +2182,9 @@ namespace MultiTerminal.Conversation
             _questionResponsesSent.Clear();
             _verifiedHelperIds.Clear();
             _pendingHelperBindings.Clear();
+            DisconnectAntigravity();
             _codex?.Dispose(); _codex = null; _threadReady = false;
+            FinishManagedDelegation(false, error);
             _dirty = true;
             SaveIfDirty();
             ReleaseOwnership();
@@ -1781,7 +2193,24 @@ namespace MultiTerminal.Conversation
             SetStatus("Needs attention");
         }
 
-        private void SetStatus(string status) { _status = status; UpdateTabTitle(); Post("status", new { working = IsWorking, leadWorking = _working, stopping = _stopRequested && IsWorking, canSteer = !_stopRequested && _working && _turnId != null && _codex != null, text = status }); PublishTeam(); }
+        private void SetStatus(string status)
+        {
+            // Connection, steering and input waits belong to the same lead turn.
+            if (_working && !_leadElapsed.IsRunning) _leadElapsed.Restart();
+            else if (!_working) _leadElapsed.Stop();
+
+            _status = status;
+            Post("status", new
+            {
+                working = IsWorking,
+                leadWorking = _working,
+                leadElapsedMs = _leadElapsed.ElapsedMilliseconds,
+                stopping = _stopRequested && IsWorking,
+                canSteer = CanSteerLead,
+                text = status
+            });
+            PublishTeam();
+        }
         private void SaveIfDirty()
         {
             if (!_dirty) return;
@@ -1792,23 +2221,31 @@ namespace MultiTerminal.Conversation
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing) _projectShellCancellation?.Cancel();
             if (disposing && !_disposing)
             {
                 _disposing = true;
                 _broker.TasksUpdated -= OnBoardTasksUpdated;
                 CodexRateLimits.Changed -= OnRateLimitsChanged;
+                _localTurn?.Cancel();
+                _localClient.Dispose();
                 _helperIdleTimer.Stop(); _helperIdleTimer.Dispose();
                 _saveTimer.Stop(); _saveTimer.Dispose();
                 _streamTimer.Stop(); _streamTimer.Dispose();
-                _tabColorMenu?.Dispose();
+                _tabMenu?.Dispose();
+                foreach (var worker in _workspaceWorkers.Values) worker.WorkspaceOutput -= RelayWorkspaceWorker;
+                _workspaceWorkers.Clear();
+                _artifactLinkMenu?.Dispose();
+                ReleaseDictation();
                 _attachmentImport?.Cancel();
                 CancelAttachmentUpload();
                 foreach (var monitor in _monitors.Values.ToArray()) monitor.Dispose();
                 _monitors.Clear();
-                _codex?.Dispose(); _claude?.Dispose();
+                _codex?.Dispose(); _claude?.Dispose(); DisconnectAntigravity(); StopChatGpt();
                 if (_registeredTerminalId != null) _broker.UnregisterTerminal(_registeredTerminalId);
                 SaveIfDirty();
                 ReleaseOwnership();
+                RemoveTaskDropTarget();
                 _webView.Dispose();
             }
             base.Dispose(disposing);

@@ -270,7 +270,11 @@ namespace MultiTerminal.MCPServer.Services
             {
                 parts.Add($"Completed '{taskTitle}'");
             }
-            else if (previousStatus == "in_progress" && newStatus == "todo")
+            else if (previousStatus == "in_progress" && (newStatus == "todo" || newStatus == "suggestion"))
+            {
+                parts.Add($"Released '{taskTitle}' to {(newStatus == "todo" ? "To Do" : "Suggestions")}");
+            }
+            else if (newStatus == "paused")
             {
                 parts.Add($"Paused '{taskTitle}'");
             }

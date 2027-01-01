@@ -22,7 +22,7 @@ namespace MultiTerminal.Dialogs
         internal bool BrowseCodexDesktop { get; private set; }
 
         internal ConversationSelectionDialog(string title, IEnumerable<ConversationSession> sessions, bool startup,
-            TerminalTheme theme = null, IReadOnlySet<string> openIds = null)
+            TerminalTheme theme = null, IReadOnlySet<string> openIds = null, bool nativeAntigravity = false)
         {
             theme ??= TerminalTheme.Light;
             BackColor = theme.ToolbarBackground;
@@ -37,7 +37,8 @@ namespace MultiTerminal.Dialogs
             ShowInTaskbar = false;
             string Label(ConversationSession session) =>
                 (openIds?.Contains(session.Id) == true ? "Open  ·  " : "") +
-                $"{ContextLabel(session)}  ·  {session.ProjectName ?? session.ProjectId}  ·  {session.Title}  ·  {session.UpdatedUtc.ToLocalTime():g}";
+                $"{ContextLabel(session)}  ·  {session.ProjectName ?? session.ProjectId}  ·  {session.Title}  ·  {session.UpdatedUtc.ToLocalTime():g}" +
+                (session.Provider == "antigravity" ? "  ·  Antigravity" : "");
             if (startup)
                 foreach (var session in _sessions) _checkedList.Items.Add(Label(session), true);
             var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 46, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(6) };
@@ -102,13 +103,25 @@ namespace MultiTerminal.Dialogs
                 search.TextChanged += (_, _) => Filter();
                 _list.DoubleClick += (_, _) => OpenSelected();
                 Filter();
-                Button("New conversation", () => { LaunchSelection = null; DialogResult = DialogResult.OK; Close(); });
-                if (_sessions.Count > 0)
-                    Button("Continue latest", () => { LaunchSelection = _sessions[0]; DialogResult = DialogResult.OK; Close(); });
+                if (!nativeAntigravity)
+                {
+                    Button("New conversation", () => { LaunchSelection = null; DialogResult = DialogResult.OK; Close(); });
+                    if (_sessions.Count > 0)
+                        Button("Continue latest", () => { LaunchSelection = _sessions[0]; DialogResult = DialogResult.OK; Close(); });
+                }
                 Button("Open selected", OpenSelected);
-                Button("Codex Desktop history", () => { BrowseCodexDesktop = true; DialogResult = DialogResult.OK; Close(); });
+                if (!nativeAntigravity)
+                {
+                    Button("Codex Desktop history", () => { BrowseCodexDesktop = true; DialogResult = DialogResult.OK; Close(); });
+                }
                 Button("Cancel", () => { DialogResult = DialogResult.Cancel; Close(); });
             }
+        }
+
+        internal static ConversationSession ChooseAntigravity(IWin32Window owner, IReadOnlyList<ConversationSession> sessions, TerminalTheme theme)
+        {
+            using var dialog = new ConversationSelectionDialog("Antigravity history", sessions, false, theme, nativeAntigravity: true);
+            return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.LaunchSelection : null;
         }
 
         // Use the lead's most recent saved context report, as in the live conversation header.

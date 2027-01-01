@@ -27,6 +27,9 @@ namespace MultiTerminal.Conversation
             _nativeCommandPanelOpen = true;
             try
             {
+                if (_desktopSettingsRead != null) await _desktopSettingsRead;
+                if (_desktopSettingsToRestore != null)
+                    throw new InvalidOperationException("Close and reopen this conversation before using the native menu. Codex did not confirm restoration of the configured settings.");
                 EnsureOwnership();
                 _stopRequested = false;
                 _userRequestedCompaction = false;

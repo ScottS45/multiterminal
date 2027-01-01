@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Data.SQLite;
 using System.Globalization;
@@ -189,6 +189,7 @@ namespace MultiTerminal.Services
             RunMigration(nameof(MigrateAddAgentFieldsToProfiles), MigrateAddAgentFieldsToProfiles);
             RunMigration(nameof(MigrateAddTeamLeadToProfiles), MigrateAddTeamLeadToProfiles);
             RunMigration(nameof(MigrateAddProfileReasoningEffort), MigrateAddProfileReasoningEffort);
+            RunMigration(nameof(MigrateAddProfileRuntimeProvider), MigrateAddProfileRuntimeProvider);
             RunMigration(nameof(MigrateAddSessionLineage), MigrateAddSessionLineage);
             RunMigration(nameof(MigrateAddKnowledgeBase), MigrateAddKnowledgeBase);
             RunMigration(nameof(MigrateAddTaskRelationships), MigrateAddTaskRelationships);
@@ -3682,8 +3683,8 @@ namespace MultiTerminal.Services
         {
             using var gate = LockConn();
             const string sql = @"
-                INSERT INTO team_member_profiles (id, display_name, avatar_url, role, bio, skills_json, interests_json, project_ids_json, is_online, agent_instructions, preferred_model, created_at, updated_at, is_team_lead, preferred_reasoning_effort)
-                VALUES (@id, @displayName, @avatarUrl, @role, @bio, @skillsJson, @interestsJson, @projectIdsJson, @isOnline, @agentInstructions, @preferredModel, @createdAt, @updatedAt, @isTeamLead, @preferredReasoningEffort)
+                INSERT INTO team_member_profiles (id, display_name, avatar_url, role, bio, skills_json, interests_json, project_ids_json, is_online, agent_instructions, preferred_model, created_at, updated_at, is_team_lead, preferred_reasoning_effort, runtime_provider)
+                VALUES (@id, @displayName, @avatarUrl, @role, @bio, @skillsJson, @interestsJson, @projectIdsJson, @isOnline, @agentInstructions, @preferredModel, @createdAt, @updatedAt, @isTeamLead, @preferredReasoningEffort, @runtimeProvider)
                 ON CONFLICT(id) DO UPDATE SET
                     display_name = @displayName,
                     avatar_url = @avatarUrl,
@@ -3697,7 +3698,8 @@ namespace MultiTerminal.Services
                     preferred_model = @preferredModel,
                     updated_at = @updatedAt,
                     is_team_lead = @isTeamLead,
-                    preferred_reasoning_effort = @preferredReasoningEffort
+                    preferred_reasoning_effort = @preferredReasoningEffort,
+                    runtime_provider = @runtimeProvider
             ";
 
             using var command = new SQLiteCommand(sql, _connection);
@@ -3712,7 +3714,8 @@ namespace MultiTerminal.Services
             command.Parameters.AddWithValue("@isOnline", profile.IsOnline ? 1 : 0);
             command.Parameters.AddWithValue("@agentInstructions", (object)profile.AgentInstructions ?? DBNull.Value);
             command.Parameters.AddWithValue("@preferredModel", (object)profile.PreferredModel ?? "sonnet");
-            command.Parameters.AddWithValue("@preferredReasoningEffort", (object)AiModelService.NormalizeEffort(profile.PreferredReasoningEffort) ?? DBNull.Value);
+            command.Parameters.AddWithValue("@preferredReasoningEffort", (object)AiModelService.ProfileEffort(profile, profile.PreferredReasoningEffort) ?? DBNull.Value);
+            command.Parameters.AddWithValue("@runtimeProvider", (object)(string.IsNullOrWhiteSpace(profile.RuntimeProvider) ? null : AiModelService.GetRuntimeProvider(profile)) ?? DBNull.Value);
             command.Parameters.AddWithValue("@createdAt", profile.CreatedAt);
             command.Parameters.AddWithValue("@updatedAt", DateTime.UtcNow);
             command.Parameters.AddWithValue("@isTeamLead", profile.IsTeamLead ? 1 : 0);
@@ -3829,7 +3832,7 @@ namespace MultiTerminal.Services
         {
             using var gate = LockConn();
             const string sql = @"
-                SELECT id, display_name, avatar_url, role, bio, skills_json, interests_json, project_ids_json, is_online, created_at, updated_at, agent_instructions, preferred_model, is_team_lead, preferred_reasoning_effort
+                SELECT id, display_name, avatar_url, role, bio, skills_json, interests_json, project_ids_json, is_online, created_at, updated_at, agent_instructions, preferred_model, is_team_lead, preferred_reasoning_effort, runtime_provider
                 FROM team_member_profiles
                 WHERE id = @id
             ";
@@ -3855,7 +3858,7 @@ namespace MultiTerminal.Services
             var profiles = new List<TeamMemberProfile>();
 
             const string sql = @"
-                SELECT id, display_name, avatar_url, role, bio, skills_json, interests_json, project_ids_json, is_online, created_at, updated_at, agent_instructions, preferred_model, is_team_lead, preferred_reasoning_effort
+                SELECT id, display_name, avatar_url, role, bio, skills_json, interests_json, project_ids_json, is_online, created_at, updated_at, agent_instructions, preferred_model, is_team_lead, preferred_reasoning_effort, runtime_provider
                 FROM team_member_profiles
                 ORDER BY display_name ASC
             ";
@@ -3951,7 +3954,8 @@ namespace MultiTerminal.Services
                 AgentInstructions = reader.FieldCount > 11 && !reader.IsDBNull(11) ? reader.GetString(11) : null,
                 PreferredModel = reader.FieldCount > 12 && !reader.IsDBNull(12) ? reader.GetString(12) : "sonnet",
                 IsTeamLead = reader.FieldCount > 13 && !reader.IsDBNull(13) && reader.GetInt32(13) == 1,
-                PreferredReasoningEffort = reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetString(14) : null
+                PreferredReasoningEffort = reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetString(14) : null,
+                RuntimeProvider = reader.FieldCount > 15 && !reader.IsDBNull(15) ? reader.GetString(15) : null
             };
         }
 
@@ -4243,6 +4247,20 @@ namespace MultiTerminal.Services
         /// <summary>
         /// Add an optional per-profile reasoning effort without changing existing defaults.
         /// </summary>
+        private void MigrateAddProfileRuntimeProvider()
+        {
+            using var check = new SQLiteCommand("PRAGMA table_info(team_member_profiles)", _connection);
+            using var reader = check.ExecuteReader();
+            bool exists = false;
+            while (reader.Read()) if (reader.GetString(1) == "runtime_provider") exists = true;
+            reader.Close();
+            if (!exists)
+            {
+                using var command = new SQLiteCommand("ALTER TABLE team_member_profiles ADD COLUMN runtime_provider TEXT", _connection);
+                command.ExecuteNonQuery();
+            }
+        }
+
         private void MigrateAddProfileReasoningEffort()
         {
             bool exists = false;

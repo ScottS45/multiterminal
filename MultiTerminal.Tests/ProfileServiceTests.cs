@@ -47,6 +47,26 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public void RuntimeProvider_PersistsNativeSettingsAndExcludesOtherRuntimesFromCodex()
+        {
+            var result = _svc.CreateProfile("native", "Native", null, "specialist", null, null, null,
+                preferredModel: "provider/model-id", preferredReasoningEffort: "provider-effort", runtimeProvider: "antigravity");
+            Assert.True(result.Success);
+            var saved = _db.GetProfile("native");
+            Assert.Equal("antigravity", AiModelService.GetRuntimeProvider(saved));
+            Assert.Equal("provider/model-id", saved.PreferredModel);
+            Assert.Equal("provider-effort", saved.PreferredReasoningEffort);
+            Assert.Equal("claude-code", AiModelService.GetRuntimeProvider(new TeamMemberProfile { PreferredModel = "sonnet" }));
+            Assert.Equal("codex", AiModelService.GetRuntimeProvider(new TeamMemberProfile { PreferredModel = "sonnet", RuntimeProvider = "codex" }));
+            var directory = Path.Combine(Path.GetTempPath(), "mt_roles_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Assert.Empty(CodexAgentProfileService.Export(new[] { saved }, Guid.NewGuid().ToString("N"), directory));
+            }
+            finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+        }
+
+        [Fact]
         public void CreateProfile_PersistsAndCaches_AndBroadcasts()
         {
             var result = _svc.CreateProfile("diana", "Diana", null, "engineer", "bio",

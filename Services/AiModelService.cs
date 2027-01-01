@@ -11,6 +11,37 @@ namespace MultiTerminal.Services
 {
     public static class AiModelService
     {
+        public static string GetRuntimeProvider(TeamMemberProfile profile)
+        {
+            var value = profile?.RuntimeProvider?.Trim().ToLowerInvariant();
+            if (value == "local" && MultiTerminal.Conversation.ManagedDelegationPolicy.IsLocalProfile(profile.Id)) return value;
+            if (value == "codex" || value == "claude-code" || value == "antigravity") return value;
+            if (!string.IsNullOrEmpty(value)) throw new ArgumentException("Unsupported runtime provider: " + value);
+            return IsClaudeModel(profile?.PreferredModel) ? "claude-code" : "codex";
+        }
+
+        public static string ProfileEffort(TeamMemberProfile profile, string value) =>
+            GetRuntimeProvider(profile) == "antigravity" ? (string.IsNullOrWhiteSpace(value) ? null : value) : NormalizeEffort(value);
+
+        // Specialist profiles supply launch defaults for the coding clients.
+        internal static bool AllowsConversationRuntime(TeamMemberProfile profile, string provider) =>
+            profile == null || (GetRuntimeProvider(profile) == "local"
+                ? provider == "local"
+                : provider is "codex" or "claude-code" or "antigravity");
+
+        internal static string PreferredConversationModel(TeamMemberProfile profile, string provider)
+        {
+            string model = profile?.PreferredModel;
+            return provider switch
+            {
+                "codex" when GetRuntimeProvider(profile) != "antigravity" && !IsClaudeModel(model) => model,
+                "claude-code" when GetRuntimeProvider(profile) != "antigravity" && IsClaudeModel(model) => model,
+                "antigravity" when GetRuntimeProvider(profile) == provider => model,
+                "local" when GetRuntimeProvider(profile) == provider => model,
+                _ => null
+            };
+        }
+
         public static string BuildProfileInstructions(TeamMemberProfile profile)
         {
             if (profile == null) return null;

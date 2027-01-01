@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using MultiTerminal.Conversation;
+using MultiTerminal.MCPServer.Models;
 
 namespace MultiTerminal.MCPServer.Services
 {
@@ -83,6 +86,58 @@ namespace MultiTerminal.MCPServer.Services
     /// <summary>Submission status for an owner-approved message to a native Codex conversation.</summary>
     public sealed record ExternalConversationResult(string Result, int Status, string TurnId = null, string Error = null);
 
+    /// <summary>Accounting identity for one child session, without its outcome or transcript.</summary>
+    public sealed record ManagedUsageSession(string ConversationId, string TaskId, string Provider,
+        string ProfileId, string ProviderSessionId, string CardStatus, string CardJoin,
+        string ParentTaskId = null, DateTime? QueuedUtc = null);
+
+    /// <summary>Project and authenticated-parent scoped accounting metadata.</summary>
+    public sealed record ManagedUsageEnumeration(int Status, string ProjectId, string ParentConversationId,
+        string ParentTaskId, string ParentTaskStatus, string ParentTaskJoin, int Limit, bool Complete,
+        string Completeness, IReadOnlyList<string> UnknownReasons, IReadOnlyList<ManagedUsageSession> Items,
+        string Error = null);
+
+    internal static class ManagedUsageEnumerationBuilder
+    {
+        internal static ManagedUsageEnumeration Build(string projectId, string parentConversationId,
+            string parentTaskId, KanbanTask parentTask, IReadOnlyList<ConversationSession> recent,
+            bool sourceWindowCapped, int limit, Func<string, KanbanTask> getTask)
+        {
+            var children = (recent ?? Array.Empty<ConversationSession>()).Where(session =>
+                    Same(session.ProjectId, projectId) && Same(session.Delegation?.ParentConversationId, parentConversationId))
+                .OrderByDescending(session => session.UpdatedUtc).ToArray();
+            bool resultLimitCapped = children.Length > limit;
+            var selected = children.Take(limit).ToArray();
+            var unknown = new List<string>();
+            if (sourceWindowCapped) unknown.Add("session-metadata-window-capped");
+            if (resultLimitCapped) unknown.Add("result-limit-capped");
+
+            bool parentTaskMatched = parentTask != null && Same(parentTask.ProjectId, projectId) && Same(parentTask.Id, parentTaskId);
+            if (!parentTaskMatched) unknown.Add("parent-active-card-unavailable");
+
+            var items = selected.Select(session =>
+            {
+                string taskId = session.TaskId ?? session.LinkedTaskId;
+                var task = string.IsNullOrWhiteSpace(taskId) ? null : getTask?.Invoke(taskId);
+                bool matched = task != null && Same(task.ProjectId, projectId) && Same(task.Id, taskId);
+                if (!matched) unknown.Add("child-card-join-unavailable");
+                // A current lead card does not establish the parent card of a historical dispatch.
+                if (string.IsNullOrWhiteSpace(session.Delegation.ParentTaskId)) unknown.Add("child-parent-card-unavailable");
+                return new ManagedUsageSession(session.Id, matched ? taskId : null, session.Provider, session.ProfileId,
+                    session.ThreadId, matched ? task.Status : null, matched ? "matched" : "unknown",
+                    session.Delegation.ParentTaskId, session.Delegation.QueuedUtc);
+            }).ToArray();
+
+            bool complete = unknown.Count == 0;
+            return new(200, projectId, parentConversationId, parentTaskMatched ? parentTask.Id : null,
+                parentTaskMatched ? parentTask.Status : null, parentTaskMatched ? "matched-current-window" : "unknown",
+                limit, complete, complete ? "complete-readable-metadata" : "unknown-or-truncated", unknown.Distinct().ToArray(), items);
+        }
+
+        private static bool Same(string left, string right) => !string.IsNullOrWhiteSpace(left) &&
+            string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
     /// <c>POST /api/projects/{projectId}/open</c> (for MT Conductor, ClarionLive#83): bring a project's PM
     /// pane to the front, or launch the project when no pane has it open. The REST side cannot touch
@@ -98,7 +153,13 @@ namespace MultiTerminal.MCPServer.Services
         public Func<Task<IReadOnlyList<ProjectOpenState>>> OnOpenStateRequested { get; set; }
 
         public Func<string, string, string, CancellationToken, Task<ExternalConversationResult>> OnSendRequested { get; set; }
+        internal Func<string, API.Controllers.DesktopCodexController.Command, CancellationToken, Task<(int Status, object Body)>> OnDesktopCodexRequested { get; set; }
         public Func<string, string, string, Task<ExternalConversationResult>> OnActivateRequested { get; set; }
+        public Func<string, ManagedDelegationRequest, string, Task<ManagedDelegationResult>> OnDelegateRequested { get; set; }
+        internal Func<string, string, string, string, string, CancellationToken, Task<ProjectShellResult>> RunProjectCommand { get; set; }
+        public Func<string, string, string, string, Task<ManagedDelegationResult>> OnDelegationStatusRequested { get; set; }
+        public Func<string, string, string, string, Task<ManagedDelegationResult>> OnDelegationHandled { get; set; }
+        public Func<string, string, string, int, Task<ManagedUsageEnumeration>> OnManagedUsageRequested { get; set; }
 
         /// <summary>
         /// The projects open in a PM pane, for <c>GET /api/projects/open-state</c>. Null when MT's window is
